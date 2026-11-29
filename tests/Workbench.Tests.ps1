@@ -1,0 +1,7104 @@
+﻿$here = Split-Path -Parent $MyInvocation.MyCommand.Path
+$root = Split-Path -Parent $here
+$srcDir = Join-Path $root 'src'
+
+foreach ($mod in @('ConfigManager.ps1', 'LayoutEngine.ps1', 'WindowMatcher.ps1')) {
+    $modPath = Join-Path $srcDir $mod
+    if (Test-Path $modPath) {
+        . $modPath
+    }
+}
+
+Describe 'LayoutEngine' {
+    Context 'Grid2x2 mode' {
+        It 'tiles 2560x1600 WorkArea into 4 seamless non-overlapping quadrants' {
+            $work = [PSCustomObject]@{ Left = 0; Top = 0; Right = 2560; Bottom = 1600 }
+            $rects = Get-WorkbenchLayoutRects -WorkArea $work -Mode 'Grid2x2'
+            $rects.Count | Should Be 4
+
+            # TopLeft, TopRight, BottomLeft, BottomRight
+            $rects[0].Left | Should Be 0
+            $rects[0].Top | Should Be 0
+            $rects[0].Right | Should Be 1280
+            $rects[0].Bottom | Should Be 800
+
+            $rects[1].Left | Should Be 1280
+            $rects[1].Top | Should Be 0
+            $rects[1].Right | Should Be 2560
+            $rects[1].Bottom | Should Be 800
+
+            $rects[2].Left | Should Be 0
+            $rects[2].Top | Should Be 800
+            $rects[2].Right | Should Be 1280
+            $rects[2].Bottom | Should Be 1600
+
+            $rects[3].Left | Should Be 1280
+            $rects[3].Top | Should Be 800
+            $rects[3].Right | Should Be 2560
+            $rects[3].Bottom | Should Be 1600
+        }
+
+        It 'handles taskbar-deducted 2560x1516, odd dimensions 1921x1081, and non-zero origin without gaps or overflow' {
+            $cases = @(
+                [PSCustomObject]@{ Left = 0; Top = 0; Right = 2560; Bottom = 1516 },
+                [PSCustomObject]@{ Left = 0; Top = 0; Right = 1921; Bottom = 1081 },
+                [PSCustomObject]@{ Left = 100; Top = 40; Right = 2560; Bottom = 1600 }
+            )
+
+            foreach ($wa in $cases) {
+                $rects = Get-WorkbenchLayoutRects -WorkArea $wa -Mode 'Grid2x2'
+                $rects.Count | Should Be 4
+
+                $expectedArea = [long]($wa.Right - $wa.Left) * ($wa.Bottom - $wa.Top)
+                $totalArea = [long]0
+                foreach ($r in $rects) {
+                    ($r.Left -ge $wa.Left) | Should Be $true
+                    ($r.Top -ge $wa.Top) | Should Be $true
+                    ($r.Right -le $wa.Right) | Should Be $true
+                    ($r.Bottom -le $wa.Bottom) | Should Be $true
+                    ($r.Right -gt $r.Left) | Should Be $true
+                    ($r.Bottom -gt $r.Top) | Should Be $true
+                    $totalArea += [long]($r.Right - $r.Left) * ($r.Bottom - $r.Top)
+                }
+                $totalArea | Should Be $expectedArea
+
+                # Verify pairwise non-overlap
+                for ($i = 0; $i -lt 4; $i++) {
+                    for ($j = $i + 1; $j -lt 4; $j++) {
+                        $a = $rects[$i]; $b = $rects[$j]
+                        $overlapW = [Math]::Min($a.Right, $b.Right) - [Math]::Max($a.Left, $b.Left)
+                        $overlapH = [Math]::Min($a.Bottom, $b.Bottom) - [Math]::Max($a.Top, $b.Top)
+                        ($overlapW -le 0 -or $overlapH -le 0) | Should Be $true
+                    }
+                }
+            }
+        }
+    }
+
+    Context 'Focus1Plus2 mode' {
+        It 'computes 58% primary left pane, 2 equal vertical right panes, and hidden standby slot 3 on 2560x1600' {
+            $work = [PSCustomObject]@{ Left = 0; Top = 0; Right = 2560; Bottom = 1600 }
+            $rects = Get-WorkbenchLayoutRects -WorkArea $work -Mode 'Focus1Plus2' -PrimaryRatio 0.58
+            $rects.Count | Should Be 4
+
+            $expectedSplitX = [int][Math]::Round(2560 * 0.58) # 1485
+            $rects[0].Left | Should Be 0
+            $rects[0].Top | Should Be 0
+            $rects[0].Right | Should Be $expectedSplitX
+            $rects[0].Bottom | Should Be 1600
+            $rects[0].IsHidden | Should Be $false
+
+            # Right 2 stacked seamlessly from 0 to 1600; slot 3 hidden standby
+            $rects[1].Left | Should Be $expectedSplitX
+            $rects[1].Top | Should Be 0
+            $rects[1].Right | Should Be 2560
+            $rects[1].Bottom | Should Be 800
+            $rects[1].IsHidden | Should Be $false
+
+            $rects[2].Left | Should Be $expectedSplitX
+            $rects[2].Top | Should Be 800
+            $rects[2].Right | Should Be 2560
+            $rects[2].Bottom | Should Be 1600
+            $rects[2].IsHidden | Should Be $false
+
+            $rects[3].IsHidden | Should Be $true
+        }
+
+        It 'clamps out-of-range PrimaryRatio to [0.50, 0.65] and preserves exact total coverage' {
+            $work = [PSCustomObject]@{ Left = 0; Top = 48; Right = 2560; Bottom = 1552 }
+            $rectsLow = Get-WorkbenchLayoutRects -WorkArea $work -Mode 'Focus1Plus2' -PrimaryRatio 0.30
+            $rects50  = Get-WorkbenchLayoutRects -WorkArea $work -Mode 'Focus1Plus2' -PrimaryRatio 0.50
+            $rectsLow[0].Right | Should Be $rects50[0].Right
+
+            $rectsHigh = Get-WorkbenchLayoutRects -WorkArea $work -Mode 'Focus1Plus2' -PrimaryRatio 0.90
+            $rects65   = Get-WorkbenchLayoutRects -WorkArea $work -Mode 'Focus1Plus2' -PrimaryRatio 0.65
+            $rectsHigh[0].Right | Should Be $rects65[0].Right
+
+            $expectedArea = [long]($work.Right - $work.Left) * ($work.Bottom - $work.Top)
+            $sum = [long]0
+            foreach ($r in $rectsHigh) {
+                if (-not $r.IsHidden) {
+                    $sum += [long]($r.Right - $r.Left) * ($r.Bottom - $r.Top)
+                }
+            }
+            $sum | Should Be $expectedArea
+        }
+
+        It 'deducts Master Top Bar height seamlessly in both Grid2x2 and Focus1Plus2' {
+            $work = [PSCustomObject]@{ Left = 0; Top = 0; Right = 2560; Bottom = 1516 }
+            $bar = Get-MasterTopBarRect -WorkArea $work -BarHeight 56
+            $bar.Top | Should Be 0
+            $bar.Bottom | Should Be 56
+            $bar.Width | Should Be 2560
+
+            $r2 = Get-WorkbenchLayoutRects -WorkArea $work -Mode 'Grid2x2' -TopBarHeight 56
+            $r2[0].Top | Should Be 56
+            $r2[1].Top | Should Be 56
+            $r2[2].Top | Should Be $r2[0].Bottom
+            $r2[3].Bottom | Should Be 1516
+
+            $r12 = Get-WorkbenchLayoutRects -WorkArea $work -Mode 'Focus1Plus2' -PrimaryRatio 0.58 -TopBarHeight 56
+            $r12[0].Top | Should Be 56
+            $r12[0].Bottom | Should Be 1516
+            $r12[1].Top | Should Be 56
+            $r12[2].Top | Should Be $r12[1].Bottom
+            $r12[2].Bottom | Should Be 1516
+            $r12[3].IsHidden | Should Be $true
+        }
+
+        It 'keeps Grid2x2 strictly symmetric and reports conflict instead of shifting dividers when WorkBuddy min exceeds 50%' {
+            $work = [PSCustomObject]@{ Left = 0; Top = 0; Right = 2560; Bottom = 1600 }
+            # 模拟 WorkBuddy 在 175% 缩放下的真实硬性最小尺寸 1400x1050（其余三窗可压缩）
+            $minSizes = @(
+                [PSCustomObject]@{ MinWidth = 900; MinHeight = 400 },
+                [PSCustomObject]@{ MinWidth = 500; MinHeight = 400 },
+                [PSCustomObject]@{ MinWidth = 900; MinHeight = 450 },
+                [PSCustomObject]@{ MinWidth = 1400; MinHeight = 1050 }
+            )
+            $base = @(Get-WorkbenchLayoutRects -WorkArea $work -Mode 'Grid2x2' -TopBarHeight 56 -PaneGapPx 8 -StagePaddingPx 6)
+            $res = Resolve-ZeroOverlapLayoutRects -WorkArea $work -Mode 'Grid2x2' -TopBarHeight 56 -MinSizes $minSizes -PaneGapPx 8 -StagePaddingPx 6
+
+            # 新契约：单窗最小尺寸放不下时**不得移动十字线**（否则会压扁其它格子并制造重叠）
+            for ($i = 0; $i -lt 4; $i++) {
+                $res.Rects[$i].Left | Should Be $base[$i].Left
+                $res.Rects[$i].Top | Should Be $base[$i].Top
+                $res.Rects[$i].Right | Should Be $base[$i].Right
+                $res.Rects[$i].Bottom | Should Be $base[$i].Bottom
+            }
+            ($res.Rects[0].Width) | Should Be ($res.Rects[1].Width)
+            ($res.Rects[0].Height) | Should Be ($res.Rects[2].Height)
+
+            # 必须如实上报不可行（由调用方记录该窗真实最小尺寸并贴住自身格子）
+            $res.FeasibleZeroOverlap | Should Be $false
+            $res.ConflictMessage | Should Not BeNullOrEmpty
+
+            # 几何本身仍零重叠、不越界
+            $check = Test-LayoutZeroOverlap -Rects $res.Rects -WorkArea $work -TopBarHeight 56
+            $check.ZeroOverlap | Should Be $true
+            $check.MaxOverlapArea | Should Be 0
+            $check.OutOfBounds | Should Be $false
+            $res.Rects[3].Right | Should Be 2554
+            $res.Rects[3].Bottom | Should Be 1594
+        }
+
+        It 'dynamically redistributes Focus1Plus2 heights for zero overlap when feasible, and reports conflict honestly when infeasible' {
+            $work = [PSCustomObject]@{ Left = 0; Top = 0; Right = 2560; Bottom = 1600 }
+            # Feasible case: Gemini(300) + DSH(900) = 1200 <= 1544
+            $feasibleMin = @(
+                [PSCustomObject]@{ MinWidth = 1000; MinHeight = 800 },
+                [PSCustomObject]@{ MinWidth = 600; MinHeight = 300 },
+                [PSCustomObject]@{ MinWidth = 800; MinHeight = 900 },
+                [PSCustomObject]@{ MinWidth = 800; MinHeight = 600 }
+            )
+            $res = Resolve-ZeroOverlapLayoutRects -WorkArea $work -Mode 'Focus1Plus2' -PrimaryRatio 0.58 -TopBarHeight 56 -MinSizes $feasibleMin
+            $res.FeasibleZeroOverlap | Should Be $true
+            $chk = Test-LayoutZeroOverlap -Rects $res.Rects -WorkArea $work -TopBarHeight 56
+            $chk.ZeroOverlap | Should Be $true
+            ($res.Rects[1].Height -ge 300) | Should Be $true
+            ($res.Rects[2].Height -ge 900) | Should Be $true
+            $res.Rects[3].IsHidden | Should Be $true
+
+            # Infeasible case: 2 right windows each demanding 1050px (> 1544 total)
+            $infeasibleMin = @(
+                [PSCustomObject]@{ MinWidth = 1000; MinHeight = 800 },
+                [PSCustomObject]@{ MinWidth = 600; MinHeight = 1050 },
+                [PSCustomObject]@{ MinWidth = 800; MinHeight = 1050 },
+                [PSCustomObject]@{ MinWidth = 1400; MinHeight = 1050 }
+            )
+            $resInf = Resolve-ZeroOverlapLayoutRects -WorkArea $work -Mode 'Focus1Plus2' -PrimaryRatio 0.58 -TopBarHeight 56 -MinSizes $infeasibleMin
+            $resInf.FeasibleZeroOverlap | Should Be $false
+            $resInf.ConflictMessage | Should Not BeNullOrEmpty
+        }
+    }
+
+    Context 'Split1x2 and Zoom mode' {
+        It 'computes Split1x2 5:5 layout hiding slots 2 and 3 and ZoomedPaneRect' {
+            $work = [PSCustomObject]@{ Left = 0; Top = 0; Right = 2560; Bottom = 1600 }
+            $rects = Get-WorkbenchLayoutRects -WorkArea $work -Mode 'Split1x2' -TopBarHeight 56
+            $rects.Count | Should Be 4
+            $rects[0].Left | Should Be 0
+            $rects[0].Top | Should Be 56
+            $rects[0].Right | Should Be 1280
+            $rects[0].Bottom | Should Be 1600
+            ([bool]$rects[0].IsHidden) | Should Be $false
+
+            $rects[1].Left | Should Be 1280
+            $rects[1].Top | Should Be 56
+            $rects[1].Right | Should Be 2560
+            $rects[1].Bottom | Should Be 1600
+            ([bool]$rects[1].IsHidden) | Should Be $false
+
+            ([bool]$rects[2].IsHidden) | Should Be $true
+            ([bool]$rects[3].IsHidden) | Should Be $true
+
+            $chk = Test-LayoutZeroOverlap -Rects $rects -WorkArea $work -TopBarHeight 56
+            $chk.ZeroOverlap | Should Be $true
+
+            $resSplit = Resolve-ZeroOverlapLayoutRects -WorkArea $work -Mode 'Split1x2' -TopBarHeight 56
+            $resSplit.FeasibleZeroOverlap | Should Be $true
+            ([bool]$resSplit.Rects[2].IsHidden) | Should Be $true
+            ([bool]$resSplit.Rects[3].IsHidden) | Should Be $true
+
+            $zoom = Get-ZoomedPaneRect -WorkArea $work -TopBarHeight 56
+            $zoom.Left | Should Be 0
+            $zoom.Top | Should Be 56
+            $zoom.Right | Should Be 2560
+            $zoom.Bottom | Should Be 1600
+        }
+    }
+}
+
+Describe 'ConfigManager' {
+    It 'creates default configuration matching required initial slot mappings' {
+        $cfg = New-DefaultWorkbenchConfig
+        $cfg.Mode | Should Be 'Grid2x2'
+        ([double]$cfg.PrimaryRatio) | Should Be 0.58
+        ([double]$cfg.GridSplitX) | Should Be 0.50
+        ([double]$cfg.GridSplitY) | Should Be 0.50
+        $cfg.Hotkey | Should Be 'Ctrl+Alt+Space'
+        $cfg.AltTabToggleHotkey | Should Be 'Alt+Oem3'
+        $cfg.ZoomHotkey | Should Be 'Alt+Q'
+        ($cfg.SlotHotkeys -join ',') | Should Be 'Alt+1,Alt+2,Alt+3,Alt+4'
+        $cfg.AutoLaunchOnStart | Should Be $true
+        $cfg.LinkGroupEnabled | Should Be $true
+        $cfg.SingleAltTabMode | Should Be $true
+        ([int]$cfg.TopBarHeightDip) | Should Be 26
+        $cfg.BackdropEnabled | Should Be $true
+        $cfg.BackdropColor | Should Be '#0D1017'
+        $cfg.Tools.antigravity.Arguments | Should Be '--force-device-scale-factor=1.25'
+        $cfg.Tools.dsh.Arguments | Should Be '--force-device-scale-factor=1.0'
+        $cfg.Tools.workbuddy.Arguments | Should Be '--force-device-scale-factor=1.0'
+
+        ($cfg.Layouts.Grid2x2 -join ',') | Should Be 'antigravity,gemini,dsh,workbuddy'
+        ($cfg.Layouts.Focus1Plus2 -join ',') | Should Be 'antigravity,gemini,dsh,workbuddy'
+        ($cfg.Layouts.Split1x2 -join ',') | Should Be 'antigravity,gemini,dsh,workbuddy'
+    }
+
+    It 'persists and reloads config with UTF-8 fidelity' {
+        $tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("wb_test_" + [Guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
+        $cfgPath = Join-Path $tmpDir 'config.json'
+
+        try {
+            $cfg = New-DefaultWorkbenchConfig
+            $cfg.Mode = 'Focus1Plus2'
+            $cfg.PrimaryRatio = 0.62
+            $cfg.GridSplitX = 0.45
+            $cfg.GridSplitY = 0.40
+            $cfg.LinkGroupEnabled = $false
+            $cfg.SingleAltTabMode = $false
+            $cfg.TopBarHeightDip = 36
+            $cfg.BackdropEnabled = $false
+            $cfg.BackdropColor = '#1E293B'
+            $cfg.Tools.gemini.DisplayName = 'Gemini 网页版'
+            Save-WorkbenchConfig -Config $cfg -Path $cfgPath
+
+            (Test-Path $cfgPath) | Should Be $true
+            $loaded = Read-WorkbenchConfig -Path $cfgPath
+            $loaded.Mode | Should Be 'Focus1Plus2'
+            ([double]$loaded.PrimaryRatio) | Should Be 0.62
+            ([double]$loaded.GridSplitX) | Should Be 0.45
+            ([double]$loaded.GridSplitY) | Should Be 0.40
+            $loaded.LinkGroupEnabled | Should Be $false
+            $loaded.SingleAltTabMode | Should Be $false
+            ([int]$loaded.TopBarHeightDip) | Should Be 36
+            $loaded.BackdropEnabled | Should Be $false
+            $loaded.BackdropColor | Should Be '#1E293B'
+            $loaded.Tools.gemini.DisplayName | Should Be 'Gemini 网页版'
+            ($loaded.Layouts.Focus1Plus2 -join ',') | Should Be 'antigravity,gemini,dsh,workbuddy'
+        } finally {
+            Remove-Item -Path $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    It 'swaps arbitrary two slots and promotes right slot to primary in Focus1Plus2' {
+        $cfg = New-DefaultWorkbenchConfig
+        $cfg.Mode = 'Grid2x2'
+        $swapped = Swap-WorkbenchSlots -Config $cfg -IndexA 0 -IndexB 3
+        ($swapped.Layouts.Grid2x2 -join ',') | Should Be 'workbuddy,gemini,dsh,antigravity'
+
+        $roundTrip = Swap-WorkbenchSlots -Config $swapped -IndexA 0 -IndexB 3
+        ($roundTrip.Layouts.Grid2x2 -join ',') | Should Be 'antigravity,gemini,dsh,workbuddy'
+
+        $cfg.Mode = 'Focus1Plus2'
+        $promoted = Promote-SlotToPrimary -Config $cfg -SlotIndex 1
+        ($promoted.Layouts.Focus1Plus2 -join ',') | Should Be 'gemini,antigravity,dsh,workbuddy'
+    }
+
+    It 'recovers gracefully to defaults when config.json is corrupted or missing fields and migrates Focus1Plus3' {
+        $tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("wb_corrupt_" + [Guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
+        $cfgPath = Join-Path $tmpDir 'config.json'
+
+        try {
+            Set-Content -Path $cfgPath -Value '{ bad json !!!' -Encoding UTF8
+            $recovered = Read-WorkbenchConfig -Path $cfgPath
+            $recovered.Mode | Should Be 'Grid2x2'
+            ($recovered.Layouts.Grid2x2 -join ',') | Should Be 'antigravity,gemini,dsh,workbuddy'
+
+            Set-Content -Path $cfgPath -Value '{"Mode":"Focus1Plus3","Layouts":{"Focus1Plus3":["dsh","gemini","antigravity","workbuddy"]}}' -Encoding UTF8
+            $partial = Read-WorkbenchConfig -Path $cfgPath
+            $partial.Mode | Should Be 'Focus1Plus2'
+            ([double]$partial.PrimaryRatio) | Should Be 0.58
+            $partial.Layouts.Focus1Plus2.Count | Should Be 4
+            ($partial.Layouts.Focus1Plus2 -join ',') | Should Be 'dsh,gemini,antigravity,workbuddy'
+        } finally {
+            Remove-Item -Path $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+Describe 'WindowMatcher and ProxyGate Guardrails' {
+    It 'strictly selects Gemini PWA/app window and rejects normal multi-tab Edge windows' {
+        $windows = @(
+            [PSCustomObject]@{ Hwnd = [IntPtr]101; ProcessName = 'msedge'; Title = 'Google Gemini - Personal - Microsoft Edge'; ClassName = 'Chrome_WidgetWin_1'; ExePath = 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe' },
+            [PSCustomObject]@{ Hwnd = [IntPtr]102; ProcessName = 'msedge'; Title = 'Gemini - Work - Microsoft​ Edge'; ClassName = 'Chrome_WidgetWin_1'; ExePath = 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe' },
+            [PSCustomObject]@{ Hwnd = [IntPtr]103; ProcessName = 'msedge'; Title = '新建标签页 和另外 4 个页面 - 个人 - Microsoft Edge'; ClassName = 'Chrome_WidgetWin_1'; ExePath = 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe' },
+            [PSCustomObject]@{ Hwnd = [IntPtr]104; ProcessName = 'msedge'; Title = 'Google Gemini'; ClassName = 'Chrome_WidgetWin_1'; ExePath = 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe' }
+        )
+
+        $matched = Select-GeminiAppWindow -Windows $windows
+        $matched | Should Not BeNullOrEmpty
+        $matched.Hwnd | Should Be ([IntPtr]104)
+
+        $onlyRegularEdge = $windows | Where-Object { $_.Hwnd -ne ([IntPtr]104) }
+        $none = Select-GeminiAppWindow -Windows $onlyRegularEdge
+        $none | Should BeNullOrEmpty
+    }
+
+    It 'rejects any Edge window with HasBrowserTabBar=True even if title equals Google Gemini' {
+        $windows = @(
+            [PSCustomObject]@{ Hwnd = [IntPtr]301; ProcessName = 'msedge'; Title = 'Google Gemini'; ClassName = 'Chrome_WidgetWin_1'; HasBrowserTabBar = $true },
+            [PSCustomObject]@{ Hwnd = [IntPtr]302; ProcessName = 'msedge'; Title = 'Google Gemini'; ClassName = 'Chrome_WidgetWin_1'; HasBrowserTabBar = $false }
+        )
+
+        $matched = Select-GeminiAppWindow -Windows $windows
+        $matched | Should Not BeNullOrEmpty
+        $matched.Hwnd | Should Be ([IntPtr]302)
+
+        $onlyTabbed = @($windows[0])
+        (Select-GeminiAppWindow -Windows $onlyTabbed) | Should BeNullOrEmpty
+    }
+
+    It 'filters out WorkBuddy floating pet, tiny widget, and bubble windows in favor of main chat window' {
+        $toolCfg = (New-DefaultWorkbenchConfig).Tools.workbuddy
+        $windows = @(
+            [PSCustomObject]@{ Hwnd = [IntPtr]401; ProcessName = 'WorkBuddy'; Title = 'WorkBuddy 悬浮宠物'; ClassName = 'Chrome_WidgetWin_1'; WindowRect = [PSCustomObject]@{ Left = 100; Top = 100; Right = 280; Bottom = 280 } },
+            [PSCustomObject]@{ Hwnd = [IntPtr]402; ProcessName = 'WorkBuddy'; Title = 'WorkBuddy'; ClassName = 'Chrome_WidgetWin_1'; WindowRect = [PSCustomObject]@{ Left = 0; Top = 0; Right = 220; Bottom = 120 } },
+            [PSCustomObject]@{ Hwnd = [IntPtr]403; ProcessName = 'WorkBuddy'; Title = 'WorkBuddy'; ClassName = 'Chrome_WidgetWin_1'; WindowRect = [PSCustomObject]@{ Left = 200; Top = 100; Right = 1200; Bottom = 900 } }
+        )
+        $matched = Select-ToolWindow -ToolId 'workbuddy' -ToolConfig $toolCfg -Windows $windows
+        $matched | Should Not BeNullOrEmpty
+        $matched.Hwnd | Should Be ([IntPtr]403)
+    }
+
+    It 'matches full-sized and minimized AI windows with IsToolWindow=True while rejecting tiny non-minimized popups' {
+        $cfg = New-DefaultWorkbenchConfig
+
+        $agNormalTool = [PSCustomObject]@{ Hwnd = [IntPtr]501; ProcessName = 'Antigravity'; Title = 'Antigravity'; ClassName = 'Chrome_WidgetWin_1'; IsToolWindow = $true; IsMinimized = $false; DwmFrameRect = [PSCustomObject]@{ Left = 0; Top = 56; Right = 1280; Bottom = 828 } }
+        $agTinyTool   = [PSCustomObject]@{ Hwnd = [IntPtr]502; ProcessName = 'Antigravity'; Title = 'Antigravity'; ClassName = 'Chrome_WidgetWin_1'; IsToolWindow = $true; IsMinimized = $false; DwmFrameRect = [PSCustomObject]@{ Left = 0; Top = 0; Right = 240; Bottom = 160 } }
+        $agMinTool    = [PSCustomObject]@{ Hwnd = [IntPtr]503; ProcessName = 'Antigravity'; Title = 'Antigravity'; ClassName = 'Chrome_WidgetWin_1'; IsToolWindow = $true; IsMinimized = $true;  DwmFrameRect = [PSCustomObject]@{ Left = -32000; Top = -32000; Right = -31840; Bottom = -31972 } }
+
+        (Select-ToolWindow -ToolId 'antigravity' -ToolConfig $cfg.Tools.antigravity -Windows @($agTinyTool)) | Should BeNullOrEmpty
+        (Select-ToolWindow -ToolId 'antigravity' -ToolConfig $cfg.Tools.antigravity -Windows @($agTinyTool, $agNormalTool)).Hwnd | Should Be ([IntPtr]501)
+        (Select-ToolWindow -ToolId 'antigravity' -ToolConfig $cfg.Tools.antigravity -Windows @($agMinTool)).Hwnd | Should Be ([IntPtr]503)
+
+        $wbMinTool = [PSCustomObject]@{ Hwnd = [IntPtr]504; ProcessName = 'WorkBuddy'; Title = 'WorkBuddy'; ClassName = 'Chrome_WidgetWin_1'; IsToolWindow = $true; IsMinimized = $true; DwmFrameRect = [PSCustomObject]@{ Left = -32000; Top = -32000; Right = -31840; Bottom = -31972 } }
+        (Select-ToolWindow -ToolId 'workbuddy' -ToolConfig $cfg.Tools.workbuddy -Windows @($wbMinTool)).Hwnd | Should Be ([IntPtr]504)
+
+        $gemNormalTool = [PSCustomObject]@{ Hwnd = [IntPtr]505; ProcessName = 'msedge'; Title = 'gemini.google.com_/'; ClassName = 'Chrome_WidgetWin_1'; HasBrowserTabBar = $false; IsToolWindow = $true; IsMinimized = $false; DwmFrameRect = [PSCustomObject]@{ Left = 1280; Top = 56; Right = 2560; Bottom = 828 } }
+        $gemTinyTool   = [PSCustomObject]@{ Hwnd = [IntPtr]506; ProcessName = 'msedge'; Title = 'Google Gemini'; ClassName = 'Chrome_WidgetWin_1'; HasBrowserTabBar = $false; IsToolWindow = $true; IsMinimized = $false; DwmFrameRect = [PSCustomObject]@{ Left = 0; Top = 0; Right = 220; Bottom = 140 } }
+        $gemMinTool    = [PSCustomObject]@{ Hwnd = [IntPtr]507; ProcessName = 'msedge'; Title = 'Google Gemini'; ClassName = 'Chrome_WidgetWin_1'; HasBrowserTabBar = $false; IsToolWindow = $true; IsMinimized = $true;  DwmFrameRect = [PSCustomObject]@{ Left = -32000; Top = -32000; Right = -31840; Bottom = -31972 } }
+
+        (Select-GeminiAppWindow -Windows @($gemTinyTool)) | Should BeNullOrEmpty
+        (Select-GeminiAppWindow -Windows @($gemTinyTool, $gemNormalTool)).Hwnd | Should Be ([IntPtr]505)
+        (Select-GeminiAppWindow -Windows @($gemMinTool)).Hwnd | Should Be ([IntPtr]507)
+    }
+
+    It 'never calls ProxyGate when Antigravity is already running, and uses exact ProxyGate command when absent' {
+        $cfg = New-DefaultWorkbenchConfig
+        $runningProcs = @('Antigravity', 'DeepSeek Harness', 'WorkBuddy', 'msedge')
+        $windowsRunning = @(
+            [PSCustomObject]@{ Hwnd = [IntPtr]201; ProcessName = 'Antigravity'; Title = 'Antigravity'; ClassName = 'Chrome_WidgetWin_1'; ExePath = $cfg.Tools.antigravity.ExePath },
+            [PSCustomObject]@{ Hwnd = [IntPtr]202; ProcessName = 'msedge'; Title = 'Google Gemini'; ClassName = 'Chrome_WidgetWin_1'; ExePath = '' },
+            [PSCustomObject]@{ Hwnd = [IntPtr]203; ProcessName = 'DeepSeek Harness'; Title = 'DeepSeek Harness'; ClassName = 'Chrome_WidgetWin_1'; ExePath = $cfg.Tools.dsh.ExePath },
+            [PSCustomObject]@{ Hwnd = [IntPtr]204; ProcessName = 'WorkBuddy'; Title = 'WorkBuddy'; ClassName = 'Chrome_WidgetWin_1'; ExePath = $cfg.Tools.workbuddy.ExePath }
+        )
+
+        $planReuse = Get-LaunchPlan -Config $cfg -Windows $windowsRunning -RunningProcessNames $runningProcs
+        $agStep = $planReuse | Where-Object { $_.ToolId -eq 'antigravity' }
+        $agStep.Action | Should Be 'ReuseOnly'
+        @($planReuse | Where-Object { $_.Action -ne 'ReuseOnly' }).Count | Should Be 0
+
+        # When Antigravity is NOT running and has no window
+        $planLaunch = Get-LaunchPlan -Config $cfg -Windows @() -RunningProcessNames @()
+        $agLaunch = $planLaunch | Where-Object { $_.ToolId -eq 'antigravity' }
+        $agLaunch.Action | Should Be 'LaunchViaProxyGate'
+        $agLaunch.FilePath | Should Be 'powershell.exe'
+        $agLaunch.Arguments | Should Match 'ProxyGate\.ps1'
+        $agLaunch.Arguments | Should Match '-App antigravity'
+        $agLaunch.Arguments | Should Match '-ProxyPort 7890'
+        $agLaunch.Arguments | Should Match '-AllowTun'
+        $agLaunch.Arguments | Should Match 'Antigravity\.exe'
+        $agLaunch.Arguments | Should Match '-ExtraArgs "--force-device-scale-factor=1\.25"'
+
+        $geminiLaunch = $planLaunch | Where-Object { $_.ToolId -eq 'gemini' }
+        $geminiLaunch.Action | Should Be 'Launch'
+        $geminiLaunch.Arguments | Should Match '--app=https://gemini\.google\.com'
+    }
+}
+
+Describe 'MasterTopBarUI Native Integration' {
+    It 'verifies all Win32Native static and instance method calls across scripts exist with public visibility' {
+        . (Join-Path $srcDir 'WindowController.ps1')
+        Initialize-Win32Native
+
+        $psTargets = @(Get-ChildItem -Path $root -Filter '*.ps1') + @(Get-ChildItem -Path $srcDir -Filter '*.ps1')
+        $staticFlags = [System.Reflection.BindingFlags]::Public -bor [System.Reflection.BindingFlags]::Static
+        $missingMembers = @()
+
+        foreach ($file in $psTargets) {
+            $content = [System.IO.File]::ReadAllText($file.FullName, [System.Text.Encoding]::UTF8)
+            $rx = [regex]'\[Workbench\.Native\.(\w+)\]::(\w+)'
+            foreach ($m in $rx.Matches($content)) {
+                $typeName = $m.Groups[1].Value
+                $memberName = $m.Groups[2].Value
+                $fullType = ("Workbench.Native." + $typeName) -as [type]
+                if ($null -eq $fullType) {
+                    $missingMembers += "$($file.Name): missing type Workbench.Native.$typeName"
+                    continue
+                }
+                if ($fullType.GetMember($memberName, $staticFlags).Count -eq 0) {
+                    $missingMembers += "$($file.Name): $typeName::$memberName is not public static"
+                }
+            }
+        }
+
+        ($missingMembers -join '; ') | Should Be ''
+
+        $instFlags = [System.Reflection.BindingFlags]::Public -bor [System.Reflection.BindingFlags]::Instance
+        $linkType = [Workbench.Native.ForegroundLinkController]
+        foreach ($mName in @('Start', 'UpdateManagedWindows', 'SetBackdropWindow', 'SetEnabled', 'SetSingleAltTabMode', 'SwitchBetweenWorkspaceAndExternal', 'SuppressDirectExitBriefly', 'DirectAltTabExitCount', 'IsHookActive', 'LastActiveAiHwnd', 'Dispose')) {
+            ($linkType.GetMember($mName, $instFlags).Count -gt 0) | Should Be $true
+        }
+        ($linkType.GetMember('EvaluateSingleAltTabDirectExit', $staticFlags).Count -gt 0) | Should Be $true
+
+        $win32Type = [Workbench.Native.Win32Api]
+        foreach ($mName in @('SetCurrentProcessAppUserModelId', 'SetWindowAppUserModelProperties', 'SetShortcutAppUserModelId', 'SetWindowIconsFromFile', 'TrySetWindowCornerPreference', 'NudgeBottomEdgeTo', 'FocusWindow', 'IsCursorInsideTaskbar', 'FindNearestExternalNormalWindow')) {
+            ($win32Type.GetMember($mName, $staticFlags).Count -gt 0) | Should Be $true
+        }
+
+        $altType = [Workbench.Native.AltTabStyleManager]
+        foreach ($mName in @('LoadBackupEntries', 'ApplySingleAltTabStyles', 'RestoreAllStyles', 'Dispose')) {
+            ($altType.GetMember($mName, $instFlags).Count -gt 0) | Should Be $true
+        }
+    }
+
+    It 'evaluates EvaluateSingleAltTabDirectExit conditions accurately' {
+        . (Join-Path $srcDir 'WindowController.ps1')
+        Initialize-Win32Native
+        $t = [Workbench.Native.ForegroundLinkController]
+        # AI window -> TopBar with singleAltTab=true, cursor outside TopBar & Taskbar, LMB up, not suppressed -> True
+        $t::EvaluateSingleAltTabDirectExit($true,  $true,  $true,  $false, $false, $false, $false) | Should Be $true
+        # External window -> TopBar -> False
+        $t::EvaluateSingleAltTabDirectExit($false, $true,  $true,  $false, $false, $false, $false) | Should Be $false
+        # Target is not TopBar -> False
+        $t::EvaluateSingleAltTabDirectExit($true,  $false, $true,  $false, $false, $false, $false) | Should Be $false
+        # SingleAltTabMode off -> False
+        $t::EvaluateSingleAltTabDirectExit($true,  $true,  $false, $false, $false, $false, $false) | Should Be $false
+        # Cursor inside TopBar -> False
+        $t::EvaluateSingleAltTabDirectExit($true,  $true,  $true,  $true,  $false, $false, $false) | Should Be $false
+        # Cursor inside Taskbar -> False
+        $t::EvaluateSingleAltTabDirectExit($true,  $true,  $true,  $false, $true,  $false, $false) | Should Be $false
+        # Left mouse button held down -> False
+        $t::EvaluateSingleAltTabDirectExit($true,  $true,  $true,  $false, $false, $true,  $false) | Should Be $false
+        # Temporarily suppressed -> False
+        $t::EvaluateSingleAltTabDirectExit($true,  $true,  $true,  $false, $false, $false, $true)  | Should Be $false
+    }
+
+    It 'verifies workbench.ico frames, Workbench.exe, and Toggle-AutoStart.ps1' {
+        $icoPath = Join-Path $root 'assets\workbench.ico'
+        $exePath = Join-Path $root 'Workbench.exe'
+        (Test-Path -LiteralPath $icoPath) | Should Be $true
+        (Test-Path -LiteralPath $exePath) | Should Be $true
+        ((Get-Item -LiteralPath $exePath).Length -gt 4096) | Should Be $true
+
+        $bytes = [System.IO.File]::ReadAllBytes($icoPath)
+        [BitConverter]::ToUInt16($bytes, 0) | Should Be 0
+        [BitConverter]::ToUInt16($bytes, 2) | Should Be 1
+        $count = [BitConverter]::ToUInt16($bytes, 4)
+        $count | Should Be 4
+        $dims = @()
+        for ($i = 0; $i -lt $count; $i++) {
+            $off = 6 + ($i * 16)
+            $w = [int]$bytes[$off]
+            if ($w -eq 0) { $w = 256 }
+            $dims += $w
+        }
+        ($dims -join ',') | Should Be '16,32,48,256'
+
+        foreach ($scriptName in @('Start-OnLogonWaitProxy.ps1', 'Toggle-AutoStart.ps1')) {
+            $sp = Join-Path $root $scriptName
+            (Test-Path -LiteralPath $sp) | Should Be $true
+            $tok = $null; $errs = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($sp, [ref]$tok, [ref]$errs)
+            $errs.Count | Should Be 0
+        }
+
+        $testRegKey = "HKCU:\Software\Workbench_Test_" + [Guid]::NewGuid().ToString('N')
+        $toggleScript = Join-Path $root 'Toggle-AutoStart.ps1'
+        try {
+            $st0 = & $toggleScript -Status -RunKeyPath $testRegKey -ValueName 'TestEntry'
+            $st0.Enabled | Should Be $false
+            $st0.Status | Should Be 'Disabled'
+
+            $st1 = & $toggleScript -Enable -RunKeyPath $testRegKey -ValueName 'TestEntry'
+            $st1.Enabled | Should Be $true
+            $st1.Status | Should Be 'Enabled'
+            $st1.Command | Should Match 'Start-OnLogonWaitProxy\.ps1'
+
+            $st2 = & $toggleScript -Disable -RunKeyPath $testRegKey -ValueName 'TestEntry'
+            $st2.Enabled | Should Be $false
+            $st2.Status | Should Be 'Disabled'
+        } finally {
+            if (Test-Path -LiteralPath $testRegKey) {
+                Remove-Item -LiteralPath $testRegKey -Recurse -Force -ErrorAction SilentlyContinue
+            }
+        }
+    }
+
+    It 'instantiates real MasterTopBarUI and executes ApplyAlignAndLink without method signature errors' {
+        $uiBody = @'
+param([string]$RootDir)
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+. (Join-Path $RootDir 'src\WindowController.ps1')
+. (Join-Path $RootDir 'src\WindowController.ps1')
+. (Join-Path $RootDir 'src\MasterTopBarUI.ps1')
+Initialize-Win32Native
+Initialize-Win32Native
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+
+$tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("wb_pester_ui_" + [Guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
+$forms = New-Object System.Collections.ArrayList
+$ctx = $null
+
+try {
+    $metrics = [Workbench.Native.Win32Api]::GetPrimaryMonitorMetrics()
+    $wa = $metrics.WorkArea
+
+    $specs = @(
+        @{ Proc = 'Antigravity';      Title = 'Antigravity';      HasTab = $false; Bounds = @(0,   56,  640, 420) },
+        @{ Proc = 'msedge';           Title = 'Google Gemini';    HasTab = $false; Bounds = @(640, 56,  640, 420) },
+        @{ Proc = 'DeepSeek Harness'; Title = 'DeepSeek Harness'; HasTab = $false; Bounds = @(0,   476, 640, 420) },
+        @{ Proc = 'WorkBuddy';        Title = 'WorkBuddy';        HasTab = $false; Bounds = @(640, 476, 640, 420) }
+    )
+
+    foreach ($sp in $specs) {
+        $f = New-Object System.Windows.Forms.Form
+        $f.Text = $sp.Title
+        $f.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::Sizable
+        $f.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual
+        $b = $sp.Bounds
+        $f.Bounds = New-Object System.Drawing.Rectangle($b[0], $b[1], $b[2], $b[3])
+        $f.ShowInTaskbar = $true
+        $f.Show()
+        [void]$forms.Add($f)
+    }
+    [System.Windows.Forms.Application]::DoEvents()
+    Start-Sleep -Milliseconds 100
+    [System.Windows.Forms.Application]::DoEvents()
+
+    $mockWins = @()
+    for ($i = 0; $i -lt 4; $i++) {
+        $sp = $specs[$i]
+        $b = $sp.Bounds
+        $rectObj = [PSCustomObject]@{ Left = $b[0]; Top = $b[1]; Right = ($b[0] + $b[2]); Bottom = ($b[1] + $b[3]) }
+        $mockWins += [PSCustomObject]@{
+            Hwnd             = $forms[$i].Handle
+            ProcessName      = $sp.Proc
+            ExePath          = ''
+            ClassName        = 'Chrome_WidgetWin_1'
+            Title            = $sp.Title
+            WindowRect       = $rectObj
+            DwmFrameRect     = $rectObj
+            IsMinimized      = $false
+            IsMaximized      = $false
+            HasBrowserTabBar = $sp.HasTab
+            IsToolWindow     = $false
+        }
+    }
+
+    $tmpCfgPath = Join-Path $tmpDir 'config.json'
+    $ctx = Build-MasterTopBarContext -ConfigPath $tmpCfgPath -SkipInitialAlign -SkipProxyCheck
+    if ($ctx.State.TopBarHwnd -eq [IntPtr]::Zero) { throw "TopBarHwnd was IntPtr.Zero" }
+    if ([int]$ctx.State.BarHeightDip -ne 26) { throw "Expected BarHeightDip=26, got $($ctx.State.BarHeightDip)" }
+    if ($null -eq $ctx.Window.Icon) { throw "Expected TopBar Window.Icon loaded from workbench.ico" }
+    if ($ctx.State.Controls['BtnExitZoom'].Visibility -ne [System.Windows.Visibility]::Collapsed) {
+        throw "Expected BtnExitZoom initially Collapsed"
+    }
+    if ([string]::IsNullOrWhiteSpace([string]$ctx.State.HotkeySummary)) {
+        throw "Expected HotkeySummary populated on SourceInitialized"
+    }
+    $bdHwnd = $ctx.State.BackdropHwnd
+    if ($bdHwnd -eq [IntPtr]::Zero) { throw "BackdropHwnd was IntPtr.Zero" }
+    if (([Workbench.Native.Win32Api]::GetWindowExStyle($ctx.State.TopBarHwnd) -band [long]0x8) -ne 0) {
+        throw "Expected TopBar to be non-topmost"
+    }
+    $bdEx = [Workbench.Native.Win32Api]::GetWindowExStyle($bdHwnd)
+    if (($bdEx -band [long]0x00000080) -eq 0 -or ($bdEx -band [long]0x08000000) -eq 0 -or ($bdEx -band [long]0x00000008) -ne 0 -or ($bdEx -band [long]0x00040000) -ne 0) {
+        throw "BackdropWindow ExStyle mismatch: $bdEx"
+    }
+    $visCheck = @([Workbench.Native.Win32Api]::EnumVisibleWindows())
+    $bdDto = $visCheck | Where-Object { $_.Hwnd -eq $bdHwnd } | Select-Object -First 1
+    $expectedBdTop = [int]$wa.Top + [int]$ctx.State.BarHeightPx
+    if ($null -eq $bdDto) { throw "BackdropWindow missing from EnumVisibleWindows" }
+    if ([int]$bdDto.DwmFrameRect.Top -ne $expectedBdTop -or [int]$bdDto.DwmFrameRect.Bottom -ne [int]$wa.Bottom) {
+        throw "BackdropWindow bounds mismatch: Top=$($bdDto.DwmFrameRect.Top) ExpectedTop=$expectedBdTop Bottom=$($bdDto.DwmFrameRect.Bottom) ExpectedBottom=$($wa.Bottom)"
+    }
+
+    # First align call starts hook & applies SingleAltTab styles
+    $res1 = & $ctx.ApplyAlignAndLink $false $mockWins $wa
+    if ($null -eq $res1) { throw "First ApplyAlignAndLink returned null" }
+    if ($ctx.State.Controls['TxtStatus'].Text -match '对齐异常') { throw "Unexpected align error 1: $($ctx.State.Controls['TxtStatus'].Text)" }
+    if ($ctx.State.ManagedHwnds.Count -ne 4) { throw "Expected 4 ManagedHwnds, got $($ctx.State.ManagedHwnds.Count)" }
+    if (-not $ctx.State.LinkController.IsHookActive) { throw "Expected LinkController.IsHookActive=True" }
+    if ([string]::IsNullOrWhiteSpace([string]$ctx.State.Controls['TxtStatus'].ToolTip)) { throw "Expected TxtStatus.ToolTip populated" }
+
+    # Second align call hits UpdateManagedWindows + LastActiveAiHwnd branch
+    $res2 = & $ctx.ApplyAlignAndLink $false $mockWins $wa
+    if ($null -eq $res2) { throw "Second ApplyAlignAndLink returned null" }
+    if ($ctx.State.Controls['TxtStatus'].Text -match '对齐异常') { throw "Unexpected align error 2: $($ctx.State.Controls['TxtStatus'].Text)" }
+
+    # Verify ToggleMinRestore hides and shows BackdropWindow synchronously
+    & $ctx.ToggleMinRestore
+    if (-not $ctx.State.GroupMinimized -or $ctx.BackdropWindow.IsVisible) {
+        throw "Expected BackdropWindow hidden when GroupMinimized=True"
+    }
+    & $ctx.ToggleMinRestore
+    if ($ctx.State.GroupMinimized -or -not $ctx.BackdropWindow.IsVisible) {
+        throw "Expected BackdropWindow visible when restored"
+    }
+
+    # Toggle SingleAltTab styles Off -> On explicitly exercising IsWindow / RestoreNormalAppWindowFlags
+    & $ctx.State.ApplyAltTabStyles $false ([IntPtr[]]$ctx.State.ManagedHwnds)
+    foreach ($h in $ctx.State.ManagedHwnds) {
+        if (([Workbench.Native.Win32Api]::GetWindowExStyle($h) -band [long]0x80) -ne 0) {
+            throw "Expected WS_EX_TOOLWINDOW cleared on $h"
+        }
+    }
+    & $ctx.State.ApplyAltTabStyles $true ([IntPtr[]]$ctx.State.ManagedHwnds)
+    if (-not (Test-Path -LiteralPath (Join-Path $tmpDir 'exstyle_backup.json'))) {
+        throw "Expected exstyle_backup.json written in temp dir"
+    }
+
+    # Verify ReportUiError writes full ToolTip and align_last.log
+    $errEx = New-Object System.Exception('SimulatedSignMismatch')
+    $errRec = New-Object System.Management.Automation.ErrorRecord($errEx, 'TestErrId', [System.Management.Automation.ErrorCategory]::InvalidOperation, $null)
+    & $ctx.State.ReportUiError '对齐异常' 'AlignErrorTest' $errRec
+    if ($ctx.State.Controls['TxtStatus'].Text -notmatch 'SimulatedSignMismatch') { throw "TxtStatus.Text did not reflect error" }
+    if ([string]$ctx.State.Controls['TxtStatus'].ToolTip -notmatch 'SimulatedSignMismatch') { throw "TxtStatus.ToolTip did not reflect error" }
+    $logText = [System.IO.File]::ReadAllText((Join-Path $tmpDir 'align_last.log'), [System.Text.Encoding]::UTF8)
+    if ($logText -notmatch 'AlignErrorTest' -or $logText -notmatch 'SimulatedSignMismatch') { throw "align_last.log did not record error" }
+
+    $ctx.State.IsExiting = $true
+    $ctx.Window.Close()
+    [System.Windows.Forms.Application]::DoEvents()
+    if ([Workbench.Native.Win32Api]::IsWindow($bdHwnd)) {
+        throw "Expected BackdropWindow destroyed after TopBar close"
+    }
+    foreach ($f in $forms) {
+        if (([Workbench.Native.Win32Api]::GetWindowExStyle($f.Handle) -band [long]0x80) -ne 0) {
+            throw "Expected WS_EX_TOOLWINDOW restored on close for $($f.Handle)"
+        }
+    }
+} finally {
+    if ($null -ne $ctx -and $null -ne $ctx.Window -and -not $ctx.State.IsExiting) {
+        try { $ctx.State.IsExiting = $true; $ctx.Window.Close() } catch { }
+    }
+    foreach ($f in $forms) {
+        try { $f.Close() } catch { }
+        try { $f.Dispose() } catch { }
+    }
+    Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+'@
+        $tmpChild = Join-Path ([System.IO.Path]::GetTempPath()) ("wb_pester_sta_" + [Guid]::NewGuid().ToString('N') + '.ps1')
+        try {
+            [System.IO.File]::WriteAllText($tmpChild, $uiBody, (New-Object System.Text.UTF8Encoding($true)))
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = 'powershell.exe'
+            $psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -STA -File `"$tmpChild`" -RootDir `"$root`""
+            $psi.UseShellExecute = $false
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            $psi.CreateNoWindow = $true
+            $p = [System.Diagnostics.Process]::Start($psi)
+            $outTask = $p.StandardOutput.ReadToEndAsync()
+            $errTask = $p.StandardError.ReadToEndAsync()
+            if (-not $p.WaitForExit(12000)) {
+                try { $p.Kill() } catch { }
+                throw 'STA MasterTopBarUI test timed out (>12s)'
+            }
+            if ($p.ExitCode -ne 0) {
+                throw "STA MasterTopBarUI test failed ($($p.ExitCode)): $($errTask.Result) $($outTask.Result)"
+            }
+        } finally {
+            Remove-Item -LiteralPath $tmpChild -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    It 'handles null or empty MinSizes and layout Rects safely without null-array indexing errors' {
+        $work = [PSCustomObject]@{ Left = 0; Top = 0; Right = 2560; Bottom = 1600 }
+        foreach ($mode in @('Grid2x2', 'Focus1Plus2', 'Split1x2')) {
+            $resNull = Resolve-ZeroOverlapLayoutRects -WorkArea $work -Mode $mode -TopBarHeight 46 -MinSizes $null
+            $resNull.FeasibleZeroOverlap | Should Be $true
+            $resNull.Rects.Count | Should Be 4
+
+            $resEmpty = Resolve-ZeroOverlapLayoutRects -WorkArea $work -Mode $mode -TopBarHeight 46 -MinSizes @()
+            $resEmpty.FeasibleZeroOverlap | Should Be $true
+            $resEmpty.Rects.Count | Should Be 4
+        }
+
+        $chkNull = Test-LayoutZeroOverlap -Rects $null -WorkArea $work -TopBarHeight 46
+        $chkNull.ZeroOverlap | Should Be $false
+
+        $chkEmpty = Test-LayoutZeroOverlap -Rects @() -WorkArea $work -TopBarHeight 46
+        $chkEmpty.ZeroOverlap | Should Be $false
+    }
+
+    It 'dispatches WM_HOTKEY and uninitialized or out-of-range slot arrays safely without null-array indexing errors' {
+        $hkBody = @'
+param([string]$RootDir)
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+Add-Type -TypeDefinition '
+using System;
+using System.Runtime.InteropServices;
+public static class HotkeyMsgProbe {
+    [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
+}
+'
+. (Join-Path $RootDir 'src\ConfigManager.ps1')
+. (Join-Path $RootDir 'src\LayoutEngine.ps1')
+. (Join-Path $RootDir 'src\WindowMatcher.ps1')
+. (Join-Path $RootDir 'src\WindowController.ps1')
+. (Join-Path $RootDir 'src\WindowController.ps1')
+. (Join-Path $RootDir 'src\MasterTopBarUI.ps1')
+Initialize-Win32Native
+
+$tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("wb_hk_reg_" + [Guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
+$ctx = $null
+try {
+    $ctx = Build-MasterTopBarContext -ConfigPath (Join-Path $tmpDir 'config.json') -SkipInitialAlign -SkipProxyCheck
+    $app = New-Object System.Windows.Application
+    $errCount = 0
+    $app.Add_DispatcherUnhandledException({
+        param($s, $e)
+        $e.Handled = $true
+        $script:errCount++
+        [Console]::Error.WriteLine($e.Exception.ToString())
+    })
+    $t = New-Object System.Windows.Threading.DispatcherTimer
+    $t.Interval = [TimeSpan]::FromMilliseconds(80)
+    $t.Tag = @{ Ctx = $ctx; App = $app }
+    $t.Add_Tick({
+        param($s, $e)
+        $s.Stop()
+        $c = $s.Tag.Ctx
+        $a = $s.Tag.App
+        try {
+            # Dispatch real WM_HOTKEY for Zoom (9003), Slot 0 (9010), and unknown id (9999)
+            foreach ($hkId in @(9003, 9010, 9999)) {
+                [void][HotkeyMsgProbe]::SendMessage($c.State.TopBarHwnd, 0x0312, [IntPtr]$hkId, [IntPtr]::Zero)
+            }
+            # Exercise uninitialized/null slot arrays and out-of-range indices
+            $c.State.SlotHotkeyIds = $null
+            $c.State.SlotHwnds = $null
+            $c.State.SlotOffline = $null
+            $c.State.ActiveSlotHotkeys = $null
+            & $c.ToggleSlotZoom 99
+            & $c.FocusSlotByIndex 99
+            & $c.RefreshBarUI
+            [void][HotkeyMsgProbe]::SendMessage($c.State.TopBarHwnd, 0x0312, [IntPtr]9999, [IntPtr]::Zero)
+        } finally {
+            $c.State.IsExiting = $true
+            $c.Window.Close()
+            $a.Shutdown()
+        }
+    })
+    $t.Start()
+    [void]$app.Run($ctx.Window)
+    if ($errCount -gt 0) { throw "DispatcherUnhandledException count=$errCount" }
+} finally {
+    if ($null -ne $ctx -and $null -ne $ctx.Window -and -not $ctx.State.IsExiting) {
+        try { $ctx.State.IsExiting = $true; $ctx.Window.Close() } catch { }
+    }
+    Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+'@
+        $tmpChild = Join-Path ([System.IO.Path]::GetTempPath()) ("wb_pester_hk_" + [Guid]::NewGuid().ToString('N') + '.ps1')
+        try {
+            [System.IO.File]::WriteAllText($tmpChild, $hkBody, (New-Object System.Text.UTF8Encoding($true)))
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = 'powershell.exe'
+            $psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -STA -File `"$tmpChild`" -RootDir `"$root`""
+            $psi.UseShellExecute = $false
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            $psi.CreateNoWindow = $true
+            $p = [System.Diagnostics.Process]::Start($psi)
+            $outTask = $p.StandardOutput.ReadToEndAsync()
+            $errTask = $p.StandardError.ReadToEndAsync()
+            if (-not $p.WaitForExit(12000)) {
+                try { $p.Kill() } catch { }
+                throw 'STA hotkey regression test timed out (>12s)'
+            }
+            if ($p.ExitCode -ne 0) {
+                throw "STA hotkey regression test failed ($($p.ExitCode)): $($errTask.Result) $($outTask.Result)"
+            }
+        } finally {
+            Remove-Item -LiteralPath $tmpChild -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    It 'marks slot offline when window handle is hidden to tray or minimized, and wakes it on FocusSlotByIndex' {
+        $trayBody = @'
+param([string]$RootDir)
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+. (Join-Path $RootDir 'src\WindowController.ps1')
+. (Join-Path $RootDir 'src\WindowController.ps1')
+. (Join-Path $RootDir 'src\MasterTopBarUI.ps1')
+Initialize-Win32Native
+Initialize-Win32Native
+
+$tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("wb_tray_" + [Guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
+$form = $null
+$ctx = $null
+try {
+    $form = New-Object System.Windows.Forms.Form
+    $form.Text = 'TrayTestWin'
+    $form.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual
+    $form.Bounds = New-Object System.Drawing.Rectangle(100, 100, 500, 400)
+    $form.Show()
+    [System.Windows.Forms.Application]::DoEvents()
+
+    if (-not [Workbench.Native.Win32Api]::IsWindowPresentAndVisible($form.Handle)) {
+        throw 'Expected visible normal Form to be IsWindowPresentAndVisible=True'
+    }
+
+    # Simulate Electron X-to-tray (IsWindow=True, IsWindowVisible=False)
+    $form.Hide()
+    [System.Windows.Forms.Application]::DoEvents()
+    if (-not [Workbench.Native.Win32Api]::IsWindow($form.Handle)) {
+        throw 'Expected hidden Form to still satisfy IsWindow=True'
+    }
+    if ([Workbench.Native.Win32Api]::IsWindowPresentAndVisible($form.Handle)) {
+        throw 'Expected hidden Form to be IsWindowPresentAndVisible=False'
+    }
+
+    # Simulate minimized window (IsWindow=True, IsIconic=True)
+    $form.Show()
+    $form.WindowState = [System.Windows.Forms.FormWindowState]::Minimized
+    [System.Windows.Forms.Application]::DoEvents()
+    if ([Workbench.Native.Win32Api]::IsWindowPresentAndVisible($form.Handle)) {
+        throw 'Expected minimized Form to be IsWindowPresentAndVisible=False'
+    }
+
+    # Restore and wire into MasterTopBarUI state to test HealthTimer + FocusSlotByIndex wake
+    $form.WindowState = [System.Windows.Forms.FormWindowState]::Normal
+    [System.Windows.Forms.Application]::DoEvents()
+
+    $tmpCfgPath = Join-Path $tmpDir 'config.json'
+    $ctx = Build-MasterTopBarContext -ConfigPath $tmpCfgPath -SkipInitialAlign -SkipProxyCheck
+    $ctx.State.HasAlignedOnce = $true
+    $ctx.State.GroupMinimized = $false
+    $ctx.State.SlotHwnds = @($form.Handle, [IntPtr]::Zero, [IntPtr]::Zero, [IntPtr]::Zero)
+    $ctx.State.LastKnownSlotHwnds = @($form.Handle, [IntPtr]::Zero, [IntPtr]::Zero, [IntPtr]::Zero)
+    $ctx.State.SlotOffline = @($false, $true, $true, $true)
+    $ctx.State.ManagedHwnds = @($form.Handle)
+    & $ctx.RefreshBarUI
+
+    # Hide to tray and wait for HealthTimer (2.5s) via DispatcherFrame
+    $form.Hide()
+    [System.Windows.Forms.Application]::DoEvents()
+
+    $app = New-Object System.Windows.Application
+    $doneTimer = New-Object System.Windows.Threading.DispatcherTimer
+    $doneTimer.Interval = [TimeSpan]::FromMilliseconds(3100)
+    $doneTimer.Tag = @{ Ctx = $ctx; Form = $form; App = $app }
+    $doneTimer.Add_Tick({
+        param($s, $e)
+        $s.Stop()
+        $c = $s.Tag.Ctx
+        $f = $s.Tag.Form
+        $a = $s.Tag.App
+        try {
+            if (-not [bool]$c.State.SlotOffline[0]) {
+                throw 'Expected HealthTimer to mark hidden slot 0 as SlotOffline=True within 3.1s'
+            }
+            if ([string]$c.State.SlotButtons[0].Content -notmatch '·离线') {
+                throw "Expected slot 0 capsule content to show ·离线, got $($c.State.SlotButtons[0].Content)"
+            }
+            if ([IntPtr]$c.State.LastKnownSlotHwnds[0] -ne $f.Handle) {
+                throw 'Expected LastKnownSlotHwnds[0] preserved after HealthTimer marked slot offline'
+            }
+            # Hidden user-closed window must NOT be bare-ShowWindow restored; FocusSlotByIndex must route to smart call pipeline
+            # 测试隔离：真实桌面若已存在同名 Antigravity 窗口，会被 Select-ToolWindow 命中并聚焦，导致本用例失去隔离性；
+            # 这里仅把夹具的工具身份指向哨兵进程名（断言与预期值完全不变），不涉及任何生产逻辑放宽。
+            $c.State.Config.Tools.antigravity.ExePath = (Join-Path $tmpDir 'missing_ag.exe')
+            $c.State.Config.Tools.antigravity.ProcessName = 'WorkbenchPesterIsolatedProbe'
+            & $c.FocusSlotByIndex 0
+            [System.Windows.Forms.Application]::DoEvents()
+            if ([Workbench.Native.Win32Api]::IsWindowPresentAndVisible($f.Handle)) {
+                throw 'Expected FocusSlotByIndex NOT to bare-ShowWindow a user-closed hidden handle'
+            }
+            if ([string]$c.State.Controls['TxtStatus'].Text -notmatch '^正在呼叫 1:|^正在唤醒 1:') {
+                throw "Expected smart call status feedback on FocusSlotByIndex for offline slot, got '$($c.State.Controls['TxtStatus'].Text)'"
+            }
+        } finally {
+            $c.State.IsExiting = $true
+            $c.Window.Close()
+            $a.Shutdown()
+        }
+    })
+    $doneTimer.Start()
+    [void]$app.Run($ctx.Window)
+} finally {
+    if ($null -ne $ctx -and $null -ne $ctx.Window -and -not $ctx.State.IsExiting) {
+        try { $ctx.State.IsExiting = $true; $ctx.Window.Close() } catch { }
+    }
+    if ($null -ne $form) { try { $form.Dispose() } catch { } }
+    Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+'@
+        $tmpChild = Join-Path ([System.IO.Path]::GetTempPath()) ("wb_pester_tray_" + [Guid]::NewGuid().ToString('N') + '.ps1')
+        try {
+            [System.IO.File]::WriteAllText($tmpChild, $trayBody, (New-Object System.Text.UTF8Encoding($true)))
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = 'powershell.exe'
+            $psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -STA -File `"$tmpChild`" -RootDir `"$root`""
+            $psi.UseShellExecute = $false
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            $psi.CreateNoWindow = $true
+            $p = [System.Diagnostics.Process]::Start($psi)
+            $outTask = $p.StandardOutput.ReadToEndAsync()
+            $errTask = $p.StandardError.ReadToEndAsync()
+            if (-not $p.WaitForExit(15000)) {
+                try { $p.Kill() } catch { }
+                throw 'STA tray-offline regression test timed out (>15s)'
+            }
+            if ($p.ExitCode -ne 0) {
+                throw "STA tray-offline regression test failed ($($p.ExitCode)): $($errTask.Result) $($outTask.Result)"
+            }
+        } finally {
+            Remove-Item -LiteralPath $tmpChild -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    It 'logs registered slot hotkeys and focuses target window with status bar feedback on WM_HOTKEY' {
+        $focusBody = @'
+param([string]$RootDir)
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public static class HotkeyFocusProbe {
+    [DllImport("user32.dll")]
+    public static extern IntPtr SendMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
+}
+"@
+. (Join-Path $RootDir 'src\WindowController.ps1')
+. (Join-Path $RootDir 'src\MasterTopBarUI.ps1')
+Initialize-Win32Native
+
+$tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("wb_hkfocus_" + [Guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
+$form = $null
+$ctx = $null
+try {
+    $form = New-Object System.Windows.Forms.Form
+    $form.Text = 'Slot2Target'
+    $form.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual
+    $form.Bounds = New-Object System.Drawing.Rectangle(120, 120, 480, 360)
+    $form.Show()
+    [System.Windows.Forms.Application]::DoEvents()
+
+    $tmpCfgPath = Join-Path $tmpDir 'config.json'
+    $ctx = Build-MasterTopBarContext -ConfigPath $tmpCfgPath -SkipInitialAlign -SkipProxyCheck
+    $ctx.State.HasAlignedOnce = $true
+    $ctx.State.SlotHwnds = @([IntPtr]::Zero, $form.Handle, [IntPtr]::Zero, [IntPtr]::Zero)
+    $ctx.State.LastKnownSlotHwnds = @([IntPtr]::Zero, $form.Handle, [IntPtr]::Zero, [IntPtr]::Zero)
+    $ctx.State.SlotOffline = @($true, $false, $true, $true)
+    $ctx.State.ManagedHwnds = @($form.Handle)
+
+    $app = New-Object System.Windows.Application
+    $t = New-Object System.Windows.Threading.DispatcherTimer
+    $t.Interval = [TimeSpan]::FromMilliseconds(120)
+    $t.Tag = @{ Ctx = $ctx; App = $app; LogPath = (Join-Path $tmpDir 'workbench.log') }
+    $t.Add_Tick({
+        param($s, $e)
+        $s.Stop()
+        $c = $s.Tag.Ctx
+        $a = $s.Tag.App
+        $lp = $s.Tag.LogPath
+        try {
+            [void][HotkeyFocusProbe]::SendMessage($c.State.TopBarHwnd, 0x0312, [IntPtr]9011, [IntPtr]::Zero)
+            if ([string]$c.State.Controls['TxtStatus'].Text -notmatch '^已聚焦 2:|^聚焦 2:') {
+                throw "Expected slot 2 status feedback after WM_HOTKEY 9011, got '$($c.State.Controls['TxtStatus'].Text)'"
+            }
+            if (-not (Test-Path -LiteralPath $lp)) { throw "Expected workbench.log created at $lp" }
+            $logTxt = [System.IO.File]::ReadAllText($lp, [System.Text.Encoding]::UTF8)
+            foreach ($pat in @('\[HotkeyReg\] slot=0', '\[HotkeyReg\] slot=1', '\[HotkeyReg\] summary=', '\[WM_HOTKEY\] id=9011 slot=1', '\[FocusSlot\] slot=1')) {
+                if ($logTxt -notmatch $pat) {
+                    throw "Expected workbench.log to match '$pat'"
+                }
+            }
+        } finally {
+            $c.State.IsExiting = $true
+            $c.Window.Close()
+            $a.Shutdown()
+        }
+    })
+    $t.Start()
+    [void]$app.Run($ctx.Window)
+} finally {
+    if ($null -ne $ctx -and $null -ne $ctx.Window -and -not $ctx.State.IsExiting) {
+        try { $ctx.State.IsExiting = $true; $ctx.Window.Close() } catch { }
+    }
+    if ($null -ne $form) { try { $form.Dispose() } catch { } }
+    Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+'@
+        $tmpChild = Join-Path ([System.IO.Path]::GetTempPath()) ("wb_pester_hkfocus_" + [Guid]::NewGuid().ToString('N') + '.ps1')
+        try {
+            [System.IO.File]::WriteAllText($tmpChild, $focusBody, (New-Object System.Text.UTF8Encoding($true)))
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = 'powershell.exe'
+            $psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -STA -File `"$tmpChild`" -RootDir `"$root`""
+            $psi.UseShellExecute = $false
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            $psi.CreateNoWindow = $true
+            $p = [System.Diagnostics.Process]::Start($psi)
+            $outTask = $p.StandardOutput.ReadToEndAsync()
+            $errTask = $p.StandardError.ReadToEndAsync()
+            if (-not $p.WaitForExit(12000)) {
+                try { $p.Kill() } catch { }
+                throw 'STA hotkey-focus regression test timed out (>12s)'
+            }
+            if ($p.ExitCode -ne 0) {
+                throw "STA hotkey-focus regression test failed ($($p.ExitCode)): $($errTask.Result) $($outTask.Result)"
+            }
+        } finally {
+            Remove-Item -LiteralPath $tmpChild -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    It 'validates IsWindowHealthyPresent for hidden/tiny/minimized windows and enforces ghost cleanup safety boundary' {
+        Add-Type -AssemblyName System.Windows.Forms
+        Add-Type -AssemblyName System.Drawing
+        . (Join-Path $root 'src\WindowController.ps1')
+        Initialize-Win32Native
+        $f = New-Object System.Windows.Forms.Form
+        $f.Text = 'HealthyCheckWin'
+        $f.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::None
+        $f.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual
+        try {
+            $f.Bounds = New-Object System.Drawing.Rectangle(80, 80, 500, 400)
+            $f.Show()
+            [System.Windows.Forms.Application]::DoEvents()
+            [Workbench.Native.Win32Api]::IsWindowHealthyPresent($f.Handle) | Should Be $true
+
+            # Tiny (<120x120) must be rejected
+            $f.Bounds = New-Object System.Drawing.Rectangle(80, 80, 80, 80)
+            [System.Windows.Forms.Application]::DoEvents()
+            [Workbench.Native.Win32Api]::IsWindowHealthyPresent($f.Handle) | Should Be $false
+
+            # Restore size then hide
+            $f.Bounds = New-Object System.Drawing.Rectangle(80, 80, 500, 400)
+            $f.Hide()
+            [System.Windows.Forms.Application]::DoEvents()
+            [Workbench.Native.Win32Api]::IsWindowHealthyPresent($f.Handle) | Should Be $false
+        } finally {
+            $f.Dispose()
+        }
+
+        $cfg = New-DefaultWorkbenchConfig
+        (Test-CanCleanupGhostProcess -ToolId 'dsh' -ToolConfig $cfg.Tools.dsh) | Should Be $true
+        (Test-CanCleanupGhostProcess -ToolId 'workbuddy' -ToolConfig $cfg.Tools.workbuddy) | Should Be $true
+        (Test-CanCleanupGhostProcess -ToolId 'gemini' -ToolConfig $cfg.Tools.gemini) | Should Be $false
+        (Test-CanCleanupGhostProcess -ToolId 'antigravity' -ToolConfig $cfg.Tools.antigravity) | Should Be $false
+
+        # Even if AllowGhostProcessCleanup is forced true on a shared browser, safety boundary must reject it
+        $fakeEdge = [PSCustomObject]@{ ProcessName = 'msedge'; AllowGhostProcessCleanup = $true }
+        $fakeChrome = [PSCustomObject]@{ ProcessName = 'chrome'; AllowGhostProcessCleanup = $true }
+        (Test-CanCleanupGhostProcess -ToolId 'custom' -ToolConfig $fakeEdge) | Should Be $false
+        (Test-CanCleanupGhostProcess -ToolId 'custom' -ToolConfig $fakeChrome) | Should Be $false
+    }
+
+    It 'computes zero-overlap rects with PaneGapPx and StagePaddingPx across Grid2x2, Focus1Plus2, Split1x2, and Zoom' {
+        $wa = [PSCustomObject]@{ Left = 0; Top = 0; Right = 2560; Bottom = 1600 }
+        $barH = 40
+        $gap = 8
+        $pad = 6
+        foreach ($mode in @('Grid2x2', 'Focus1Plus2', 'Split1x2')) {
+            $res = Resolve-ZeroOverlapLayoutRects -WorkArea $wa -Mode $mode -TopBarHeight $barH -MinSizes @() -PaneGapPx $gap -StagePaddingPx $pad
+            $res.FeasibleZeroOverlap | Should Be $true
+            $chk = Test-LayoutZeroOverlap -Rects $res.Rects -WorkArea $wa -TopBarHeight $barH
+            $chk.ZeroOverlap | Should Be $true
+            $res.Rects[0].Left | Should Be $pad
+            $res.Rects[0].Top | Should Be ($barH + $pad)
+            if ($mode -eq 'Grid2x2') {
+                ($res.Rects[1].Left - $res.Rects[0].Right) | Should Be $gap
+                ($res.Rects[2].Top - $res.Rects[0].Bottom) | Should Be $gap
+            } elseif ($mode -eq 'Split1x2') {
+                ($res.Rects[1].Left - $res.Rects[0].Right) | Should Be $gap
+            }
+        }
+        $zr = Get-ZoomedPaneRect -WorkArea $wa -TopBarHeight $barH -StagePaddingPx $pad
+        $zr.Left | Should Be $pad
+        $zr.Top | Should Be ($barH + $pad)
+        $zr.Right | Should Be (2560 - $pad)
+        $zr.Bottom | Should Be (1600 - $pad)
+    }
+
+    It 'creates StageBackdrop STA instance with WS_EX_NOACTIVATE/WS_EX_TOOLWINDOW and fallback avatars without errors' {
+        $stageBody = @'
+param([string]$RootDir)
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+. (Join-Path $RootDir 'src\WindowController.ps1')
+. (Join-Path $RootDir 'src\MasterTopBarUI.ps1')
+Initialize-Win32Native
+
+$tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("wb_stage_" + [Guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
+$ctx = $null
+try {
+    $tmpCfgPath = Join-Path $tmpDir 'config.json'
+    $ctx = Build-MasterTopBarContext -ConfigPath $tmpCfgPath -SkipInitialAlign -SkipProxyCheck
+    if ($null -eq $ctx.State.StageBackdrop) { throw 'StageBackdrop was null' }
+    if ($ctx.State.BackdropHwnd -eq [IntPtr]::Zero) { throw 'BackdropHwnd was IntPtr.Zero' }
+
+    $ex = [Workbench.Native.Win32Api]::GetWindowExStyle($ctx.State.BackdropHwnd)
+    if (($ex -band [long]0x08000000) -eq 0 -or ($ex -band [long]0x00000080) -eq 0) {
+        throw "Expected WS_EX_NOACTIVATE and WS_EX_TOOLWINDOW on StageBackdrop, got $ex"
+    }
+    if ($ctx.State.StageBackdrop.Cards.Count -ne 4) {
+        throw "Expected 4 seat cards, got $($ctx.State.StageBackdrop.Cards.Count)"
+    }
+    # Force empty avatars dir to test graceful fallback monogram rendering
+    $ctx.State.StageBackdrop.AvatarsDir = (Join-Path $tmpDir 'no_avatars')
+    $ctx.State.Config.Mode = 'Focus1Plus2'
+    Update-StageBackdropLayout -StageCtx $ctx.State.StageBackdrop
+    if ($ctx.State.StageBackdrop.Cards[2].Border.Visibility -ne [System.Windows.Visibility]::Visible -or $ctx.State.StageBackdrop.Cards[3].Border.Visibility -ne [System.Windows.Visibility]::Collapsed) {
+        throw 'Expected Focus1Plus2 to show exactly 3 cards and collapse card 3'
+    }
+    $ctx.State.Config.Mode = 'Grid2x2'
+    Update-StageBackdropLayout -StageCtx $ctx.State.StageBackdrop
+    if ($ctx.State.StageBackdrop.Cards[3].Border.Visibility -ne [System.Windows.Visibility]::Visible) {
+        throw 'Expected Grid2x2 to restore all 4 cards'
+    }
+    $ctx.State.Config.Mode = 'Split1x2'
+    Update-StageBackdropLayout -StageCtx $ctx.State.StageBackdrop
+    if ($ctx.State.StageBackdrop.Cards[0].Monogram.Visibility -ne [System.Windows.Visibility]::Visible) {
+        throw 'Expected fallback monogram visible when avatar file missing'
+    }
+    $ctx.State.ZoomedSlot = 0
+    Update-StageBackdropLayout -StageCtx $ctx.State.StageBackdrop
+    if ($ctx.State.StageBackdrop.Cards[1].Border.Visibility -ne [System.Windows.Visibility]::Collapsed) {
+        throw 'Expected non-zoomed cards collapsed during ZoomedSlot=0'
+    }
+} finally {
+    if ($null -ne $ctx -and $null -ne $ctx.Window) {
+        try { $ctx.State.IsExiting = $true; $ctx.Window.Close() } catch { }
+    }
+    Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+'@
+        $tmpChild = Join-Path ([System.IO.Path]::GetTempPath()) ("wb_pester_stage_" + [Guid]::NewGuid().ToString('N') + '.ps1')
+        try {
+            [System.IO.File]::WriteAllText($tmpChild, $stageBody, (New-Object System.Text.UTF8Encoding($true)))
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = 'powershell.exe'
+            $psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -STA -File `"$tmpChild`" -RootDir `"$root`""
+            $psi.UseShellExecute = $false
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            $psi.CreateNoWindow = $true
+            $p = [System.Diagnostics.Process]::Start($psi)
+            $outTask = $p.StandardOutput.ReadToEndAsync()
+            $errTask = $p.StandardError.ReadToEndAsync()
+            if (-not $p.WaitForExit(12000)) {
+                try { $p.Kill() } catch { }
+                throw 'STA StageBackdrop regression test timed out (>12s)'
+            }
+            if ($p.ExitCode -ne 0) {
+                throw "STA StageBackdrop regression test failed ($($p.ExitCode)): $($errTask.Result) $($outTask.Result)"
+            }
+        } finally {
+            Remove-Item -LiteralPath $tmpChild -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    It 'does not bare-ShowWindow a user-closed hidden KnownHwnd in Invoke-SmartSlotCall and preserves cleanup boundaries' {
+        Add-Type -AssemblyName System.Windows.Forms
+        Add-Type -AssemblyName System.Drawing
+        . (Join-Path $root 'src\WindowController.ps1')
+        Initialize-Win32Native
+
+        $f = New-Object System.Windows.Forms.Form
+        $f.Text = 'HiddenTraySim'
+        $f.Bounds = New-Object System.Drawing.Rectangle(100, 100, 480, 360)
+        $f.Show()
+        [System.Windows.Forms.Application]::DoEvents()
+        $f.Hide()
+        [System.Windows.Forms.Application]::DoEvents()
+
+        try {
+            $cfg = New-DefaultWorkbenchConfig
+            $cfg.Tools.dsh.ExePath = Join-Path ([System.IO.Path]::GetTempPath()) 'nonexistent_dsh_test.exe'
+            $res = Invoke-SmartSlotCall -Config $cfg -ToolId 'dsh' -KnownHwnd $f.Handle -AllowDirectRestore:$false -ShortWaitMs 200 -ColdWaitMs 200
+            # Hidden handle must remain hidden (no bare ShowWindow(SW_SHOW))
+            [Workbench.Native.Win32Api]::IsWindowVisibleAndUncloaked($f.Handle) | Should Be $false
+            (Test-CanCleanupGhostProcess -ToolId 'gemini' -ToolConfig $cfg.Tools.gemini) | Should Be $false
+            (Test-CanCleanupGhostProcess -ToolId 'antigravity' -ToolConfig $cfg.Tools.antigravity) | Should Be $false
+        } finally {
+            $f.Dispose()
+        }
+    }
+
+    It 'evaluates Resolve-WindowMoveAction as SnapBack in locked modes and SwapSlots/SnapBack in Focus1Plus2' {
+        $wa = [PSCustomObject]@{ Left = 0; Top = 0; Right = 2560; Bottom = 1600 }
+        $r12F = @(Get-WorkbenchLayoutRects -WorkArea $wa -Mode 'Focus1Plus2' -PrimaryRatio 0.58 -TopBarHeight 40 -PaneGapPx 8 -StagePaddingPx 6)
+        $r22 = @(Get-WorkbenchLayoutRects -WorkArea $wa -Mode 'Grid2x2' -TopBarHeight 40 -PaneGapPx 8 -StagePaddingPx 6)
+        $r12 = @(Get-WorkbenchLayoutRects -WorkArea $wa -Mode 'Split1x2' -TopBarHeight 40 -PaneGapPx 8 -StagePaddingPx 6)
+
+        # Point inside slot 0 center
+        $ptInSlot0 = [PSCustomObject]@{ X = [int](($r12F[0].Left + $r12F[0].Right) / 2); Y = [int](($r12F[0].Top + $r12F[0].Bottom) / 2) }
+        # Point inside slot 2 center
+        $ptInSlot2 = [PSCustomObject]@{ X = [int](($r12F[2].Left + $r12F[2].Right) / 2); Y = [int](($r12F[2].Top + $r12F[2].Bottom) / 2) }
+
+        # Locked modes must ALWAYS return SnapBack even if dropped into another slot
+        (Resolve-WindowMoveAction -Mode 'Grid2x2' -ZoomedSlot -1 -SourceSlot 2 -SlotRects $r22 -Point $ptInSlot0).Action | Should Be 'SnapBack'
+        (Resolve-WindowMoveAction -Mode 'Split1x2' -ZoomedSlot -1 -SourceSlot 1 -SlotRects $r12 -Point $ptInSlot0).Action | Should Be 'SnapBack'
+        (Resolve-WindowMoveAction -Mode 'Focus1Plus2' -ZoomedSlot 0 -SourceSlot 0 -SlotRects $r12F -Point $ptInSlot2).Action | Should Be 'SnapBack'
+
+        # Focus1Plus2 dragged from slot 2 to slot 0 => SwapSlots
+        $swapAct = Resolve-WindowMoveAction -Mode 'Focus1Plus2' -ZoomedSlot -1 -SourceSlot 2 -SlotRects $r12F -Point $ptInSlot0
+        $swapAct.Action | Should Be 'SwapSlots'
+        $swapAct.SourceSlot | Should Be 2
+        $swapAct.TargetSlot | Should Be 0
+
+        # Focus1Plus2 dragged within same slot 0 => SnapBack
+        $sameAct = Resolve-WindowMoveAction -Mode 'Focus1Plus2' -ZoomedSlot -1 -SourceSlot 0 -SlotRects $r12F -Point $ptInSlot0
+        $sameAct.Action | Should Be 'SnapBack'
+    }
+
+    It 'verifies SetWindowMoveResizeLocked and ForegroundLinkController MOVESIZESTART hook lifecycle' {
+        Add-Type -AssemblyName System.Windows.Forms
+        Add-Type -AssemblyName System.Drawing
+        . (Join-Path $root 'src\WindowController.ps1')
+        Initialize-Win32Native
+
+        $f = New-Object System.Windows.Forms.Form
+        $f.Text = 'LockTestWin'
+        $f.Bounds = New-Object System.Drawing.Rectangle(100, 100, 480, 360)
+        $f.Show()
+        [System.Windows.Forms.Application]::DoEvents()
+
+        $ctrl = New-Object Workbench.Native.ForegroundLinkController
+        try {
+            [Workbench.Native.Win32Api]::SetWindowMoveResizeLocked($f.Handle, $true)
+            [Workbench.Native.Win32Api]::SetWindowMoveResizeLocked($f.Handle, $false, $true)
+            [Workbench.Native.Win32Api]::SetWindowMoveResizeLocked($f.Handle, $false)
+
+            $ctrl.SetMoveSizeLocked($true)
+            $ctrl.SetMoveSizeLocked($false)
+            $ctrl.Stop()
+            $ctrl.IsHookActive | Should Be $false
+        } finally {
+            $ctrl.Dispose()
+            $f.Dispose()
+        }
+    }
+
+    It 'computes Get-SlotTargetRect matching exact breathing-gap layout rect' {
+        . (Join-Path $root 'src\WindowController.ps1')
+        $cfg = New-DefaultWorkbenchConfig
+        $cfg.Mode = 'Grid2x2'
+        $cfg.PaneGapPx = 8
+        $cfg.StagePaddingPx = 6
+        $wa = [PSCustomObject]@{ Left = 0; Top = 0; Right = 2560; Bottom = 1600 }
+        $expected = @(Get-WorkbenchLayoutRects -WorkArea $wa -Mode 'Grid2x2' -TopBarHeight 40 -PaneGapPx 8 -StagePaddingPx 6)
+        for ($i = 0; $i -lt 4; $i++) {
+            $got = Get-SlotTargetRect -Config $cfg -WorkArea $wa -SlotIndex $i -TopBarHeight 40 -ZoomedSlot -1
+            $got.Left | Should Be $expected[$i].Left
+            $got.Top | Should Be $expected[$i].Top
+            $got.Right | Should Be $expected[$i].Right
+            $got.Bottom | Should Be $expected[$i].Bottom
+        }
+    }
+}
+
+Describe 'ThemePresets and Settings model' {
+    It 'exposes 6 complete theme presets with valid hex colors and falls back to DeepCharcoal' {
+        . (Join-Path $srcDir 'ThemePresets.ps1')
+
+        $list = @(Get-WorkbenchThemeList)
+        $list.Count | Should Be 6
+        (($list | ForEach-Object { [string]$_.Name }) -join ',') | Should Be 'DeepCharcoal,TokyoNight,WarmDark,OledBlack,CyberPurple,FogBlue'
+
+        foreach ($p in $list) {
+            (Test-WorkbenchThemePreset -Preset $p) | Should Be $true
+            foreach ($f in @('Name', 'Label', 'StageBg', 'CardBg', 'CardBorder', 'TopBarBg', 'Accent', 'TextPrimary', 'TextSecondary')) {
+                (-not [string]::IsNullOrWhiteSpace([string]$p.$f)) | Should Be $true
+            }
+            ([string]$p.Accent) | Should Match '^#([0-9A-Fa-f]{6}|[0-9A-Fa-f]{8})$'
+            ([string]$p.StageBg) | Should Match '^#([0-9A-Fa-f]{6}|[0-9A-Fa-f]{8})$'
+        }
+
+        (Get-WorkbenchThemePreset -Name 'TokyoNight').Accent | Should Be '#7AA2F7'
+        (Get-WorkbenchThemePreset -Name 'OledBlack').StageBg | Should Be '#000000'
+        (Get-WorkbenchThemePreset -Name 'WarmDark').Accent | Should Be '#E09145'
+        (Get-WorkbenchThemePreset -Name 'CyberPurple').CardBorder | Should Be '#2E234D'
+        (Get-WorkbenchThemePreset -Name 'FogBlue').Accent | Should Be '#38BDF8'
+        # 大小写不敏感 + 未知/空名回退
+        (Get-WorkbenchThemePreset -Name 'tokyonight').Name | Should Be 'TokyoNight'
+        (Get-WorkbenchThemePreset -Name 'NoSuchTheme').Name | Should Be 'DeepCharcoal'
+        (Get-WorkbenchThemePreset -Name '').Name | Should Be 'DeepCharcoal'
+
+        # 列表为副本，调用方改写不污染内置定义
+        $copy = @(Get-WorkbenchThemeList)
+        $copy[0].Accent = '#000000'
+        (Get-WorkbenchThemePreset -Name 'DeepCharcoal').Accent | Should Be '#3B82F6'
+    }
+
+    It 'ships new settings defaults, upgrades legacy config, and formats IpPrivacyMode in four tiers' {
+        . (Join-Path $srcDir 'ConfigManager.ps1')
+
+        $cfg = New-DefaultWorkbenchConfig
+        $cfg.ThemeName | Should Be 'DeepCharcoal'
+        $cfg.WindowCornerMode | Should Be 'Round'
+        $cfg.DragLockPolicy | Should Be 'Focus1Plus2Only'
+        $cfg.ActiveBorderGlow | Should Be $true
+        $cfg.IpPrivacyMode | Should Be 'Masked'
+        $cfg.TopBarDeclutter | Should Be $true
+        $cfg.CloseAction | Should Be 'ExitAndRestore'
+        $cfg.ExitCloseApps | Should Be $false
+
+        $tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("wb_settings_" + [Guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
+        $legacyPath = Join-Path $tmpDir 'legacy.json'
+        try {
+            $legacyJson = '{"Mode":"Focus1Plus2","PaneGapPx":11,"BackdropColor":"#111827","Tools":{"dsh":{"DisplayName":"DSH 旧版"}}}'
+            [System.IO.File]::WriteAllText($legacyPath, $legacyJson, (New-Object System.Text.UTF8Encoding($false)))
+            $legacy = Read-WorkbenchConfig -Path $legacyPath
+            $legacy.Mode | Should Be 'Focus1Plus2'
+            ([int]$legacy.PaneGapPx) | Should Be 11
+            $legacy.ThemeName | Should Be 'DeepCharcoal'
+            $legacy.WindowCornerMode | Should Be 'Round'
+            $legacy.DragLockPolicy | Should Be 'Focus1Plus2Only'
+            $legacy.ActiveBorderGlow | Should Be $true
+            $legacy.IpPrivacyMode | Should Be 'Masked'
+            $legacy.TopBarDeclutter | Should Be $true
+            $legacy.CloseAction | Should Be 'ExitAndRestore'
+            $legacy.ExitCloseApps | Should Be $false
+            $legacy.Tools.dsh.DisplayName | Should Be 'DSH 旧版'
+
+            # 非法枚举值必须回落到默认
+            $raw = [PSCustomObject]@{
+                ThemeName        = 'TokyoNight'
+                WindowCornerMode = 'Bogus'
+                DragLockPolicy   = 'Bogus'
+                IpPrivacyMode    = 'Bogus'
+                CloseAction      = 'Bogus'
+                ExitCloseApps    = $true
+                ActiveBorderGlow = $false
+                TopBarDeclutter  = $false
+            }
+            $merged = Merge-WorkbenchConfig -Raw $raw
+            $merged.ThemeName | Should Be 'TokyoNight'
+            $merged.WindowCornerMode | Should Be 'Round'
+            $merged.DragLockPolicy | Should Be 'Focus1Plus2Only'
+            $merged.IpPrivacyMode | Should Be 'Masked'
+            $merged.CloseAction | Should Be 'ExitAndRestore'
+            $merged.ExitCloseApps | Should Be $true
+            $merged.ActiveBorderGlow | Should Be $false
+            $merged.TopBarDeclutter | Should Be $false
+
+            # 新字段持久化往返
+            $cfg.ThemeName = 'CyberPurple'
+            $cfg.WindowCornerMode = 'RoundSmall'
+            $cfg.DragLockPolicy = 'FreeAll'
+            $cfg.ActiveBorderGlow = $false
+            $cfg.IpPrivacyMode = 'DotOnly'
+            $cfg.TopBarDeclutter = $false
+            $cfg.CloseAction = 'HideToTray'
+            $cfg.ExitCloseApps = $true
+            $roundPath = Join-Path $tmpDir 'round.json'
+            [void](Save-WorkbenchConfig -Config $cfg -Path $roundPath)
+            $reloaded = Read-WorkbenchConfig -Path $roundPath
+            $reloaded.ThemeName | Should Be 'CyberPurple'
+            $reloaded.WindowCornerMode | Should Be 'RoundSmall'
+            $reloaded.DragLockPolicy | Should Be 'FreeAll'
+            $reloaded.ActiveBorderGlow | Should Be $false
+            $reloaded.IpPrivacyMode | Should Be 'DotOnly'
+            $reloaded.TopBarDeclutter | Should Be $false
+            $reloaded.CloseAction | Should Be 'HideToTray'
+            $reloaded.ExitCloseApps | Should Be $true
+        } finally {
+            Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+
+        # IpPrivacyMode 四档格式化
+        (Format-IpPrivacyText -Ip '203.0.113.45' -Mode 'Full') | Should Be '203.0.113.45'
+        (Format-IpPrivacyText -Ip '203.0.113.45' -Mode 'Masked') | Should Be '203.0.*.*'
+        (Format-IpPrivacyText -Ip '203.0.113.45' -Mode 'DotOnly') | Should Be '●'
+        (Format-IpPrivacyText -Ip '203.0.113.45' -Mode 'Hidden') | Should Be ''
+        (Format-IpPrivacyText -Ip '' -Mode 'Masked') | Should Be ''
+        (Format-IpPrivacyText -Ip '10.0.0.7' -Mode 'Masked') | Should Be '10.0.*.*'
+
+        # 圆角模式 -> DWMWA 枚举
+        (Resolve-WorkbenchCornerPreferenceValue -CornerMode 'Round') | Should Be 2
+        (Resolve-WorkbenchCornerPreferenceValue -CornerMode 'RoundSmall') | Should Be 3
+        (Resolve-WorkbenchCornerPreferenceValue -CornerMode 'DoNotRound') | Should Be 1
+        (Resolve-WorkbenchCornerPreferenceValue -CornerMode 'Unknown') | Should Be 2
+    }
+
+    It 'maps DragLockPolicy into lock state and Resolve-WindowMoveAction actions' {
+        . (Join-Path $srcDir 'ConfigManager.ps1')
+        . (Join-Path $srcDir 'LayoutEngine.ps1')
+
+        $wa = [PSCustomObject]@{ Left = 0; Top = 0; Right = 2560; Bottom = 1600 }
+        $r22 = @(Get-WorkbenchLayoutRects -WorkArea $wa -Mode 'Grid2x2' -TopBarHeight 40 -PaneGapPx 8 -StagePaddingPx 6)
+        $r12 = @(Get-WorkbenchLayoutRects -WorkArea $wa -Mode 'Focus1Plus2' -PrimaryRatio 0.58 -TopBarHeight 40 -PaneGapPx 8 -StagePaddingPx 6)
+        $ptInSlot2Grid = [PSCustomObject]@{ X = [int](($r22[2].Left + $r22[2].Right) / 2); Y = [int](($r22[2].Top + $r22[2].Bottom) / 2) }
+        $ptInSlot0Focus = [PSCustomObject]@{ X = [int](($r12[0].Left + $r12[0].Right) / 2); Y = [int](($r12[0].Top + $r12[0].Bottom) / 2) }
+
+        $only = Resolve-DragLockState -Mode 'Grid2x2' -DragLockPolicy 'Focus1Plus2Only'
+        $only.MoveLocked | Should Be $true
+        $only.AllowsSwap | Should Be $false
+        $only.SizeLocked | Should Be $true
+        $onlyF = Resolve-DragLockState -Mode 'Focus1Plus2' -DragLockPolicy 'Focus1Plus2Only'
+        $onlyF.MoveLocked | Should Be $false
+        $onlyF.AllowsSwap | Should Be $true
+
+        $lockAll = Resolve-DragLockState -Mode 'Focus1Plus2' -DragLockPolicy 'LockAll'
+        $lockAll.MoveLocked | Should Be $true
+        $lockAll.AllowsSwap | Should Be $false
+
+        $free = Resolve-DragLockState -Mode 'Grid2x2' -DragLockPolicy 'FreeAll'
+        $free.MoveLocked | Should Be $false
+        $free.AllowsSwap | Should Be $true
+        (Resolve-DragLockState -Mode 'Grid2x2' -ZoomedSlot 0 -DragLockPolicy 'FreeAll').AllowsSwap | Should Be $false
+
+        # 三档策略驱动 Resolve-WindowMoveAction
+        (Resolve-WindowMoveAction -Mode 'Grid2x2' -SourceSlot 1 -SlotRects $r22 -Point $ptInSlot2Grid).Action | Should Be 'SnapBack'
+        (Resolve-WindowMoveAction -Mode 'Grid2x2' -SourceSlot 1 -SlotRects $r22 -Point $ptInSlot2Grid -DragLockPolicy 'LockAll').Action | Should Be 'SnapBack'
+        $freeAct = Resolve-WindowMoveAction -Mode 'Grid2x2' -SourceSlot 1 -SlotRects $r22 -Point $ptInSlot2Grid -DragLockPolicy 'FreeAll'
+        $freeAct.Action | Should Be 'SwapSlots'
+        $freeAct.TargetSlot | Should Be 2
+        (Resolve-WindowMoveAction -Mode 'Focus1Plus2' -SourceSlot 2 -SlotRects $r12 -Point $ptInSlot0Focus).Action | Should Be 'SwapSlots'
+        (Resolve-WindowMoveAction -Mode 'Focus1Plus2' -SourceSlot 2 -SlotRects $r12 -Point $ptInSlot0Focus -DragLockPolicy 'LockAll').Action | Should Be 'SnapBack'
+        (Resolve-WindowMoveAction -Mode 'Focus1Plus2' -ZoomedSlot 0 -SourceSlot 0 -SlotRects $r12 -Point $ptInSlot0Focus -DragLockPolicy 'FreeAll').Action | Should Be 'SnapBack'
+        (Resolve-WindowMoveAction -Mode 'Grid2x2' -SourceSlot -1 -SlotRects $r22 -Point $ptInSlot2Grid).Action | Should Be 'Ignore'
+    }
+
+    It 'resets UI preferences to defaults while preserving layout, tools and hotkeys' {
+        . (Join-Path $srcDir 'ConfigManager.ps1')
+        $cfg = New-DefaultWorkbenchConfig
+        $cfg.Mode = 'Split1x2'
+        $cfg.ThemeName = 'FogBlue'
+        $cfg.WindowCornerMode = 'DoNotRound'
+        $cfg.DragLockPolicy = 'LockAll'
+        $cfg.ActiveBorderGlow = $false
+        $cfg.IpPrivacyMode = 'Hidden'
+        $cfg.TopBarDeclutter = $false
+        $cfg.CloseAction = 'HideToTray'
+        $cfg.PaneGapPx = 14
+        $cfg.StagePaddingPx = 12
+        $cfg.PrimaryRatio = 0.64
+        $cfg.Hotkey = 'Ctrl+Alt+Q'
+        $cfg.Tools.dsh.DisplayName = 'DSH 定制名'
+
+        $reset = Reset-WorkbenchPreferenceDefaults -Config $cfg
+        $reset.ThemeName | Should Be 'DeepCharcoal'
+        $reset.WindowCornerMode | Should Be 'Round'
+        $reset.DragLockPolicy | Should Be 'Focus1Plus2Only'
+        $reset.ActiveBorderGlow | Should Be $true
+        $reset.IpPrivacyMode | Should Be 'Masked'
+        $reset.TopBarDeclutter | Should Be $true
+        $reset.CloseAction | Should Be 'ExitAndRestore'
+        ([int]$reset.PaneGapPx) | Should Be 8
+        ([int]$reset.StagePaddingPx) | Should Be 6
+        ([double]$reset.PrimaryRatio) | Should Be 0.58
+        # 保留项
+        $reset.Mode | Should Be 'Split1x2'
+        $reset.Hotkey | Should Be 'Ctrl+Alt+Q'
+        $reset.Tools.dsh.DisplayName | Should Be 'DSH 定制名'
+    }
+
+    It 'instantiates SettingsWindow in isolated STA, drives real bindings, and destroys it safely' {
+        $settingsBody = @'
+param([string]$RootDir)
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName PresentationFramework
+Add-Type -AssemblyName PresentationCore
+Add-Type -AssemblyName WindowsBase
+Add-Type -AssemblyName System.Windows.Forms
+. (Join-Path $RootDir 'src\ConfigManager.ps1')
+. (Join-Path $RootDir 'src\LayoutEngine.ps1')
+. (Join-Path $RootDir 'src\ThemePresets.ps1')
+. (Join-Path $RootDir 'src\StageBackdrop.ps1')
+. (Join-Path $RootDir 'src\SettingsWindow.ps1')
+
+$tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("wb_settings_ui_" + [Guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
+$cfgPath = Join-Path $tmpDir 'config.json'
+$cfg = Save-WorkbenchConfig -Config (New-DefaultWorkbenchConfig) -Path $cfgPath
+
+$state = [hashtable]::Synchronized(@{
+    Config             = $cfg
+    ConfigPath         = $cfgPath
+    RootDir            = $RootDir
+    ActiveHotkey       = 'Ctrl+Alt+Space'
+    ActiveAltTabHotkey = 'Alt+Oem3'
+    ActiveZoomHotkey   = 'Alt+Q'
+    ActiveSlotHotkeys  = @('Alt+1', 'Alt+2', 'Alt+3', 'Alt+4')
+    HotkeySummary      = '全屏:Alt+Q | 槽位:Alt+1..4 | 收放:Ctrl+Alt+Space | 切出:Alt+Oem3'
+    SlotHwnds          = @([IntPtr]::Zero, [IntPtr]::Zero, [IntPtr]::Zero, [IntPtr]::Zero)
+    SlotOffline        = @($true, $true, $true, $true)
+    ModeHiddenHwnds    = @()
+    ManagedHwnds       = @()
+    StageBackdrop      = $null
+    LinkController     = $null
+    ApplyAlignAndLink  = $null
+    RefreshBarUI       = $null
+    RefreshProxyDisplay = $null
+    RestartCompact     = $null
+    ApplyTheme         = $null
+})
+$ctx = $null
+try {
+    $ctx = New-SettingsWindowContext -State $state
+    if ($null -eq $ctx -or $null -eq $ctx.Window) { throw 'SettingsWindow context/window was null' }
+    if (@($ctx.Pages).Count -ne 5) { throw "Expected 5 pages, got $(@($ctx.Pages).Count)" }
+    if (@($ctx.NavButtons).Count -ne 5) { throw "Expected 5 nav buttons, got $(@($ctx.NavButtons).Count)" }
+    if (@($ctx.SearchCards).Count -lt 8) { throw "Expected >=8 searchable cards, got $(@($ctx.SearchCards).Count)" }
+    if (@($ctx.SliderBinds).Count -ne 3) { throw "Expected 3 slider bindings, got $(@($ctx.SliderBinds).Count)" }
+    if (@($ctx.ThemeCards).Count -ne 6) { throw "Expected 6 theme cards, got $(@($ctx.ThemeCards).Count)" }
+    if (@($ctx.AvatarSlots).Count -ne 4) { throw "Expected 4 avatar slots, got $(@($ctx.AvatarSlots).Count)" }
+    if ($null -eq $ctx.Window.FindName('BtnReset')) { throw 'BtnReset missing from XAML' }
+    if ($null -eq $ctx.Window.FindName('BtnClose')) { throw 'BtnClose missing from XAML' }
+
+    [void](Show-SettingsWindow -Context $ctx)
+    [System.Windows.Forms.Application]::DoEvents()
+    if ($ctx.Hwnd -eq [IntPtr]::Zero) { throw 'SettingsWindow HWND was IntPtr.Zero after Show' }
+    $ctx.Window.UpdateLayout()
+
+    # 真实联动：布局场景卡片切换 -> config.Mode 变更
+    & $ctx.SetMode 'Focus1Plus2'
+    if ([string]$state.Config.Mode -ne 'Focus1Plus2') { throw "SetMode did not update config: $($state.Config.Mode)" }
+    & $ctx.SetMode 'Grid2x2'
+
+    # 真实联动：切换皮肤 -> Config.ThemeName 与设置窗主题同步
+    & $ctx.PickTheme 'CyberPurple'
+    if ([string]$state.Config.ThemeName -ne 'CyberPurple') { throw "PickTheme did not update config: $($state.Config.ThemeName)" }
+    if ([string]$ctx.Theme.Accent -ne '#A855F7') { throw "Theme accent mismatch: $($ctx.Theme.Accent)" }
+
+    # 真实联动：搜索筛选
+    & $ctx.ApplySearch '头像'
+    $visible = 0
+    foreach ($c in @($ctx.SearchCards)) {
+        if ($c.Border.Visibility -eq [System.Windows.Visibility]::Visible) { $visible++ }
+    }
+    if ($visible -lt 1) { throw 'Search filter hid every card for keyword 头像' }
+    & $ctx.ApplySearch ''
+    $visibleAll = 0
+    foreach ($c in @($ctx.SearchCards)) {
+        if ($c.Border.Visibility -eq [System.Windows.Visibility]::Visible) { $visibleAll++ }
+    }
+    if ($visibleAll -ne @($ctx.SearchCards).Count) { throw 'Clearing search did not restore all cards' }
+
+    # 配置项 -> 控件同步（恢复默认路径）
+    $state.Config.IpPrivacyMode = 'Hidden'
+    & $ctx.SyncFromConfig
+    $ipSeg = $ctx.Segs['IpPrivacy']
+    $checkedHidden = $false
+    foreach ($rb in @($ipSeg.Items)) {
+        if ([bool]$rb.IsChecked -and [string]$rb.Tag -eq 'Hidden') { $checkedHidden = $true }
+    }
+    if (-not $checkedHidden) { throw 'SyncFromConfig failed to check IpPrivacy=Hidden pill' }
+} finally {
+    if ($null -ne $ctx) { Close-SettingsWindow -Context $ctx }
+    if ($null -ne $ctx -and -not $ctx.IsClosed) { throw 'Context was not marked closed after Close-SettingsWindow' }
+    Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+'@
+        $tmpChild = Join-Path ([System.IO.Path]::GetTempPath()) ("wb_pester_settings_" + [Guid]::NewGuid().ToString('N') + '.ps1')
+        try {
+            [System.IO.File]::WriteAllText($tmpChild, $settingsBody, (New-Object System.Text.UTF8Encoding($true)))
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = 'powershell.exe'
+            $psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -STA -File `"$tmpChild`" -RootDir `"$root`""
+            $psi.UseShellExecute = $false
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            $psi.CreateNoWindow = $true
+            $p = [System.Diagnostics.Process]::Start($psi)
+            $outTask = $p.StandardOutput.ReadToEndAsync()
+            $errTask = $p.StandardError.ReadToEndAsync()
+            if (-not $p.WaitForExit(25000)) {
+                try { $p.Kill() } catch { }
+                throw 'STA SettingsWindow regression test timed out (>25s)'
+            }
+            if ($p.ExitCode -ne 0) {
+                throw "STA SettingsWindow regression test failed ($($p.ExitCode)): $($errTask.Result) $($outTask.Result)"
+            }
+        } finally {
+            Remove-Item -LiteralPath $tmpChild -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+Describe 'Settings center live integration' {
+    It 'opens settings from the top bar, hot-swaps theme, slider, avatar, IP privacy, declutter, and clears focus whitelist' {
+        $liveBody = @'
+param([string]$RootDir)
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+. (Join-Path $RootDir 'src\WindowController.ps1')
+. (Join-Path $RootDir 'src\MasterTopBarUI.ps1')
+Initialize-Win32Native
+
+function Pump([int]$ms) {
+    $frame = New-Object System.Windows.Threading.DispatcherFrame
+    $pumpTimer = New-Object System.Windows.Threading.DispatcherTimer
+    $pumpTimer.Interval = [TimeSpan]::FromMilliseconds($ms)
+    $pumpTimer.Add_Tick({ param($s, $e) $s.Stop(); $frame.Continue = $false })
+    $pumpTimer.Start()
+    [System.Windows.Threading.Dispatcher]::PushFrame($frame)
+}
+
+$tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("wb_live_" + [Guid]::NewGuid().ToString('N'))
+$avatarDir = Join-Path $tmpDir 'avatars'
+New-Item -ItemType Directory -Path $avatarDir -Force | Out-Null
+$forms = New-Object System.Collections.ArrayList
+$ctx = $null
+try {
+    $metrics = [Workbench.Native.Win32Api]::GetPrimaryMonitorMetrics()
+    $wa = $metrics.WorkArea
+    $specs = @(
+        @{ Proc = 'Antigravity';      Title = 'Antigravity';      Bounds = @(0, 56, 640, 420) },
+        @{ Proc = 'msedge';           Title = 'Google Gemini';    Bounds = @(640, 56, 640, 420) },
+        @{ Proc = 'DeepSeek Harness'; Title = 'DeepSeek Harness'; Bounds = @(0, 476, 640, 420) },
+        @{ Proc = 'WorkBuddy';        Title = 'WorkBuddy';        Bounds = @(640, 476, 640, 420) }
+    )
+    foreach ($sp in $specs) {
+        $f = New-Object System.Windows.Forms.Form
+        $f.Text = $sp.Title
+        $f.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual
+        $b = $sp.Bounds
+        $f.Bounds = New-Object System.Drawing.Rectangle($b[0], $b[1], $b[2], $b[3])
+        $f.Show()
+        [void]$forms.Add($f)
+    }
+    [System.Windows.Forms.Application]::DoEvents()
+    Pump 150
+
+    $mockWins = @()
+    for ($i = 0; $i -lt 4; $i++) {
+        $sp = $specs[$i]
+        $b = $sp.Bounds
+        $rectObj = [PSCustomObject]@{ Left = $b[0]; Top = $b[1]; Right = ($b[0] + $b[2]); Bottom = ($b[1] + $b[3]) }
+        $mockWins += [PSCustomObject]@{
+            Hwnd = $forms[$i].Handle; ProcessName = $sp.Proc; ExePath = ''; ClassName = 'Chrome_WidgetWin_1'; Title = $sp.Title
+            WindowRect = $rectObj; DwmFrameRect = $rectObj; IsMinimized = $false; IsMaximized = $false; HasBrowserTabBar = $false; IsToolWindow = $false
+        }
+    }
+
+    $cfgPath = Join-Path $tmpDir 'config.json'
+    $ctx = Build-MasterTopBarContext -ConfigPath $cfgPath -SkipInitialAlign -SkipProxyCheck
+    [void](& $ctx.ApplyAlignAndLink $false $mockWins $wa)
+    if ($ctx.State.ManagedHwnds.Count -ne 4) { throw "expected 4 managed hwnds, got $($ctx.State.ManagedHwnds.Count)" }
+
+    & $ctx.State.OpenSettings
+    Pump 250
+    $sctx = $ctx.State.SettingsCtx
+    if ($null -eq $sctx) { throw 'SettingsCtx null after OpenSettings' }
+    if ($ctx.State.SettingsHwnd -eq [IntPtr]::Zero) { throw 'SettingsHwnd was IntPtr.Zero' }
+    if ($ctx.State.LinkController.SettingsWindowHwnd -ne $ctx.State.SettingsHwnd) { throw 'SettingsWindowHwnd not registered on ForegroundLinkController' }
+    if (@($sctx.Pages).Count -ne 5) { throw "expected 5 settings pages, got $(@($sctx.Pages).Count)" }
+
+    $beforeBg = $ctx.Window.Background.ToString()
+    & $sctx.PickTheme 'WarmDark'
+    Pump 120
+    if ([string]$ctx.State.Config.ThemeName -ne 'WarmDark') { throw "theme config mismatch: $($ctx.State.Config.ThemeName)" }
+    if ([string]$ctx.State.StageBackdrop.Palette.ThemeName -ne 'WarmDark') { throw "stage palette not refreshed: $($ctx.State.StageBackdrop.Palette.ThemeName)" }
+    if ([string]$ctx.State.Config.BackdropColor -ne '#141210') { throw "backdrop color not synced: $($ctx.State.Config.BackdropColor)" }
+    if ($beforeBg -eq $ctx.Window.Background.ToString()) { throw 'top bar background did not change on theme switch' }
+
+    & $sctx.SelectPage 1
+    Pump 120
+    $sctx.Window.UpdateLayout()
+    $slider = $sctx.SliderBinds[0].Slider
+    $oldGap = [int]$ctx.State.Config.PaneGapPx
+    & $slider.ApplyFromX ([double]$slider.Host.ActualWidth * 0.9)
+    Pump 700
+    $newGap = [int]$ctx.State.Config.PaneGapPx
+    if ($newGap -le $oldGap) { throw "slider did not raise PaneGapPx: $oldGap -> $newGap" }
+    $diskCfg = Read-WorkbenchConfig -Path $cfgPath
+    if ([int]$diskCfg.PaneGapPx -ne $newGap) { throw "debounced save mismatch: disk=$($diskCfg.PaneGapPx) mem=$newGap" }
+
+    $ctx.State.StageBackdrop.AvatarsDir = $avatarDir
+    $sctx.AvatarsDir = $avatarDir
+    $order = @(Get-ActiveSlotOrder -Config $ctx.State.Config)
+    $toolId = [string]$order[0]
+    $avatarFile = Join-Path $avatarDir ($toolId + '.png')
+    $bmp = New-Object System.Drawing.Bitmap(64, 64)
+    $g = [System.Drawing.Graphics]::FromImage($bmp)
+    $g.Clear([System.Drawing.Color]::FromArgb(200, 40, 120))
+    $g.Dispose()
+    $bmp.Save($avatarFile, [System.Drawing.Imaging.ImageFormat]::Png)
+    $bmp.Dispose()
+    & $sctx.ReloadStage
+    Pump 150
+    $fillType = $ctx.State.StageBackdrop.Cards[0].AvatarEllipse.Fill.GetType().Name
+    if ($fillType -ne 'ImageBrush') { throw "stage avatar hot reload failed: fill=$fillType" }
+    if ($sctx.AvatarSlots[0].Preview.Background.GetType().Name -ne 'ImageBrush') { throw 'settings avatar preview did not refresh' }
+
+    Remove-Item -LiteralPath $avatarFile -Force -ErrorAction SilentlyContinue
+    & $sctx.RestoreAvatar $toolId
+    Pump 150
+    if ($ctx.State.StageBackdrop.Cards[0].AvatarEllipse.Fill.GetType().Name -eq 'ImageBrush') { throw 'restore badge did not clear avatar image' }
+    if ($ctx.State.StageBackdrop.Cards[0].Monogram.Visibility -ne [System.Windows.Visibility]::Visible) { throw 'fallback monogram not visible after restore' }
+
+    & $ctx.State.RefreshProxyDisplay '203.0.113.45'
+    $ipShown = @{}
+    foreach ($m in @('Full', 'Masked', 'DotOnly', 'Hidden')) {
+        $ctx.State.Config.IpPrivacyMode = $m
+        & $ctx.State.RefreshProxyDisplay
+        $ipShown[$m] = [string]$ctx.State.Controls['BtnProxy'].Content
+    }
+    if ($ipShown['Full'] -ne '● PG: 203.0.113.45') { throw "Full display mismatch: $($ipShown['Full'])" }
+    if ($ipShown['Masked'] -ne '● PG: 203.0.*.*') { throw "Masked display mismatch: $($ipShown['Masked'])" }
+    if ($ipShown['DotOnly'] -ne '●') { throw "DotOnly display mismatch: $($ipShown['DotOnly'])" }
+    if ($ipShown['Hidden'] -ne '● PG') { throw "Hidden display mismatch: $($ipShown['Hidden'])" }
+    $ctx.State.Config.IpPrivacyMode = 'Masked'
+    & $ctx.State.RefreshProxyDisplay
+
+    $ctx.State.Config.TopBarDeclutter = $true
+    & $ctx.State.RefreshBarUI
+    if ($ctx.State.Controls['BtnLink'].Visibility -ne [System.Windows.Visibility]::Collapsed) { throw 'declutter did not collapse BtnLink' }
+    $ctx.State.Config.TopBarDeclutter = $false
+    & $ctx.State.RefreshBarUI
+    if ($ctx.State.Controls['BtnLink'].Visibility -ne [System.Windows.Visibility]::Visible) { throw 'declutter off did not restore BtnLink' }
+
+    # 在线再探测（启动/呼叫后的离线→在线补偿）已接线
+    if ($null -eq $ctx.State.StartPresenceWatch) { throw 'StartPresenceWatch missing on state' }
+    & $ctx.State.StartPresenceWatch 2 200
+    if ($null -eq $ctx.State.PresenceTimer) { throw 'PresenceTimer was not created by StartPresenceWatch' }
+    try { $ctx.State.PresenceTimer.Stop() } catch { }
+
+    Close-SettingsWindow -Context $sctx
+    Pump 200
+    if ($null -ne $ctx.State.SettingsCtx) { throw 'SettingsCtx not cleared after close' }
+    if ($ctx.State.LinkController.SettingsWindowHwnd -ne [IntPtr]::Zero) { throw 'SettingsWindowHwnd not cleared after close' }
+
+    # 统一退出入口（ExitCloseApps 关闭时只退出工作台，不碰 AI 窗口）
+    if ($null -eq $ctx.State.ExitWorkbench) { throw 'ExitWorkbench handler missing on state' }
+    $topHwnd = $ctx.State.TopBarHwnd
+    & $ctx.State.ExitWorkbench
+    if (-not [bool]$ctx.State.IsExiting) { throw 'ExitWorkbench did not mark IsExiting' }
+    Pump 250
+    if ([Workbench.Native.Win32Api]::IsWindow($topHwnd)) { throw 'ExitWorkbench did not close the top bar window' }
+} finally {
+    if ($null -ne $ctx -and $null -ne $ctx.Window -and -not $ctx.State.IsExiting) {
+        try { $ctx.State.IsExiting = $true; $ctx.Window.Close() } catch { }
+    }
+    foreach ($f in $forms) { try { $f.Close(); $f.Dispose() } catch { } }
+    Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+'@
+        $tmpChild = Join-Path ([System.IO.Path]::GetTempPath()) ("wb_pester_live_" + [Guid]::NewGuid().ToString('N') + '.ps1')
+        try {
+            [System.IO.File]::WriteAllText($tmpChild, $liveBody, (New-Object System.Text.UTF8Encoding($true)))
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = 'powershell.exe'
+            $psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -STA -File `"$tmpChild`" -RootDir `"$root`""
+            $psi.UseShellExecute = $false
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            $psi.CreateNoWindow = $true
+            $p = [System.Diagnostics.Process]::Start($psi)
+            $outTask = $p.StandardOutput.ReadToEndAsync()
+            $errTask = $p.StandardError.ReadToEndAsync()
+            if (-not $p.WaitForExit(30000)) {
+                try { $p.Kill() } catch { }
+                throw 'STA Settings live integration timed out (>30s)'
+            }
+            if ($p.ExitCode -ne 0) {
+                throw "STA Settings live integration failed ($($p.ExitCode)): $($errTask.Result) $($outTask.Result)"
+            }
+        } finally {
+            Remove-Item -LiteralPath $tmpChild -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+Describe 'ExitCloseApps (退出即关闭全部应用)' {
+    It 'guards shared browsers from force-close and no-ops on unmatched tools' {
+        . (Join-Path $srcDir 'WindowController.ps1')
+        Initialize-Win32Native
+        $cfg = New-DefaultWorkbenchConfig
+
+        # 独立客户端允许优雅关闭后强制结束
+        (Test-CanForceCloseTool -ToolId 'antigravity' -ToolConfig $cfg.Tools.antigravity) | Should Be $true
+        (Test-CanForceCloseTool -ToolId 'dsh' -ToolConfig $cfg.Tools.dsh) | Should Be $true
+        (Test-CanForceCloseTool -ToolId 'workbuddy' -ToolConfig $cfg.Tools.workbuddy) | Should Be $true
+        # 共享浏览器与宿主进程一律不强制结束
+        (Test-CanForceCloseTool -ToolId 'gemini' -ToolConfig $cfg.Tools.gemini) | Should Be $false
+        (Test-CanForceCloseTool -ToolId 'dsh' -ToolConfig ([PSCustomObject]@{ ProcessName = 'msedge'; ExePath = '' })) | Should Be $false
+        (Test-CanForceCloseTool -ToolId 'dsh' -ToolConfig ([PSCustomObject]@{ ProcessName = 'chrome'; ExePath = '' })) | Should Be $false
+        (Test-CanForceCloseTool -ToolId 'dsh' -ToolConfig ([PSCustomObject]@{ ProcessName = 'powershell'; ExePath = '' })) | Should Be $false
+        (Test-CanForceCloseTool -ToolId 'dsh' -ToolConfig ([PSCustomObject]@{ ProcessName = ''; ExePath = '' })) | Should Be $false
+
+        # 进程身份不匹配时必须完全不动作（防止按标题误伤其他应用窗口）
+        $probe = New-DefaultWorkbenchConfig
+        foreach ($tid in @('antigravity', 'gemini', 'dsh', 'workbuddy')) {
+            $probe.Tools.$tid.ProcessName = 'WorkbenchPesterNoSuchProc_' + $tid
+            $probe.Tools.$tid.ExePath = Join-Path ([System.IO.Path]::GetTempPath()) ($tid + '_missing.exe')
+            # WebApp 槽位按专属 --user-data-dir 清理（由 Multi WebApp isolation 用例覆盖），
+            # 这里统一标为 Desktop，专门验证「进程名不匹配时绝不误动任何进程」。
+            $probe.Tools.$tid.AppType = 'Desktop'
+        }
+        $res = Stop-WorkbenchApps -Config $probe -GraceMs 0 -Force
+        $res.ClosedCount | Should Be 0
+        $res.ForcedCount | Should Be 0
+        @($res.Details).Count | Should Be 0
+
+        # 缺 Tools 的退化配置不得抛异常
+        $res2 = Stop-WorkbenchApps -Config ([PSCustomObject]@{ Tools = $null }) -GraceMs 0 -Force
+        $res2.ClosedCount | Should Be 0
+        $res2.ForcedCount | Should Be 0
+
+        # 默认关闭该功能（保守：退出仍保持“不关 AI 软件”的旧行为）
+        $cfg.ExitCloseApps | Should Be $false
+    }
+
+    It 'delivers a real WM_CLOSE to a live window without force-killing anything' {
+        $closeBody = @'
+param([string]$RootDir)
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+. (Join-Path $RootDir 'src\WindowController.ps1')
+Initialize-Win32Native
+
+$f = New-Object System.Windows.Forms.Form
+$f.Text = 'WorkbenchCloseProbe'
+$f.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual
+$f.Bounds = New-Object System.Drawing.Rectangle(220, 220, 320, 200)
+$f.Show()
+[System.Windows.Forms.Application]::DoEvents()
+$h = $f.Handle
+if (-not [Workbench.Native.Win32Api]::IsWindow($h)) { throw 'probe window was not created' }
+
+# 生产路径与这里调用同一公开入口
+if (-not [Workbench.Native.Win32Api]::PostCloseMessage($h)) { throw 'PostCloseMessage returned false' }
+[System.Windows.Forms.Application]::DoEvents()
+Start-Sleep -Milliseconds 400
+[System.Windows.Forms.Application]::DoEvents()
+
+if ([Workbench.Native.Win32Api]::IsWindow($h)) { throw 'WM_CLOSE did not close the probe window' }
+'@
+        $tmpChild = Join-Path ([System.IO.Path]::GetTempPath()) ("wb_pester_close_" + [Guid]::NewGuid().ToString('N') + '.ps1')
+        try {
+            [System.IO.File]::WriteAllText($tmpChild, $closeBody, (New-Object System.Text.UTF8Encoding($true)))
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = 'powershell.exe'
+            $psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -STA -File `"$tmpChild`" -RootDir `"$root`""
+            $psi.UseShellExecute = $false
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            $psi.CreateNoWindow = $true
+            $p = [System.Diagnostics.Process]::Start($psi)
+            $outTask = $p.StandardOutput.ReadToEndAsync()
+            $errTask = $p.StandardError.ReadToEndAsync()
+            if (-not $p.WaitForExit(12000)) {
+                try { $p.Kill() } catch { }
+                throw 'STA WM_CLOSE regression test timed out (>12s)'
+            }
+            if ($p.ExitCode -ne 0) {
+                throw "STA WM_CLOSE regression test failed ($($p.ExitCode)): $($errTask.Result) $($outTask.Result)"
+            }
+        } finally {
+            Remove-Item -LiteralPath $tmpChild -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+Describe 'Startup robustness (DSH 慢启动 / 离线→在线)' {
+    It 'treats freshly started processes as too young for ghost cleanup' {
+        . (Join-Path $srcDir 'WindowController.ps1')
+        Initialize-Win32Native
+
+        $cmd = Get-Command Invoke-GhostProcessCleanup
+        $cmd.Parameters.ContainsKey('MinProcessAgeSeconds') | Should Be $true
+
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = 'powershell.exe'
+        $psi.Arguments = '-NoProfile -NonInteractive -Command "Start-Sleep -Seconds 20"'
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        $probe = [System.Diagnostics.Process]::Start($psi)
+        try {
+            # 刚启动 -> 不够“老”，不得被判为可清理
+            (Test-ProcessOlderThan -ProcessId $probe.Id -Seconds 10) | Should Be $false
+            # 阈值为 0 -> 立即可清理
+            (Test-ProcessOlderThan -ProcessId $probe.Id -Seconds 0) | Should Be $true
+            # 非法 PID -> 保守视为可清理
+            (Test-ProcessOlderThan -ProcessId 0 -Seconds 10) | Should Be $true
+        } finally {
+            try { if (-not $probe.HasExited) { $probe.Kill() } } catch { }
+            try { $probe.Dispose() } catch { }
+        }
+    }
+
+    It 'detects offline→online handoff from a real window and skips mode-hidden slots' {
+        $presenceBody = @'
+param([string]$RootDir)
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+. (Join-Path $RootDir 'src\WindowController.ps1')
+Initialize-Win32Native
+
+$f = New-Object System.Windows.Forms.Form
+$f.Text = 'WorkbenchPresenceProbe'
+$f.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual
+$f.Bounds = New-Object System.Drawing.Rectangle(260, 260, 420, 320)
+$f.Show()
+[System.Windows.Forms.Application]::DoEvents()
+$h = $f.Handle
+
+try {
+    $cfg = New-DefaultWorkbenchConfig
+    $cfg.Mode = 'Grid2x2'
+    # dsh 指向本测试进程（powershell），只匹配我们自己创建的探针窗口
+    $cfg.Tools.dsh.ProcessName = 'powershell'
+    $cfg.Tools.dsh.ExePath = ''
+
+    $wins = @([PSCustomObject]@{
+        Hwnd = $h; ProcessName = 'powershell'; Title = 'WorkbenchPresenceProbe'; ExePath = ''; ClassName = '#32770'
+        WindowRect = $null; DwmFrameRect = $null; IsMinimized = $false; IsMaximized = $false
+        HasBrowserTabBar = $false; IsToolWindow = $false
+    })
+    $offline = @($true, $true, $true, $true)
+    $hwnds = @([IntPtr]::Zero, [IntPtr]::Zero, [IntPtr]::Zero, [IntPtr]::Zero)
+
+    $sync = Sync-SlotPresenceFromWindows -Config $cfg -Windows $wins -SlotOffline $offline -SlotHwnds $hwnds -ZoomedSlot -1
+    if (-not [bool]$sync.Updated) { throw 'expected Updated=True for a healthy dsh window' }
+    if (@($sync.ChangedSlots) -notcontains 2) { throw "expected ChangedSlots to contain 2, got $((@($sync.ChangedSlots)) -join ',')" }
+    if ([bool]$sync.Offline[2]) { throw 'slot 2 should be online after sync' }
+    if ([IntPtr]$sync.Hwnds[2] -ne $h) { throw 'slot 2 hwnd not updated' }
+    if (-not [bool]$sync.Offline[0]) { throw 'slot 0 must stay offline (no antigravity window)' }
+
+    # Split1x2 下槽位 2 为隐藏位，必须跳过（否则会把隐藏窗误判上线）
+    $cfg.Mode = 'Split1x2'
+    $sync2 = Sync-SlotPresenceFromWindows -Config $cfg -Windows $wins -SlotOffline $offline -SlotHwnds $hwnds -ZoomedSlot -1
+    if ([bool]$sync2.Updated) { throw 'Split1x2 must skip hidden slot 2' }
+
+    # 不可见窗口不得判为在线
+    $f.Hide()
+    [System.Windows.Forms.Application]::DoEvents()
+    $sync3 = Sync-SlotPresenceFromWindows -Config $cfg -Windows $wins -SlotOffline @($true, $true, $true, $true) -SlotHwnds $hwnds -ZoomedSlot -1
+    if ([bool]$sync3.Updated) { throw 'hidden window must not be marked online' }
+} finally {
+    try { $f.Close(); $f.Dispose() } catch { }
+}
+'@
+        $tmpChild = Join-Path ([System.IO.Path]::GetTempPath()) ("wb_pester_presence_" + [Guid]::NewGuid().ToString('N') + '.ps1')
+        try {
+            [System.IO.File]::WriteAllText($tmpChild, $presenceBody, (New-Object System.Text.UTF8Encoding($true)))
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = 'powershell.exe'
+            $psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -STA -File `"$tmpChild`" -RootDir `"$root`""
+            $psi.UseShellExecute = $false
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            $psi.CreateNoWindow = $true
+            $p = [System.Diagnostics.Process]::Start($psi)
+            $outTask = $p.StandardOutput.ReadToEndAsync()
+            $errTask = $p.StandardError.ReadToEndAsync()
+            if (-not $p.WaitForExit(12000)) {
+                try { $p.Kill() } catch { }
+                throw 'STA presence-sync regression test timed out (>12s)'
+            }
+            if ($p.ExitCode -ne 0) {
+                throw "STA presence-sync regression test failed ($($p.ExitCode)): $($errTask.Result) $($outTask.Result)"
+            }
+        } finally {
+            Remove-Item -LiteralPath $tmpChild -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+Describe 'Slot claim and state sync (迟到窗口认领 / 顶栏与底板一致)' {
+    It 'auto-claims a late healthy window into an offline slot, respects cooldown, and drops stale bindings' {
+        $claimBody = @'
+param([string]$RootDir)
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+. (Join-Path $RootDir 'src\WindowController.ps1')
+Initialize-Win32Native
+
+$f = New-Object System.Windows.Forms.Form
+$f.Text = 'WorkbenchClaimProbe'
+$f.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual
+$f.Bounds = New-Object System.Drawing.Rectangle(300, 300, 440, 330)
+$f.Show()
+[System.Windows.Forms.Application]::DoEvents()
+$h = $f.Handle
+
+try {
+    $cfg = New-DefaultWorkbenchConfig
+    $cfg.Mode = 'Grid2x2'
+    $cfg.Tools.dsh.ProcessName = 'powershell'
+    $cfg.Tools.dsh.ExePath = ''
+
+    $winDto = [PSCustomObject]@{
+        Hwnd = $h; ProcessName = 'powershell'; Title = 'WorkbenchClaimProbe'; ExePath = ''; ClassName = '#32770'
+        WindowRect = $null; DwmFrameRect = $null; IsMinimized = $false; IsMaximized = $false
+        HasBrowserTabBar = $false; IsToolWindow = $false
+    }
+    $wins = @($winDto)
+    $off = @($true, $true, $true, $true)
+    $zero = @([IntPtr]::Zero, [IntPtr]::Zero, [IntPtr]::Zero, [IntPtr]::Zero)
+
+    # 1) 离线槽位认领迟到新窗口
+    $r1 = Resolve-SlotHealth -Config $cfg -Windows $wins -SlotOffline $off -SlotHwnds $zero -AllowClaim
+    if (-not [bool]$r1.Updated) { throw 'expected Updated=True when claiming a late window' }
+    if (@($r1.ClaimedSlots) -notcontains 2) { throw "expected slot 2 claimed, got $((@($r1.ClaimedSlots)) -join ',')" }
+    if ([bool]$r1.Offline[2]) { throw 'slot 2 must turn online after claim' }
+    if ([IntPtr]$r1.Hwnds[2] -ne $h) { throw 'slot 2 hwnd not bound to the late window' }
+
+    # 2) 冷却期（ClaimBlockedSlots）内不得认领
+    $r2 = Resolve-SlotHealth -Config $cfg -Windows $wins -SlotOffline $off -SlotHwnds $zero -AllowClaim -ClaimBlockedSlots @(2)
+    if (@($r2.ClaimedSlots).Count -ne 0) { throw 'cooldown slot must not be claimed' }
+    if (-not [bool]$r2.Offline[2]) { throw 'cooldown slot must stay offline' }
+
+    # 3) 未开启 AllowClaim 时只判定、不认领
+    $r3 = Resolve-SlotHealth -Config $cfg -Windows $wins -SlotOffline $off -SlotHwnds $zero
+    if (@($r3.ClaimedSlots).Count -ne 0) { throw 'claim must require -AllowClaim' }
+    if (-not [bool]$r3.Offline[2]) { throw 'without claim the slot stays offline' }
+
+    # 4) 在线槽位的绑定已失效（窗口被隐藏）-> 立即离线并上报 DroppedSlots
+    $f.Hide()
+    [System.Windows.Forms.Application]::DoEvents()
+    $bound = @([IntPtr]::Zero, [IntPtr]::Zero, $h, [IntPtr]::Zero)
+    $r4 = Resolve-SlotHealth -Config $cfg -Windows @() -SlotOffline @($false, $false, $false, $false) -SlotHwnds $bound
+    if (-not [bool]$r4.Updated) { throw 'stale binding must be reported as updated' }
+    if (@($r4.DroppedSlots) -notcontains 2) { throw 'stale binding must be dropped for slot 2' }
+    if (-not [bool]$r4.Offline[2]) { throw 'stale binding slot must turn offline' }
+    if ([IntPtr]$r4.Hwnds[2] -ne [IntPtr]::Zero) { throw 'stale hwnd must be cleared' }
+
+    # 5) 进程名规范化匹配（"DeepSeek Harness" vs "DeepSeekHarness"）
+    $f.Show()
+    [System.Windows.Forms.Application]::DoEvents()
+    $dto2 = $winDto.PSObject.Copy()
+    $dto2.ProcessName = 'DeepSeekHarness'
+    $selCfg = New-DefaultWorkbenchConfig
+    $selCfg.Tools.dsh.ProcessName = 'DeepSeek Harness'
+    $selCfg.Tools.dsh.ExePath = ''
+    $sel = Select-ToolWindow -ToolId 'dsh' -ToolConfig $selCfg.Tools.dsh -Windows @($dto2)
+    if ($null -eq $sel) { throw 'normalized process-name match failed for DeepSeek Harness' }
+} finally {
+    try { $f.Close(); $f.Dispose() } catch { }
+}
+'@
+        $tmpChild = Join-Path ([System.IO.Path]::GetTempPath()) ("wb_pester_claim_" + [Guid]::NewGuid().ToString('N') + '.ps1')
+        try {
+            [System.IO.File]::WriteAllText($tmpChild, $claimBody, (New-Object System.Text.UTF8Encoding($true)))
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = 'powershell.exe'
+            $psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -STA -File `"$tmpChild`" -RootDir `"$root`""
+            $psi.UseShellExecute = $false
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            $psi.CreateNoWindow = $true
+            $p = [System.Diagnostics.Process]::Start($psi)
+            $outTask = $p.StandardOutput.ReadToEndAsync()
+            $errTask = $p.StandardError.ReadToEndAsync()
+            if (-not $p.WaitForExit(15000)) {
+                try { $p.Kill() } catch { }
+                throw 'STA slot-claim regression test timed out (>15s)'
+            }
+            if ($p.ExitCode -ne 0) {
+                throw "STA slot-claim regression test failed ($($p.ExitCode)): $($errTask.Result) $($outTask.Result)"
+            }
+        } finally {
+            Remove-Item -LiteralPath $tmpChild -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    It 'keeps stage backdrop card online flags strictly aligned with the shared slot state' {
+        $syncBody = @'
+param([string]$RootDir)
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName PresentationFramework
+Add-Type -AssemblyName PresentationCore
+Add-Type -AssemblyName WindowsBase
+. (Join-Path $RootDir 'src\WindowController.ps1')
+. (Join-Path $RootDir 'src\ThemePresets.ps1')
+. (Join-Path $RootDir 'src\StageBackdrop.ps1')
+Initialize-Win32Native
+
+$cfg = New-DefaultWorkbenchConfig
+$cfg.Mode = 'Grid2x2'
+$wa = [PSCustomObject]@{ Left = 0; Top = 0; Right = 2560; Bottom = 1600 }
+$metrics = [PSCustomObject]@{ WorkArea = $wa; Scale = 1.5 }
+$state = [hashtable]::Synchronized(@{
+    Config         = $cfg
+    Metrics        = $metrics
+    BarHeightPx    = 46
+    RootDir        = $RootDir
+    ZoomedSlot     = -1
+    SlotOffline    = @($false, $true, $false, $true)
+    SlotHwnds      = @([IntPtr]::Zero, [IntPtr]::Zero, [IntPtr]::Zero, [IntPtr]::Zero)
+    ModeHiddenHwnds = @()
+    StageBackdrop  = $null
+    BackdropHwnd   = [IntPtr]::Zero
+    BackdropHwndSource = $null
+    LinkController = $null
+    IsExiting      = $false
+})
+$stage = New-StageBackdropContext -State $state -OnSlotCall { param($index) }
+$state.StageBackdrop = $stage
+$state.StageBackdrop.AvatarsDir = (Join-Path $RootDir 'assets\avatars')
+Update-StageBackdropLayout -StageCtx $stage
+
+for ($i = 0; $i -lt 4; $i++) {
+    $expectedOnline = -not [bool]$state.SlotOffline[$i]
+    $card = $stage.Cards[$i]
+    if ([bool]$card.Online -ne $expectedOnline) {
+        throw "card $i Online=$($card.Online) but SlotOffline=$($state.SlotOffline[$i]) (state split)"
+    }
+}
+# 在线卡片不得再显示「已离开通话」
+if ([string]$stage.Cards[0].StatusText.Text -eq '已离开通话') { throw 'online card must not show 已离开通话' }
+# 离线卡片必须显示「已离开通话」
+if ([string]$stage.Cards[1].StatusText.Text -ne '已离开通话') { throw 'offline card must show 已离开通话' }
+
+# 反转状态后必须同步翻转（防止缓存旧状态）
+$state.SlotOffline = @($true, $false, $true, $false)
+Update-StageBackdropLayout -StageCtx $stage
+for ($i = 0; $i -lt 4; $i++) {
+    $expectedOnline = -not [bool]$state.SlotOffline[$i]
+    if ([bool]$stage.Cards[$i].Online -ne $expectedOnline) {
+        throw "after flip card $i Online=$($stage.Cards[$i].Online) expected=$expectedOnline"
+    }
+}
+'@
+        $tmpChild = Join-Path ([System.IO.Path]::GetTempPath()) ("wb_pester_sync_" + [Guid]::NewGuid().ToString('N') + '.ps1')
+        try {
+            [System.IO.File]::WriteAllText($tmpChild, $syncBody, (New-Object System.Text.UTF8Encoding($true)))
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = 'powershell.exe'
+            $psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -STA -File `"$tmpChild`" -RootDir `"$root`""
+            $psi.UseShellExecute = $false
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            $psi.CreateNoWindow = $true
+            $p = [System.Diagnostics.Process]::Start($psi)
+            $outTask = $p.StandardOutput.ReadToEndAsync()
+            $errTask = $p.StandardError.ReadToEndAsync()
+            if (-not $p.WaitForExit(15000)) {
+                try { $p.Kill() } catch { }
+                throw 'STA stage-state-sync regression test timed out (>15s)'
+            }
+            if ($p.ExitCode -ne 0) {
+                throw "STA stage-state-sync regression test failed ($($p.ExitCode)): $($errTask.Result) $($outTask.Result)"
+            }
+        } finally {
+            Remove-Item -LiteralPath $tmpChild -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+Describe '2x2 geometry guards (WorkArea / 对称 / DSH 特征)' {
+    It 'never lets any pane or zoom rect cross WorkArea.Bottom (taskbar line)' {
+        . (Join-Path $srcDir 'LayoutEngine.ps1')
+        $areas = @(
+            [PSCustomObject]@{ Left = 0; Top = 0; Right = 2560; Bottom = 1516 },   # 任务栏占位（48px）
+            [PSCustomObject]@{ Left = 0; Top = 0; Right = 1921; Bottom = 1081 },   # 奇数尺寸
+            [PSCustomObject]@{ Left = 0; Top = 0; Right = 2560; Bottom = 1600 }    # 自动隐藏任务栏
+        )
+        foreach ($wa in $areas) {
+            foreach ($mode in @('Grid2x2', 'Focus1Plus2', 'Split1x2')) {
+                $rects = @(Get-WorkbenchLayoutRects -WorkArea $wa -Mode $mode -PrimaryRatio 0.58 -TopBarHeight 46 -PaneGapPx 8 -StagePaddingPx 6)
+                foreach ($r in $rects) {
+                    if ($r.PSObject.Properties['IsHidden'] -and [bool]$r.IsHidden) { continue }
+                    ([int]$r.Bottom -le [int]$wa.Bottom) | Should Be $true
+                    ([int]$r.Top -ge ([int]$wa.Top + 46)) | Should Be $true
+                    ([int]$r.Right -le [int]$wa.Right) | Should Be $true
+                }
+                $chk = Test-LayoutZeroOverlap -Rects $rects -WorkArea $wa -TopBarHeight 46
+                $chk.OutOfBounds | Should Be $false
+            }
+            $zoom = Get-ZoomedPaneRect -WorkArea $wa -TopBarHeight 46 -StagePaddingPx 6
+            ([int]$zoom.Bottom -le [int]$wa.Bottom) | Should Be $true
+            ([int]$zoom.Top -ge ([int]$wa.Top + 46)) | Should Be $true
+        }
+    }
+
+    It 'keeps Grid2x2 strictly symmetric even when one window reports a huge min size' {
+        . (Join-Path $srcDir 'LayoutEngine.ps1')
+        $wa = [PSCustomObject]@{ Left = 0; Top = 0; Right = 2560; Bottom = 1600 }
+        $base = @(Get-WorkbenchLayoutRects -WorkArea $wa -Mode 'Grid2x2' -GridSplitX 0.5 -GridSplitY 0.5 -TopBarHeight 46 -PaneGapPx 8 -StagePaddingPx 6)
+
+        # 基线本身必须左右等宽、上下等高
+        ($base[0].Width) | Should Be ($base[1].Width)
+        ($base[2].Width) | Should Be ($base[3].Width)
+        ($base[0].Height) | Should Be ($base[2].Height)
+        ([Math]::Abs($base[1].Left - $base[2].Right)) | Should Be 8   # 呼吸缝
+
+        # WorkBuddy 类客户端在 175% 缩放下的真实最小尺寸（实测 1400x1050）
+        $minSizes = @(
+            [PSCustomObject]@{ MinWidth = 1140; MinHeight = 502 },
+            [PSCustomObject]@{ MinWidth = 1270; MinHeight = 484 },
+            [PSCustomObject]@{ MinWidth = 1270; MinHeight = 767 },
+            [PSCustomObject]@{ MinWidth = 1400; MinHeight = 1050 }
+        )
+        $res = Resolve-ZeroOverlapLayoutRects -WorkArea $wa -Mode 'Grid2x2' -GridSplitX 0.5 -GridSplitY 0.5 -TopBarHeight 46 -MinSizes $minSizes -PaneGapPx 8 -StagePaddingPx 6
+        $rr = @($res.Rects)
+        $rr.Count | Should Be 4
+        # 十字线不得位移：与基线逐格一致
+        for ($i = 0; $i -lt 4; $i++) {
+            $rr[$i].Left | Should Be $base[$i].Left
+            $rr[$i].Top | Should Be $base[$i].Top
+            $rr[$i].Right | Should Be $base[$i].Right
+            $rr[$i].Bottom | Should Be $base[$i].Bottom
+        }
+        ($rr[0].Width) | Should Be ($rr[1].Width)
+        ($rr[0].Height) | Should Be ($rr[2].Height)
+        # 必须如实上报不可行，而不是偷偷扭曲其它格子
+        $res.FeasibleZeroOverlap | Should Be $false
+        ([string]$res.ConflictMessage).Length -gt 0 | Should Be $true
+        # 底边仍不得越过 WorkArea
+        foreach ($r in $rr) { ([int]$r.Bottom -le 1600) | Should Be $true }
+    }
+
+    It 'recognizes the real DSH window shape (long CN title, empty title, normalized process name)' {
+        . (Join-Path $srcDir 'WindowMatcher.ps1')
+        $cfg = New-DefaultWorkbenchConfig
+        $mk = {
+            param($proc, $title, $w, $h, $min)
+            [PSCustomObject]@{
+                Hwnd = [IntPtr]1234; ProcessName = $proc; Title = $title; ExePath = 'C:\Path\To\App.exe'
+                ClassName = 'Chrome_WidgetWin_1'
+                WindowRect = [PSCustomObject]@{ Left = 100; Top = 100; Right = (100 + $w); Bottom = (100 + $h) }
+                DwmFrameRect = [PSCustomObject]@{ Left = 100; Top = 100; Right = (100 + $w); Bottom = (100 + $h) }
+                IsMinimized = $min; IsMaximized = $false; HasBrowserTabBar = $false; IsToolWindow = $false
+            }
+        }
+
+        # 1) 真实标题（会随会话变化的超长中文标题）
+        $w1 = & $mk 'DeepSeek Harness' '你现在接手维护 Windows 四宫格 — DeepSeek Harness' 1270 767 $false
+        $s1 = Select-ToolWindow -ToolId 'dsh' -ToolConfig $cfg.Tools.dsh -Windows @($w1)
+        ($null -ne $s1) | Should Be $true
+
+        # 2) 启动初期标题为空，但尺寸够大 -> 仍应认领（否则迟到窗口永远离线）
+        $w2 = & $mk 'DeepSeek Harness' '' 1270 767 $false
+        $s2 = Select-ToolWindow -ToolId 'dsh' -ToolConfig $cfg.Tools.dsh -Windows @($w2)
+        ($null -ne $s2) | Should Be $true
+
+        # 3) 空标题 + 小尺寸（辅助窗）-> 拒绝
+        $w3 = & $mk 'DeepSeek Harness' '' 220 120 $false
+        $s3 = Select-ToolWindow -ToolId 'dsh' -ToolConfig $cfg.Tools.dsh -Windows @($w3)
+        ($null -eq $s3) | Should Be $true
+
+        # 4) 进程名规范化（DeepSeekHarness / deepseek-harness）也能命中
+        $w4 = & $mk 'DeepSeekHarness' 'DSH' 1270 767 $false
+        ($null -ne (Select-ToolWindow -ToolId 'dsh' -ToolConfig $cfg.Tools.dsh -Windows @($w4))) | Should Be $true
+        $w5 = & $mk 'deepseek-harness' 'DSH' 1270 767 $false
+        ($null -ne (Select-ToolWindow -ToolId 'dsh' -ToolConfig $cfg.Tools.dsh -Windows @($w5))) | Should Be $true
+    }
+}
+
+Describe 'Scale repair detection (未按配置缩放启动)' {
+    It 'detects a client launched without its configured device-scale flag and never auto-restarts the session host' {
+        . (Join-Path $srcDir 'WindowController.ps1')
+        Initialize-Win32Native
+        $cfg = New-DefaultWorkbenchConfig
+
+        # 本测试进程（powershell）命令行不含 force-device-scale-factor；把 workbuddy 指向它来模拟“未按配置缩放启动”
+        $cfg.Tools.workbuddy.ProcessName = 'powershell'
+        $cfg.Tools.workbuddy.Arguments = '--force-device-scale-factor=1.0'
+        (Test-ToolNeedsScaleRepair -Config $cfg -ToolId 'workbuddy') | Should Be $true
+
+        # 配置本身没要求缩放 -> 不需要修复
+        $cfg2 = New-DefaultWorkbenchConfig
+        $cfg2.Tools.workbuddy.ProcessName = 'powershell'
+        $cfg2.Tools.workbuddy.Arguments = '--app=about:blank'
+        (Test-ToolNeedsScaleRepair -Config $cfg2 -ToolId 'workbuddy') | Should Be $false
+
+        # 会话宿主 dsh 永远不做自动重启
+        $cfg3 = New-DefaultWorkbenchConfig
+        $cfg3.Tools.dsh.ProcessName = 'powershell'
+        $cfg3.Tools.dsh.Arguments = '--force-device-scale-factor=1.0'
+        (Test-ToolNeedsScaleRepair -Config $cfg3 -ToolId 'dsh') | Should Be $false
+    }
+}
+
+Describe 'Exit flow & WorkBuddy launch spec' {
+    It 'exits unconditionally even when the close-apps step throws, and honors HideToTray on click' {
+        $exitBody = @'
+param([string]$RootDir)
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Windows.Forms
+. (Join-Path $RootDir 'src\WindowController.ps1')
+. (Join-Path $RootDir 'src\MasterTopBarUI.ps1')
+Initialize-Win32Native
+
+$tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("wb_exit_" + [Guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
+$cfgPath = Join-Path $tmpDir 'config.json'
+$ctx = $null
+function Pump([int]$ms) {
+    $frame = New-Object System.Windows.Threading.DispatcherFrame
+    $pumpTimer = New-Object System.Windows.Threading.DispatcherTimer
+    $pumpTimer.Interval = [TimeSpan]::FromMilliseconds($ms)
+    $pumpTimer.Add_Tick({ param($s, $e) $s.Stop(); $frame.Continue = $false })
+    $pumpTimer.Start()
+    [System.Windows.Threading.Dispatcher]::PushFrame($frame)
+}
+try {
+    $ctx = Build-MasterTopBarContext -ConfigPath $cfgPath -SkipInitialAlign -SkipProxyCheck
+    $app = [System.Windows.Application]::Current
+    if ($null -eq $app) { $app = New-Object System.Windows.Application }
+
+    # 1) HideToTray: 点击 ✕ 只应收起，不得退出
+    $ctx.State.Config.CloseAction = 'HideToTray'
+    $ctx.State.Config.ExitCloseApps = $false
+    $btn = $ctx.State.Controls['BtnExit']
+    $btn.RaiseEvent((New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.Button]::ClickEvent)))
+    Pump 250
+    if ([bool]$ctx.State.IsExiting) { throw 'HideToTray must not exit the workbench' }
+    if (-not [bool]$ctx.State.GroupMinimized) { throw 'HideToTray should collapse the group to tray' }
+    # 收起后先还原，便于后续真退出测试
+    & $ctx.ToggleMinRestore
+    Pump 150
+
+    # 2) ExitAndRestore + 关应用步骤抛异常：仍必须退出（finally 兜底）
+    $ctx.State.Config.CloseAction = 'ExitAndRestore'
+    $ctx.State.Config.ExitCloseApps = $true
+    function Stop-WorkbenchApps { throw 'simulated close-app failure' }
+    if ($null -eq $ctx.State.ExitWorkbench) { throw 'ExitWorkbench handler missing' }
+    & $ctx.State.ExitWorkbench
+    Pump 400
+    if (-not [bool]$ctx.State.IsExiting) { throw 'IsExiting was not set by ExitWorkbench' }
+    $logPath = Join-Path (Split-Path -Parent $cfgPath) 'workbench.log'
+    $logTxt = if (Test-Path -LiteralPath $logPath) { [System.IO.File]::ReadAllText($logPath, [System.Text.Encoding]::UTF8) } else { '' }
+    if ($logTxt -notmatch '\[Exit\] closing top bar') { throw 'exit path did not log [Exit] closing top bar' }
+    if ($logTxt -notmatch '\[ExitCloseApps\] 失败\(不阻塞退出\)') { throw 'close-app failure was not logged as non-blocking' }
+} finally {
+    if ($null -ne $ctx -and $null -ne $ctx.Window) {
+        try { $ctx.State.IsExiting = $true; $ctx.Window.Close() } catch { }
+    }
+    Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+'@
+        $tmpChild = Join-Path ([System.IO.Path]::GetTempPath()) ("wb_pester_exit_" + [Guid]::NewGuid().ToString('N') + '.ps1')
+        try {
+            [System.IO.File]::WriteAllText($tmpChild, $exitBody, (New-Object System.Text.UTF8Encoding($true)))
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = 'powershell.exe'
+            $psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -STA -File `"$tmpChild`" -RootDir `"$root`""
+            $psi.UseShellExecute = $false
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            $psi.CreateNoWindow = $true
+            $p = [System.Diagnostics.Process]::Start($psi)
+            $outTask = $p.StandardOutput.ReadToEndAsync()
+            $errTask = $p.StandardError.ReadToEndAsync()
+            if (-not $p.WaitForExit(20000)) {
+                try { $p.Kill() } catch { }
+                throw 'STA exit-flow regression test timed out (>20s)'
+            }
+            if ($p.ExitCode -ne 0) {
+                throw "STA exit-flow regression test failed ($($p.ExitCode)): $($errTask.Result) $($outTask.Result)"
+            }
+        } finally {
+            Remove-Item -LiteralPath $tmpChild -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    It 'builds the verified WorkBuddy launch spec (working directory + scale flag) and falls back to exe dir' {
+        . (Join-Path $srcDir 'WindowMatcher.ps1')
+        . (Join-Path $srcDir 'ConfigManager.ps1')
+        . (Join-Path $srcDir 'LayoutEngine.ps1')
+
+        $cfg = New-DefaultWorkbenchConfig
+        # 用临时目录做 hermetic 工作目录，避免依赖本机任何真实安装路径
+        $tmpWd = Join-Path ([System.IO.Path]::GetTempPath()) ("wb_wd_" + [Guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $tmpWd -Force | Out-Null
+        try {
+            $cfg.Tools.workbuddy.WorkingDirectory = $tmpWd
+            $cfg.Tools.workbuddy.Arguments = '--force-device-scale-factor=1.0'
+
+            # 未运行时必须给 Launch，并带上工作目录与缩放参数
+            $plan = @(Get-LaunchPlan -Config $cfg -Windows @() -RunningProcessNames @())
+            $wb = $plan | Where-Object { $_.ToolId -eq 'workbuddy' } | Select-Object -First 1
+            ($null -ne $wb) | Should Be $true
+            $wb.Action | Should Be 'Launch'
+            $wb.WorkingDirectory | Should Be $tmpWd
+            ([string]$wb.Arguments) | Should Match 'force-device-scale-factor=1\.0'
+            # WorkBuddy 走「临时快捷方式 + explorer」启动（实测可绕过强杀后的秒退态并携带缩放参数）
+            ([bool]$wb.LaunchViaShortcut) | Should Be $true
+            # 其它工具仍走直接启动
+            $dshStep = $plan | Where-Object { $_.ToolId -eq 'dsh' } | Select-Object -First 1
+            ([bool]$dshStep.LaunchViaShortcut) | Should Be $false
+            $wb.FilePath | Should Be $cfg.Tools.workbuddy.ExePath
+
+            # 每个计划步骤都必须带 WorkingDirectory 字段（ReuseOnly 也一样，便于统一起见）
+            foreach ($step in $plan) {
+                ($step.PSObject.Properties.Name -contains 'WorkingDirectory') | Should Be $true
+            }
+
+            # 未配置 WorkingDirectory 时回退到 exe 所在目录（用临时 stub exe 构造，不依赖本机真实安装）
+            $stubDir = Join-Path $tmpWd 'exehome'
+            New-Item -ItemType Directory -Path $stubDir -Force | Out-Null
+            $stubExe = Join-Path $stubDir 'WorkBuddy.exe'
+            [System.IO.File]::WriteAllText($stubExe, 'stub')
+            $fallback = New-DefaultWorkbenchConfig
+            $fallback.Tools.workbuddy.ExePath = $stubExe
+            $fallback.Tools.workbuddy.WorkingDirectory = ''
+            (Get-ToolLaunchWorkingDirectory -ToolConfig $fallback.Tools.workbuddy) | Should Be $stubDir
+
+            # 配置了不存在的目录 -> 也回退到 exe 目录（不抛异常）
+            $bad = New-DefaultWorkbenchConfig
+            $bad.Tools.workbuddy.ExePath = $stubExe
+            $bad.Tools.workbuddy.WorkingDirectory = 'Z:\definitely-not-exist-aiqw'
+            (Get-ToolLaunchWorkingDirectory -ToolConfig $bad.Tools.workbuddy) | Should Be $stubDir
+
+            # 默认配置必须自带合法的 WorkBuddy / DSH 工作目录（不依赖本机绝对路径，clone 即可跑）
+            $defCfg = New-DefaultWorkbenchConfig
+            ([string]$defCfg.Tools.workbuddy.WorkingDirectory) | Should Be (Split-Path -Parent ([string]$defCfg.Tools.workbuddy.ExePath))
+            ([string]$defCfg.Tools.dsh.WorkingDirectory) | Should Be (Split-Path -Parent ([string]$defCfg.Tools.dsh.ExePath))
+            ([string]$defCfg.Tools.workbuddy.ExePath) | Should Not Match '(?i)^[a-z]:\\workbuddy'
+            ([string]$defCfg.Tools.dsh.ExePath) | Should Not Match '(?i)^[a-z]:\\deepseek'
+        } finally {
+            Remove-Item -LiteralPath $tmpWd -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+Describe 'Shortcut fallback (WorkBuddy .lnk 兜底)' {
+    It 'finds the tool shortcut by config/search path and refuses to launch missing ones' {
+        . (Join-Path $srcDir 'WindowController.ps1')
+        $cfg = New-DefaultWorkbenchConfig
+
+        $tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("wb_lnk_" + [Guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
+        try {
+            $lnk = Join-Path $tmpDir 'WorkBuddy.lnk'
+            [System.IO.File]::WriteAllText($lnk, 'dummy', (New-Object System.Text.UTF8Encoding($false)))
+
+            # 1) 按工具名在搜索目录里命中
+            $found = Get-ToolShortcutPath -ToolId 'workbuddy' -ToolConfig $cfg.Tools.workbuddy -SearchPaths @($tmpDir)
+            $found | Should Be $lnk
+
+            # 2) 配置 ShortcutPath 优先于搜索目录
+            $cfg.Tools.workbuddy | Add-Member -NotePropertyName ShortcutPath -NotePropertyValue $lnk -Force
+            (Get-ToolShortcutPath -ToolId 'workbuddy' -ToolConfig $cfg.Tools.workbuddy -SearchPaths @($env:TEMP)) | Should Be $lnk
+
+            # 3) 不存在的 ShortcutPath + 空搜索目录 -> 空字符串
+            $empty = New-DefaultWorkbenchConfig
+            $empty.Tools.workbuddy | Add-Member -NotePropertyName ShortcutPath -NotePropertyValue (Join-Path $tmpDir 'nope.lnk') -Force
+            (Get-ToolShortcutPath -ToolId 'workbuddy' -ToolConfig $empty.Tools.workbuddy -SearchPaths @($tmpDir)) | Should Be $lnk  # 回退到目录搜索
+            (Get-ToolShortcutPath -ToolId 'workbuddy' -ToolConfig $empty.Tools.workbuddy -SearchPaths @((Join-Path $tmpDir 'missing-dir'))) | Should Be ''
+
+            # 4) 启动器对空/不存在路径必须安全返回 false
+            (Invoke-ToolShortcutLaunch -ShortcutPath '') | Should Be $false
+            (Invoke-ToolShortcutLaunch -ShortcutPath (Join-Path $tmpDir 'nope.lnk')) | Should Be $false
+
+            # 5) 真实机器上应能找到 WorkBuddy 的桌面/开始菜单快捷方式（本机验证）
+            $real = Get-ToolShortcutPath -ToolId 'workbuddy' -ToolConfig $cfg.Tools.workbuddy
+            ($null -ne $real) | Should Be $true
+            if (-not [string]::IsNullOrWhiteSpace([string]$real)) {
+                (Test-Path -LiteralPath ([string]$real)) | Should Be $true
+                ([string]$real) | Should Match 'WorkBuddy.*\.lnk$'
+            }
+        } finally {
+            Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+Describe 'Shell-shortcut launch construction (临时 lnk + explorer)' {
+    It 'writes a temporary .lnk carrying the configured arguments and working directory' {
+        . (Join-Path $srcDir 'WindowController.ps1')
+        $tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("wb_slnk_" + [Guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
+        # 目标 exe 与工作目录都用临时目录里的 stub，保证在任何机器上都可复现
+        $wdDir = Join-Path $tmpDir 'wd'
+        New-Item -ItemType Directory -Path $wdDir -Force | Out-Null
+        $exe = Join-Path $tmpDir 'WorkBuddy.exe'
+        [System.IO.File]::WriteAllText($exe, 'stub')
+        (Test-Path -LiteralPath $exe) | Should Be $true
+        $dest = Join-Path $tmpDir 'launch.lnk'
+        try {
+            $made = New-ToolLaunchShortcut -TargetPath $exe -Arguments '--force-device-scale-factor=1.0' -WorkingDirectory $wdDir -Destination $dest
+            $made | Should Be $dest
+            (Test-Path -LiteralPath $dest) | Should Be $true
+
+            $ws = New-Object -ComObject WScript.Shell
+            $sc = $ws.CreateShortcut($dest)
+            ([string]$sc.TargetPath) | Should Be $exe
+            ([string]$sc.Arguments) | Should Match 'force-device-scale-factor=1\.0'
+            ([string]$sc.WorkingDirectory) | Should Be $wdDir
+
+            # 不存在的目标必须拒绝创建
+            (New-ToolLaunchShortcut -TargetPath (Join-Path $tmpDir 'nope.exe') -Arguments '' -WorkingDirectory '') | Should Be ''
+        } finally {
+            Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+Describe 'Split1x2 hidden-slot swap (5:5 换入 / 防漏窗)' {
+    It 'resolves the swap side from focus (right slot 1 -> right, otherwise left)' {
+        . (Join-Path $srcDir 'WindowController.ps1')
+        (Resolve-SplitHiddenTargetSide -FocusSlot 1 -SelectedSlot -1) | Should Be 1
+        (Resolve-SplitHiddenTargetSide -FocusSlot -1 -SelectedSlot 1) | Should Be 1
+        (Resolve-SplitHiddenTargetSide -FocusSlot 0 -SelectedSlot -1) | Should Be 0
+        (Resolve-SplitHiddenTargetSide -FocusSlot -1 -SelectedSlot -1) | Should Be 0
+    }
+
+    It 'swaps a hidden slot into the 5:5 side, hides the outgoing window, and keeps 2 cards' {
+        $swapBody = @'
+param([string]$RootDir)
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+. (Join-Path $RootDir 'src\WindowController.ps1')
+. (Join-Path $RootDir 'src\MasterTopBarUI.ps1')
+Initialize-Win32Native
+
+$tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("wb_split_" + [Guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
+$forms = New-Object System.Collections.ArrayList
+$ctx = $null
+try {
+    $specs = @(
+        @{ Proc = 'Antigravity';      Title = 'Antigravity' },
+        @{ Proc = 'msedge';           Title = 'Google Gemini' },
+        @{ Proc = 'DeepSeek Harness'; Title = 'DeepSeek Harness' },
+        @{ Proc = 'WorkBuddy';        Title = 'WorkBuddy' }
+    )
+    foreach ($sp in $specs) {
+        $f = New-Object System.Windows.Forms.Form
+        $f.Text = $sp.Title
+        $f.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual
+        $f.Bounds = New-Object System.Drawing.Rectangle(120, 120, 640, 460)
+        $f.Show()
+        [void]$forms.Add($f)
+    }
+    [System.Windows.Forms.Application]::DoEvents()
+
+    $mockWins = @()
+    for ($i = 0; $i -lt 4; $i++) {
+        $h = $forms[$i].Handle
+        $r = [PSCustomObject]@{ Left = 120; Top = 120; Right = 760; Bottom = 580 }
+        $mockWins += [PSCustomObject]@{
+            Hwnd = $h; ProcessName = $specs[$i].Proc; ExePath = ''; ClassName = 'Chrome_WidgetWin_1'; Title = $specs[$i].Title
+            WindowRect = $r; DwmFrameRect = $r; IsMinimized = $false; IsMaximized = $false; HasBrowserTabBar = $false; IsToolWindow = $false
+        }
+    }
+
+    $ctx = Build-MasterTopBarContext -ConfigPath (Join-Path $tmpDir 'config.json') -SkipInitialAlign -SkipProxyCheck
+    $ctx.State.Config.Mode = 'Split1x2'
+    $ctx.State.Config = Save-WorkbenchConfig -Config $ctx.State.Config -Path $ctx.State.ConfigPath
+
+    $metrics = [Workbench.Native.Win32Api]::GetPrimaryMonitorMetrics()
+    $wa = $metrics.WorkArea
+    $res = & $ctx.ApplyAlignAndLink $false $mockWins $wa
+    if ($null -eq $res) { throw 'ApplyAlignAndLink returned null for Split1x2' }
+
+    $layout = @(Get-WorkbenchLayoutRects -WorkArea $wa -Mode 'Split1x2' -TopBarHeight $ctx.State.BarHeightPx -PaneGapPx 8 -StagePaddingPx 6)
+    $leftRect = $layout[0]; $rightRect = $layout[1]
+
+    # 进入 5:5 后：槽位 2/3 必须真的最小化，且记入 ModeHiddenHwnds
+    if (-not [Workbench.Native.Win32Api]::IsIconic($forms[2].Handle)) { throw 'slot2 window was not minimized in Split1x2' }
+    if (-not [Workbench.Native.Win32Api]::IsIconic($forms[3].Handle)) { throw 'slot3 window was not minimized in Split1x2' }
+    if (@($ctx.State.ModeHiddenHwnds).Count -lt 2) { throw "ModeHiddenHwnds expected >=2, got $(@($ctx.State.ModeHiddenHwnds).Count)" }
+
+    # 底板只保留左/右 2 张卡
+    $visCards = @($ctx.State.StageBackdrop.Cards | Where-Object { $_.Border.Visibility -eq [System.Windows.Visibility]::Visible }).Count
+    if ($visCards -ne 2) { throw "expected 2 visible stage cards in Split1x2, got $visCards" }
+
+    # 焦点在右侧槽位 1 -> Alt+3（槽位 2）应换入右侧
+    $ctx.State.SelectedSlot = 1
+    $ok = & $ctx.State.SwapSplitHiddenSlot 2 $mockWins $wa
+    if (-not $ok) { throw 'SwapSplitHiddenSlot returned false' }
+
+    $orderAfter = @(Get-ActiveSlotOrder -Config $ctx.State.Config)
+    if ($orderAfter[1] -ne 'dsh' -or $orderAfter[2] -ne 'gemini') {
+        throw "config order not swapped: $($orderAfter -join ',')"
+    }
+
+    # 换入窗口必须精确落在右半 5:5 矩形（不越中线）
+    $d = [Workbench.Native.Win32Api]::GetWindowDwmRect($forms[2].Handle)
+    if (-not [Workbench.Native.Win32Api]::IsIconic($forms[2].Handle)) {
+        if ([int]$d.Left -ne [int]$rightRect.Left -or [int]$d.Right -ne [int]$rightRect.Right -or [int]$d.Bottom -ne [int]$rightRect.Bottom) {
+            throw "incoming window not aligned to split right rect: actual=($($d.Left),$($d.Top))-($($d.Right),$($d.Bottom)) expected=($($rightRect.Left),$($rightRect.Top))-($($rightRect.Right),$($rightRect.Bottom))"
+        }
+        if ([int]$d.Left -lt [int]$rightRect.Left) { throw 'incoming window crossed the split midline' }
+    }
+    if ([int]$rightRect.Left -le [int]$leftRect.Right) { throw 'layout midline invalid' }
+
+    # 被换下的 Gemini 必须已最小化并进入 ModeHiddenHwnds
+    if (-not [Workbench.Native.Win32Api]::IsIconic($forms[1].Handle)) { throw 'outgoing window was not minimized after swap' }
+    if (@($ctx.State.ModeHiddenHwnds) -notcontains $forms[1].Handle) { throw 'outgoing window missing from ModeHiddenHwnds' }
+
+    # 顶栏标签与底板同步
+    $cap = [string]$ctx.State.SlotButtons[1].Content
+    if ($cap -notmatch '^右:DSH') { throw "capsule label not refreshed: '$cap'" }
+    $visCards2 = @($ctx.State.StageBackdrop.Cards | Where-Object { $_.Border.Visibility -eq [System.Windows.Visibility]::Visible }).Count
+    if ($visCards2 -ne 2) { throw "expected 2 visible stage cards after swap, got $visCards2" }
+
+    # 再验 Alt+4 路径：焦点在左侧槽位 0 -> 槽位 3 的「藏」应换入左侧，原左窗最小化
+    $ctx.State.SelectedSlot = 0
+    $ok2 = & $ctx.State.SwapSplitHiddenSlot 3 $mockWins $wa
+    if (-not $ok2) { throw 'SwapSplitHiddenSlot(3) returned false' }
+    # 第一次换入后顺序已是 [antigravity, dsh, gemini, workbuddy]；再 0<->3 应得 [workbuddy, dsh, gemini, antigravity]
+    $orderAfter2 = @(Get-ActiveSlotOrder -Config $ctx.State.Config)
+    if ($orderAfter2[0] -ne 'workbuddy' -or $orderAfter2[3] -ne 'antigravity' -or $orderAfter2[1] -ne 'dsh') {
+        throw "Alt+4 path config order wrong: $($orderAfter2 -join ',')"
+    }
+    $dLeft = [Workbench.Native.Win32Api]::GetWindowDwmRect($forms[3].Handle)
+    if ([Workbench.Native.Win32Api]::IsIconic($forms[3].Handle)) { throw 'incoming slot3 window still minimized after Alt+4 swap' }
+    if ([int]$dLeft.Left -ne [int]$leftRect.Left -or [int]$dLeft.Right -ne [int]$leftRect.Right) {
+        throw "Alt+4 incoming not aligned to left rect: ($($dLeft.Left),$($dLeft.Top))-($($dLeft.Right),$($dLeft.Bottom))"
+    }
+    if ([int]$dLeft.Right -gt [int]$leftRect.Right) { throw 'Alt+4 incoming crossed the split midline' }
+    # 左侧被换下的 Antigravity（forms[0]）必须最小化；DSH 现在在右侧槽位 1，仍可见
+    if (-not [Workbench.Native.Win32Api]::IsIconic($forms[0].Handle)) { throw 'outgoing Antigravity window not minimized after Alt+4 swap' }
+    if (@($ctx.State.ModeHiddenHwnds) -notcontains $forms[0].Handle) { throw 'Antigravity missing from ModeHiddenHwnds after Alt+4 swap' }
+    if ([Workbench.Native.Win32Api]::IsIconic($forms[2].Handle)) { throw 'DSH should stay visible on the right slot after Alt+4 swap' }
+    $capLeft = [string]$ctx.State.SlotButtons[0].Content
+    if ($capLeft -notmatch '^左:WorkBuddy') { throw "left capsule label not refreshed after Alt+4: '$capLeft'" }
+} finally {
+    if ($null -ne $ctx -and $null -ne $ctx.Window) {
+        try { $ctx.State.IsExiting = $true; $ctx.Window.Close() } catch { }
+    }
+    foreach ($f in $forms) { try { $f.Close(); $f.Dispose() } catch { } }
+    Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+'@
+        $tmpChild = Join-Path ([System.IO.Path]::GetTempPath()) ("wb_pester_split_" + [Guid]::NewGuid().ToString('N') + '.ps1')
+        try {
+            [System.IO.File]::WriteAllText($tmpChild, $swapBody, (New-Object System.Text.UTF8Encoding($true)))
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = 'powershell.exe'
+            $psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -STA -File `"$tmpChild`" -RootDir `"$root`""
+            $psi.UseShellExecute = $false
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            $psi.CreateNoWindow = $true
+            $p = [System.Diagnostics.Process]::Start($psi)
+            $outTask = $p.StandardOutput.ReadToEndAsync()
+            $errTask = $p.StandardError.ReadToEndAsync()
+            if (-not $p.WaitForExit(30000)) {
+                try { $p.Kill() } catch { }
+                throw 'STA Split1x2 swap regression test timed out (>30s)'
+            }
+            if ($p.ExitCode -ne 0) {
+                throw "STA Split1x2 swap regression test failed ($($p.ExitCode)): $($errTask.Result) $($outTask.Result)"
+            }
+        } finally {
+            Remove-Item -LiteralPath $tmpChild -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+Describe 'AppDisplayName and Workbench identity (展示名可配置 / 内部标识)' {
+    It 'defaults to Agent工作台, keeps custom values, and falls back on blank input' {
+        . (Join-Path $srcDir 'ConfigManager.ps1')
+
+        $def = New-DefaultWorkbenchConfig
+        $def.AppDisplayName | Should Be 'Agent工作台'
+
+        (Merge-WorkbenchConfig -Raw ([PSCustomObject]@{ AppDisplayName = '我的工作台' })).AppDisplayName | Should Be '我的工作台'
+        (Merge-WorkbenchConfig -Raw ([PSCustomObject]@{ AppDisplayName = '   ' })).AppDisplayName | Should Be 'Agent工作台'
+        (Merge-WorkbenchConfig -Raw ([PSCustomObject]@{ AppDisplayName = '' })).AppDisplayName | Should Be 'Agent工作台'
+        (Merge-WorkbenchConfig -Raw ([PSCustomObject]@{ AppDisplayName = $null })).AppDisplayName | Should Be 'Agent工作台'
+
+        (Resolve-AppDisplayName -Value '  X  ') | Should Be 'X'
+        (Resolve-AppDisplayName -Value '  ') | Should Be 'Agent工作台'
+        (Get-WorkbenchDisplayName -Config $null) | Should Be 'Agent工作台'
+        (Get-WorkbenchDisplayName -Config $def) | Should Be 'Agent工作台'
+
+        # 旧版 config.json（缺字段）必须平滑兼容
+        $legacy = [PSCustomObject]@{ Mode = 'Grid2x2'; ThemeName = 'DeepCharcoal' }
+        (Merge-WorkbenchConfig -Raw $legacy).AppDisplayName | Should Be 'Agent工作台'
+    }
+
+    It 'hot-refreshes top bar title, brand text, tray text, settings title and config when renamed' {
+        $nameBody = @'
+param([string]$RootDir)
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Windows.Forms
+. (Join-Path $RootDir 'src\WindowController.ps1')
+. (Join-Path $RootDir 'src\MasterTopBarUI.ps1')
+Initialize-Win32Native
+
+function Pump([int]$ms) {
+    $frame = New-Object System.Windows.Threading.DispatcherFrame
+    $pumpTimer = New-Object System.Windows.Threading.DispatcherTimer
+    $pumpTimer.Interval = [TimeSpan]::FromMilliseconds($ms)
+    $pumpTimer.Add_Tick({ param($s, $e) $s.Stop(); $frame.Continue = $false })
+    $pumpTimer.Start()
+    [System.Windows.Threading.Dispatcher]::PushFrame($frame)
+}
+
+$tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("wb_name_" + [Guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
+$ctx = $null
+$sctx = $null
+try {
+    $cfgPath = Join-Path $tmpDir 'config.json'
+    $ctx = Build-MasterTopBarContext -ConfigPath $cfgPath -SkipInitialAlign -SkipProxyCheck
+    if ([string]$ctx.Window.Title -ne 'Agent工作台') { throw "top bar title should default to Agent工作台, got '$($ctx.Window.Title)'" }
+    if ([string]$ctx.State.Controls['TxtAppTitle'].Text -ne 'Agent工作台') { throw 'brand text should default to Agent工作台' }
+
+    & $ctx.State.OpenSettings
+    Pump 250
+    $sctx = $ctx.State.SettingsCtx
+    if ($null -eq $sctx) { throw 'SettingsCtx null after OpenSettings' }
+    if ($null -eq $sctx.NameBox) { throw 'settings display-name input row missing' }
+
+    $sctx.NameBox.Text = '我的工作台'
+    Pump 600
+    if ([string]$ctx.State.Config.AppDisplayName -ne '我的工作台') { throw "AppDisplayName not applied: $($ctx.State.Config.AppDisplayName)" }
+    if ([string]$ctx.Window.Title -ne '我的工作台') { throw "top bar title not hot-refreshed: '$($ctx.Window.Title)'" }
+    if ([string]$ctx.State.Controls['TxtAppTitle'].Text -ne '我的工作台') { throw 'brand text not hot-refreshed' }
+    if ([string]$ctx.State.NotifyIcon.Text -notlike '我的工作台*') { throw "tray text not hot-refreshed: '$($ctx.State.NotifyIcon.Text)'" }
+    if ([string]$sctx.Window.Title -notlike '*我的工作台*') { throw "settings title not hot-refreshed: '$($sctx.Window.Title)'" }
+    $disk = Read-WorkbenchConfig -Path $cfgPath
+    if ([string]$disk.AppDisplayName -ne '我的工作台') { throw "config.json not persisted: $($disk.AppDisplayName)" }
+
+    # 纯空格 -> 回落默认并同步刷新
+    $sctx.NameBox.Text = '   '
+    Pump 600
+    if ([string]$ctx.State.Config.AppDisplayName -ne 'Agent工作台') { throw "blank name should fall back to Agent工作台, got '$($ctx.State.Config.AppDisplayName)'" }
+    if ([string]$ctx.Window.Title -ne 'Agent工作台') { throw 'top bar title did not fall back to Agent工作台' }
+    $disk2 = Read-WorkbenchConfig -Path $cfgPath
+    if ([string]$disk2.AppDisplayName -ne 'Agent工作台') { throw 'blank fallback not persisted' }
+} finally {
+    if ($null -ne $sctx) { try { Close-SettingsWindow -Context $sctx } catch { } }
+    if ($null -ne $ctx -and $null -ne $ctx.Window) {
+        try { $ctx.State.IsExiting = $true; $ctx.Window.Close() } catch { }
+    }
+    Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+'@
+        $tmpChild = Join-Path ([System.IO.Path]::GetTempPath()) ("wb_pester_name_" + [Guid]::NewGuid().ToString('N') + '.ps1')
+        try {
+            [System.IO.File]::WriteAllText($tmpChild, $nameBody, (New-Object System.Text.UTF8Encoding($true)))
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = 'powershell.exe'
+            $psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -STA -File `"$tmpChild`" -RootDir `"$root`""
+            $psi.UseShellExecute = $false
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            $psi.CreateNoWindow = $true
+            $p = [System.Diagnostics.Process]::Start($psi)
+            $outTask = $p.StandardOutput.ReadToEndAsync()
+            $errTask = $p.StandardError.ReadToEndAsync()
+            if (-not $p.WaitForExit(30000)) {
+                try { $p.Kill() } catch { }
+                throw 'STA AppDisplayName regression test timed out (>30s)'
+            }
+            if ($p.ExitCode -ne 0) {
+                throw "STA AppDisplayName regression test failed ($($p.ExitCode)): $($errTask.Result) $($outTask.Result)"
+            }
+        } finally {
+            Remove-Item -LiteralPath $tmpChild -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    It 'keeps mutex, wake event, launcher, build output and autostart key on the Workbench name' {
+        $startScript = [System.IO.File]::ReadAllText((Join-Path $root 'Start-Workbench.ps1'), [System.Text.Encoding]::UTF8)
+        $launcherCs = [System.IO.File]::ReadAllText((Join-Path $srcDir 'Launcher.cs'), [System.Text.Encoding]::UTF8)
+        $buildScript = [System.IO.File]::ReadAllText((Join-Path $srcDir 'Build-Assets.ps1'), [System.Text.Encoding]::UTF8)
+        $autoStart = [System.IO.File]::ReadAllText((Join-Path $root 'Toggle-AutoStart.ps1'), [System.Text.Encoding]::UTF8)
+
+        $startScript.Contains('Local\Workbench_SingleInstance') | Should Be $true
+        $startScript.Contains('Local\Workbench_WakeEvent') | Should Be $true
+        $launcherCs.Contains('Local\\Workbench_SingleInstance') | Should Be $true
+        $launcherCs.Contains('Local\\Workbench_WakeEvent') | Should Be $true
+        $launcherCs.Contains('Start-Workbench.ps1') | Should Be $true
+        $buildScript.Contains("'Workbench.exe'") | Should Be $true
+        (Test-Path -LiteralPath (Join-Path $root 'Workbench.exe')) | Should Be $true
+
+        # 旧名不得再出现在这些入口文件里
+        $startScript.Contains('AiQuadWorkbench') | Should Be $false
+        $launcherCs.Contains('AiQuadWorkbench') | Should Be $false
+        $buildScript.Contains('AiQuadWorkbench') | Should Be $false
+
+        # 开机自启：新键名 + 旧键名迁移清单
+        $autoStart.Contains("ValueName = 'Workbench'") | Should Be $true
+        $autoStart.Contains("@('AiQuadWorkbench')") | Should Be $true
+    }
+}
+
+Describe 'Desktop shortcut migration (真实桌面 / 旧 lnk 清理)' {
+    It 'resolves the real desktop first and includes the public desktop' {
+        . (Join-Path $srcDir 'ShortcutManager.ps1')
+        $paths = @(Get-WorkbenchDesktopPaths)
+        ($paths.Count -ge 2) | Should Be $true
+        $paths[0] | Should Be ([Environment]::GetFolderPath('Desktop'))
+        $paths[0] | Should Be ($paths[0])   # 顺序稳定
+        $hasPublic = @($paths | Where-Object { $_ -match '(?i)Public\\Desktop$' }).Count -gt 0
+        $hasPublic | Should Be $true
+        # 去重
+        (@($paths | Select-Object -Unique).Count) | Should Be $paths.Count
+    }
+
+    It 'deletes stale shortcuts pointing at the removed exe and materializes Agent工作台.lnk with icon and working dir' {
+        . (Join-Path $srcDir 'ShortcutManager.ps1')
+        $tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("wb_desktop_" + [Guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
+        try {
+            $ws = New-Object -ComObject WScript.Shell
+            $oldExe = Join-Path $tmpDir 'AiQuadWorkbench.exe'   # 故意不存在：模拟已删除的旧产物
+            $stale1 = Join-Path $tmpDir 'AI四宫格Agent工作台.lnk'
+            $sc = $ws.CreateShortcut($stale1); $sc.TargetPath = $oldExe; $sc.Save()
+            $stale2 = Join-Path $tmpDir 'Workbench 旧入口.lnk'
+            $sc = $ws.CreateShortcut($stale2); $sc.TargetPath = $oldExe; $sc.Save()
+            $keep = Join-Path $tmpDir 'Unrelated.lnk'
+            $sc = $ws.CreateShortcut($keep); $sc.TargetPath = "$env:WINDIR\System32\notepad.exe"; $sc.Save()
+
+            $exe = Join-Path $root 'Workbench.exe'
+            $res = @(Update-WorkbenchDesktopShortcut -DisplayName 'Agent工作台' -ExePath $exe -RootDir $root -DesktopPath $tmpDir -SearchPaths @($tmpDir) -OldExeName 'AiQuadWorkbench.exe')
+            $r = $res[0]
+            ($null -ne $r) | Should Be $true
+            $r.DesktopPath | Should Be $tmpDir
+            $r.Shortcut | Should Be (Join-Path $tmpDir 'Agent工作台.lnk')
+            ([bool]$r.Exists) | Should Be $true
+
+            (Test-Path -LiteralPath $stale1) | Should Be $false
+            (Test-Path -LiteralPath $stale2) | Should Be $false
+            (Test-Path -LiteralPath $keep) | Should Be $true
+            (@($r.Removed).Count -ge 2) | Should Be $true
+
+            $scNew = $ws.CreateShortcut((Join-Path $tmpDir 'Agent工作台.lnk'))
+            ([string]$scNew.TargetPath) | Should Be $exe
+            ([string]$scNew.WorkingDirectory) | Should Be $root
+            ([string]$scNew.IconLocation) | Should Be ($exe + ',0')
+        } finally {
+            Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+Describe 'Performance maintenance (原生缓存 / 唤醒归位 / 日志轮转)' {
+    It 'ships the 3 boolean switches and bounded LogMaxSizeMB with legacy compatibility' {
+        . (Join-Path $srcDir 'ConfigManager.ps1')
+
+        $def = New-DefaultWorkbenchConfig
+        ([bool]$def.EnableNativeDllCache) | Should Be $true
+        ([bool]$def.AutoAlignOnWake) | Should Be $true
+        ([bool]$def.EnableLogRotation) | Should Be $true
+        ([int]$def.LogMaxSizeMB) | Should Be 2
+
+        $custom = Merge-WorkbenchConfig -Raw ([PSCustomObject]@{
+            EnableNativeDllCache = $false
+            AutoAlignOnWake = $false
+            EnableLogRotation = $false
+            LogMaxSizeMB = 7
+        })
+        ([bool]$custom.EnableNativeDllCache) | Should Be $false
+        ([bool]$custom.AutoAlignOnWake) | Should Be $false
+        ([bool]$custom.EnableLogRotation) | Should Be $false
+        ([int]$custom.LogMaxSizeMB) | Should Be 7
+
+        # 越界回落默认（1..20）
+        ((Merge-WorkbenchConfig -Raw ([PSCustomObject]@{ LogMaxSizeMB = 0 })).LogMaxSizeMB) | Should Be 2
+        ((Merge-WorkbenchConfig -Raw ([PSCustomObject]@{ LogMaxSizeMB = 99 })).LogMaxSizeMB) | Should Be 2
+        ((Merge-WorkbenchConfig -Raw ([PSCustomObject]@{ LogMaxSizeMB = 20 })).LogMaxSizeMB) | Should Be 20
+        ((Merge-WorkbenchConfig -Raw ([PSCustomObject]@{ LogMaxSizeMB = 1 })).LogMaxSizeMB) | Should Be 1
+
+        # 旧配置（缺字段）平滑兼容
+        $legacy = Merge-WorkbenchConfig -Raw ([PSCustomObject]@{ Mode = 'Grid2x2' })
+        ([bool]$legacy.EnableNativeDllCache) | Should Be $true
+        ([bool]$legacy.AutoAlignOnWake) | Should Be $true
+        ([bool]$legacy.EnableLogRotation) | Should Be $true
+        ([int]$legacy.LogMaxSizeMB) | Should Be 2
+
+        # 落盘往返
+        $tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("wb_perfcfg_" + [Guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
+        try {
+            $cfgPath = Join-Path $tmpDir 'config.json'
+            $saved = Save-WorkbenchConfig -Config $custom -Path $cfgPath
+            ([int]$saved.LogMaxSizeMB) | Should Be 7
+            $loaded = Read-WorkbenchConfig -Path $cfgPath
+            ([bool]$loaded.EnableLogRotation) | Should Be $false
+            ([bool]$loaded.AutoAlignOnWake) | Should Be $false
+            ([int]$loaded.LogMaxSizeMB) | Should Be 7
+        } finally {
+            Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+
+        # 设置中心接线（诊断页新增卡片 + 3 个绑定字段）
+        $settingsText = [System.IO.File]::ReadAllText((Join-Path $srcDir 'SettingsWindow.ps1'), [System.Text.Encoding]::UTF8)
+        $settingsText.Contains('性能与自动维护') | Should Be $true
+        $settingsText.Contains("Field = 'EnableNativeDllCache'") | Should Be $true
+        $settingsText.Contains("Field = 'AutoAlignOnWake'") | Should Be $true
+        $settingsText.Contains("Field = 'EnableLogRotation'") | Should Be $true
+
+        # 唤醒归位接线（3 个 SystemEvents + 1800ms 防抖 + 注销）
+        $uiText = [System.IO.File]::ReadAllText((Join-Path $srcDir 'MasterTopBarUI.ps1'), [System.Text.Encoding]::UTF8)
+        $uiText.Contains('add_PowerModeChanged') | Should Be $true
+        $uiText.Contains('add_SessionSwitch') | Should Be $true
+        $uiText.Contains('add_DisplaySettingsChanged') | Should Be $true
+        $uiText.Contains('remove_PowerModeChanged') | Should Be $true
+        $uiText.Contains('FromMilliseconds(1800)') | Should Be $true
+    }
+
+    It 'compiles once into a hash-named DLL, hits the cache next run, and falls back on corruption' {
+        $probeBody = @'
+param([string]$Root, [string]$CacheDir, [string]$SourcePath = '', [switch]$Corrupt, [switch]$Disabled)
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+. (Join-Path $Root 'src\WindowController.ps1')
+if ($Corrupt -and (Test-Path -LiteralPath $CacheDir)) {
+    $dll = Get-ChildItem -LiteralPath $CacheDir -Filter 'Win32Native.*.dll' -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($null -ne $dll) { [System.IO.File]::WriteAllText($dll.FullName, 'corrupted-not-a-pe') }
+}
+$args2 = @{ Enabled = (-not [bool]$Disabled); CacheDir = $CacheDir }
+if (-not [string]::IsNullOrWhiteSpace($SourcePath)) { $args2.SourcePath = $SourcePath }
+$res = Import-WorkbenchNativeApi @args2
+[PSCustomObject]@{
+    Source = [string]$res.Source
+    Hash = [string]$res.Hash
+    Loaded = [bool]$res.Loaded
+    TypeOk = [bool]('Workbench.Native.Win32Api' -as [type])
+    Files = @(Get-ChildItem -LiteralPath $CacheDir -Filter 'Win32Native.*.dll' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name)
+} | ConvertTo-Json -Compress
+'@
+        $tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("wb_nativecache_" + [Guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
+        $probePath = Join-Path $tmpDir 'probe.ps1'
+        [System.IO.File]::WriteAllText($probePath, $probeBody, (New-Object System.Text.UTF8Encoding($true)))
+        $cacheDir = Join-Path $tmpDir 'cache'
+        function Invoke-NativeProbe {
+            param([string]$SourcePath = '', [switch]$Corrupt, [switch]$Disabled)
+            $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-STA', '-File', $probePath, '-Root', $root, '-CacheDir', $cacheDir)
+            if (-not [string]::IsNullOrWhiteSpace($SourcePath)) { $argList += @('-SourcePath', $SourcePath) }
+            if ($Corrupt) { $argList += '-Corrupt' }
+            if ($Disabled) { $argList += '-Disabled' }
+            $out = & powershell.exe @argList 2>&1 | Out-String
+            return ($out.Trim() | ConvertFrom-Json)
+        }
+        try {
+            $first = Invoke-NativeProbe
+            ([string]$first.Source) | Should Be 'cache-miss-compiled'
+            ([bool]$first.Loaded) | Should Be $true
+            ([bool]$first.TypeOk) | Should Be $true
+            (@($first.Files).Count) | Should Be 1
+            ([string]$first.Files[0]).Contains([string]$first.Hash) | Should Be $true
+
+            $second = Invoke-NativeProbe
+            ([string]$second.Source) | Should Be 'cache-hit'
+            ([string]$second.Hash) | Should Be ([string]$first.Hash)
+            ([bool]$second.TypeOk) | Should Be $true
+
+            # 缓存损坏 -> 必须仍能加载（回退/重编译），不崩溃
+            $corrupt = Invoke-NativeProbe -Corrupt
+            ([bool]$corrupt.Loaded) | Should Be $true
+            ([bool]$corrupt.TypeOk) | Should Be $true
+            (@('memory-fallback', 'cache-miss-compiled') -contains [string]$corrupt.Source) | Should Be $true
+
+            # 源码变更 -> 哈希变化，生成新 dll 且清理旧 dll
+            $mutated = Join-Path $tmpDir 'Win32Native.mutated.cs'
+            $cs = [System.IO.File]::ReadAllText((Join-Path $srcDir 'Win32Native.cs'), [System.Text.Encoding]::UTF8)
+            [System.IO.File]::WriteAllText($mutated, ($cs + [Environment]::NewLine + '// hash-probe-mutation'), (New-Object System.Text.UTF8Encoding($false)))
+            $changed = Invoke-NativeProbe -SourcePath $mutated
+            ([string]$changed.Source) | Should Be 'cache-miss-compiled'
+            ([string]$changed.Hash) | Should Not Be ([string]$first.Hash)
+            (@($changed.Files).Count) | Should Be 1
+            ([string]$changed.Files[0]).Contains([string]$changed.Hash) | Should Be $true
+
+            # 开关关闭 -> 内存编译，不写缓存
+            $cacheDir2 = Join-Path $tmpDir 'cache-off'
+            New-Item -ItemType Directory -Path $cacheDir2 -Force | Out-Null
+            $disabledArg = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-STA', '-File', $probePath, '-Root', $root, '-CacheDir', $cacheDir2, '-Disabled')
+            $offOut = & powershell.exe @disabledArg 2>&1 | Out-String
+            $off = ($offOut.Trim() | ConvertFrom-Json)
+            ([string]$off.Source) | Should Be 'memory'
+            ([bool]$off.TypeOk) | Should Be $true
+            (@(Get-ChildItem -LiteralPath $cacheDir2 -Filter 'Win32Native.*.dll' -ErrorAction SilentlyContinue).Count) | Should Be 0
+        } finally {
+            Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    It 'rotates oversized logs to a single .1.log backup and respects the switch' {
+        . (Join-Path $srcDir 'LogManager.ps1')
+        $tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("wb_logrot_" + [Guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
+        try {
+            $log = Join-Path $tmpDir 'workbench.log'
+            $payload = ('X' * 1024)
+            $sb = New-Object System.Text.StringBuilder
+            for ($i = 0; $i -lt 3072; $i++) { [void]$sb.AppendLine($payload) }   # ≈3MB
+            [System.IO.File]::WriteAllText($log, $sb.ToString(), (New-Object System.Text.UTF8Encoding($false)))
+
+            (Invoke-WorkbenchLogRotation -Path $log -MaxSizeMB 2 -Enabled $true) | Should Be $true
+            (Test-Path -LiteralPath $log) | Should Be $false
+            $backup = Join-Path $tmpDir 'workbench.1.log'
+            (Test-Path -LiteralPath $backup) | Should Be $true
+            ((Get-Item -LiteralPath $backup).Length -gt 2MB) | Should Be $true
+
+            # 再次超限 -> 覆盖同一份 .1.log，不产生 .2.log
+            [System.IO.File]::WriteAllText($log, $sb.ToString(), (New-Object System.Text.UTF8Encoding($false)))
+            (Invoke-WorkbenchLogRotation -Path $log -MaxSizeMB 2 -Enabled $true) | Should Be $true
+            (@(Get-ChildItem -LiteralPath $tmpDir -Filter 'workbench.*.log').Count) | Should Be 1
+
+            # 未超限 -> 不轮转
+            [System.IO.File]::WriteAllText($log, 'small', (New-Object System.Text.UTF8Encoding($false)))
+            (Invoke-WorkbenchLogRotation -Path $log -MaxSizeMB 2 -Enabled $true) | Should Be $false
+            (Test-Path -LiteralPath $log) | Should Be $true
+
+            # 开关关闭 -> 即使超限也不轮转
+            [System.IO.File]::WriteAllText($log, $sb.ToString(), (New-Object System.Text.UTF8Encoding($false)))
+            (Invoke-WorkbenchLogRotation -Path $log -MaxSizeMB 2 -Enabled $false) | Should Be $false
+            (Test-Path -LiteralPath $log) | Should Be $true
+            ((Get-Item -LiteralPath $log).Length -gt 2MB) | Should Be $true
+
+            # align_last.log 同样支持
+            $align = Join-Path $tmpDir 'align_last.log'
+            [System.IO.File]::WriteAllText($align, $sb.ToString(), (New-Object System.Text.UTF8Encoding($false)))
+            (Invoke-WorkbenchLogRotation -Path $align -MaxSizeMB 1 -Enabled $true) | Should Be $true
+            (Test-Path -LiteralPath (Join-Path $tmpDir 'align_last.1.log')) | Should Be $true
+        } finally {
+            Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+Describe 'Performance settings UI (诊断页开关联动)' {
+    It 'toggles the three switches from the diagnostics card and persists immediately' {
+        $body = @'
+param([string]$RootDir)
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Windows.Forms
+. (Join-Path $RootDir 'src\WindowController.ps1')
+. (Join-Path $RootDir 'src\MasterTopBarUI.ps1')
+Initialize-Win32Native
+
+function Pump([int]$ms) {
+    $frame = New-Object System.Windows.Threading.DispatcherFrame
+    $t = New-Object System.Windows.Threading.DispatcherTimer
+    $t.Interval = [TimeSpan]::FromMilliseconds($ms)
+    $t.Add_Tick({ param($s, $e) $s.Stop(); $frame.Continue = $false })
+    $t.Start()
+    [System.Windows.Threading.Dispatcher]::PushFrame($frame)
+}
+
+$tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("wb_perfui_" + [Guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
+$ctx = $null
+$sctx = $null
+try {
+    $cfgPath = Join-Path $tmpDir 'config.json'
+    $ctx = Build-MasterTopBarContext -ConfigPath $cfgPath -SkipInitialAlign -SkipProxyCheck
+    & $ctx.State.OpenSettings
+    Pump 260
+    $sctx = $ctx.State.SettingsCtx
+    if ($null -eq $sctx) { throw 'SettingsCtx null' }
+    & $sctx.SelectPage 4
+    Pump 150
+
+    $segMap = @{ EnableNativeDllCache = 'NativeDllCache'; AutoAlignOnWake = 'AutoAlignOnWake'; EnableLogRotation = 'LogRotation' }
+    foreach ($field in @('EnableNativeDllCache', 'AutoAlignOnWake', 'EnableLogRotation')) {
+        $group = [string]$segMap[$field]
+        if (-not $sctx.Segs.ContainsKey($group)) { throw "segment missing: $group" }
+        $seg = $sctx.Segs[$group]
+        $off = @($seg.Items | Where-Object { [string]$_.Tag -eq 'off' })
+        $on = @($seg.Items | Where-Object { [string]$_.Tag -eq 'on' })
+        if ($off.Count -ne 1 -or $on.Count -ne 1) { throw "segment items wrong for $field" }
+
+        $off[0].IsChecked = $true
+        Pump 420
+        if ([bool]$ctx.State.Config.$field) { throw "$field not set false in runtime config" }
+        $disk = Read-WorkbenchConfig -Path $cfgPath
+        if ([bool]$disk.$field) { throw "$field not persisted as false" }
+
+        $on[0].IsChecked = $true
+        Pump 420
+        if (-not [bool]$ctx.State.Config.$field) { throw "$field not restored to true" }
+        $disk2 = Read-WorkbenchConfig -Path $cfgPath
+        if (-not [bool]$disk2.$field) { throw "$field not persisted as true" }
+    }
+} finally {
+    if ($null -ne $sctx) { try { Close-SettingsWindow -Context $sctx } catch { } }
+    if ($null -ne $ctx -and $null -ne $ctx.Window) { try { $ctx.State.IsExiting = $true; $ctx.Window.Close() } catch { } }
+    Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+'@
+        $tmpChild = Join-Path ([System.IO.Path]::GetTempPath()) ("wb_pester_perfui_" + [Guid]::NewGuid().ToString('N') + '.ps1')
+        try {
+            [System.IO.File]::WriteAllText($tmpChild, $body, (New-Object System.Text.UTF8Encoding($true)))
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = 'powershell.exe'
+            $psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -STA -File `"$tmpChild`" -RootDir `"$root`""
+            $psi.UseShellExecute = $false
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            $psi.CreateNoWindow = $true
+            $p = [System.Diagnostics.Process]::Start($psi)
+            $outTask = $p.StandardOutput.ReadToEndAsync()
+            $errTask = $p.StandardError.ReadToEndAsync()
+            if (-not $p.WaitForExit(30000)) { try { $p.Kill() } catch { }; throw 'STA perf-settings test timed out' }
+            if ($p.ExitCode -ne 0) { throw "STA perf-settings test failed ($($p.ExitCode)): $($errTask.Result) $($outTask.Result)" }
+        } finally {
+            Remove-Item -LiteralPath $tmpChild -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+Describe 'Task completion notifications (任务完成提醒 / 手机 Webhook)' {
+    It 'ships the task-watcher config fields with clamping, provider normalisation, and legacy fallback' {
+        . (Join-Path $srcDir 'ConfigManager.ps1')
+
+        $def = New-DefaultWorkbenchConfig
+        ([bool]$def.EnableTaskWatcher) | Should Be $true
+        ([bool]$def.TaskNotifyBadge) | Should Be $true
+        ([bool]$def.TaskNotifySound) | Should Be $false
+        ([bool]$def.TaskNotifyToast) | Should Be $false
+        ([bool]$def.TaskNotifyWebhook) | Should Be $false
+        ([string]$def.WebhookProvider) | Should Be 'WeCom'
+        ([string]$def.WebhookUrl) | Should Be ''
+        ([int]$def.TaskBusyMinSeconds) | Should Be 15
+        ([int]$def.TaskIdleConfirmSeconds) | Should Be 4
+
+        $custom = Merge-WorkbenchConfig -Raw ([PSCustomObject]@{
+            EnableTaskWatcher      = $false
+            TaskNotifyBadge        = $false
+            TaskNotifySound        = $true
+            TaskNotifyToast        = $true
+            TaskNotifyWebhook      = $true
+            WebhookProvider        = 'serverchan'
+            WebhookUrl             = '  https://sctapi.ftqq.com/YOUR_SENDKEY.send  '
+            TaskBusyMinSeconds     = 12
+            TaskIdleConfirmSeconds = 9
+        })
+        ([bool]$custom.EnableTaskWatcher) | Should Be $false
+        ([bool]$custom.TaskNotifyBadge) | Should Be $false
+        ([bool]$custom.TaskNotifySound) | Should Be $true
+        ([bool]$custom.TaskNotifyToast) | Should Be $true
+        ([bool]$custom.TaskNotifyWebhook) | Should Be $true
+        ([string]$custom.WebhookProvider) | Should Be 'ServerChan'
+        ([string]$custom.WebhookUrl) | Should Be 'https://sctapi.ftqq.com/YOUR_SENDKEY.send'
+        ([int]$custom.TaskBusyMinSeconds) | Should Be 12
+        ([int]$custom.TaskIdleConfirmSeconds) | Should Be 9
+
+        # TaskBusyMinSeconds 夹紧 2..60 / TaskIdleConfirmSeconds 夹紧 2..30
+        ((Merge-WorkbenchConfig -Raw ([PSCustomObject]@{ TaskBusyMinSeconds = 0 })).TaskBusyMinSeconds) | Should Be 2
+        ((Merge-WorkbenchConfig -Raw ([PSCustomObject]@{ TaskBusyMinSeconds = 1 })).TaskBusyMinSeconds) | Should Be 2
+        ((Merge-WorkbenchConfig -Raw ([PSCustomObject]@{ TaskBusyMinSeconds = 999 })).TaskBusyMinSeconds) | Should Be 60
+        ((Merge-WorkbenchConfig -Raw ([PSCustomObject]@{ TaskBusyMinSeconds = 60 })).TaskBusyMinSeconds) | Should Be 60
+        ((Merge-WorkbenchConfig -Raw ([PSCustomObject]@{ TaskIdleConfirmSeconds = 1 })).TaskIdleConfirmSeconds) | Should Be 2
+        ((Merge-WorkbenchConfig -Raw ([PSCustomObject]@{ TaskIdleConfirmSeconds = 100 })).TaskIdleConfirmSeconds) | Should Be 30
+        ((Merge-WorkbenchConfig -Raw ([PSCustomObject]@{ TaskIdleConfirmSeconds = 30 })).TaskIdleConfirmSeconds) | Should Be 30
+
+        # 4 种协议原样保留，未知协议回落 WeCom
+        foreach ($p in @('WeCom', 'ServerChan', 'PushPlus', 'CustomJson')) {
+            ((Merge-WorkbenchConfig -Raw ([PSCustomObject]@{ WebhookProvider = $p })).WebhookProvider) | Should Be $p
+        }
+        ((Merge-WorkbenchConfig -Raw ([PSCustomObject]@{ WebhookProvider = 'Telegram' })).WebhookProvider) | Should Be 'WeCom'
+        ((Merge-WorkbenchConfig -Raw ([PSCustomObject]@{ WebhookProvider = '  ' })).WebhookProvider) | Should Be 'WeCom'
+
+        # 旧配置（完全缺字段）平滑回落默认值
+        $legacy = Merge-WorkbenchConfig -Raw ([PSCustomObject]@{ Mode = 'Grid2x2' })
+        ([bool]$legacy.EnableTaskWatcher) | Should Be $true
+        ([bool]$legacy.TaskNotifyBadge) | Should Be $true
+        ([bool]$legacy.TaskNotifySound) | Should Be $false
+        ([bool]$legacy.TaskNotifyToast) | Should Be $false
+        ([bool]$legacy.TaskNotifyWebhook) | Should Be $false
+        ([string]$legacy.WebhookProvider) | Should Be 'WeCom'
+        ([int]$legacy.TaskBusyMinSeconds) | Should Be 15
+        ([int]$legacy.TaskIdleConfirmSeconds) | Should Be 4
+
+        # 落盘往返
+        $tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("wb_taskcfg_" + [Guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
+        try {
+            $cfgPath = Join-Path $tmpDir 'config.json'
+            [void](Save-WorkbenchConfig -Config $custom -Path $cfgPath)
+            $loaded = Read-WorkbenchConfig -Path $cfgPath
+            ([bool]$loaded.EnableTaskWatcher) | Should Be $false
+            ([bool]$loaded.TaskNotifyWebhook) | Should Be $true
+            ([string]$loaded.WebhookProvider) | Should Be 'ServerChan'
+            ([string]$loaded.WebhookUrl) | Should Be 'https://sctapi.ftqq.com/YOUR_SENDKEY.send'
+            ([int]$loaded.TaskBusyMinSeconds) | Should Be 12
+            ([int]$loaded.TaskIdleConfirmSeconds) | Should Be 9
+        } finally {
+            Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+
+        # 新模块与接线存在（不靠猜：直接读源文件确认挂载点）
+        (Test-Path -LiteralPath (Join-Path $srcDir 'TaskWatcher.ps1')) | Should Be $true
+        $uiText = [System.IO.File]::ReadAllText((Join-Path $srcDir 'MasterTopBarUI.ps1'), [System.Text.Encoding]::UTF8)
+        $uiText.Contains('TaskWatcherTick') | Should Be $true
+        $uiText.Contains('Invoke-TaskWatcherPatrol') | Should Be $true
+        $uiText.Contains('TaskNotifyBadge') | Should Be $true
+        $settingsText = [System.IO.File]::ReadAllText((Join-Path $srcDir 'SettingsWindow.ps1'), [System.Text.Encoding]::UTF8)
+        $settingsText.Contains('任务完成提醒') | Should Be $true
+        $settingsText.Contains("Field = 'EnableTaskWatcher'") | Should Be $true
+        $settingsText.Contains("Field = 'TaskNotifyWebhook'") | Should Be $true
+        $settingsText.Contains("Field = 'WebhookProvider'") | Should Be $true
+    }
+
+    It 'drives Idle -> Busy -> Done with anti-noise focus suppression and unread clearing' {
+        . (Join-Path $srcDir 'ConfigManager.ps1')
+        . (Join-Path $srcDir 'TaskWatcher.ps1')
+
+        # 采样换算口径：1000ms 增量 / 2500ms 采样 / 8 逻辑核 = 5%
+        (Get-TaskWatcherActiveThresholdPercent) | Should Be 3
+        (Get-TaskWatcherCpuPercent -CpuDeltaMs 1000 -ElapsedMs 2500 -LogicalCores 8) | Should Be 5
+        (Get-TaskWatcherCpuPercent -CpuDeltaMs 0 -ElapsedMs 0 -LogicalCores 8) | Should Be 0
+        (Get-TaskWatcherCpuPercent -CpuDeltaMs 600 -ElapsedMs 2500 -LogicalCores 8) | Should Be 3
+        (Get-TaskWatcherCpuPercent -CpuDeltaMs 500 -ElapsedMs 2500 -LogicalCores 8) | Should Be 2.5
+
+        $prev = @{ '100' = 1000.0; '200' = 500.0 }
+        $cur = @{ '100' = 2600.0; '200' = 700.0; '300' = 900.0 }
+        (Measure-TaskWatcherCpuDelta -Current $cur -Previous $prev) | Should Be 1800
+        (Measure-TaskWatcherCpuDelta -Current $cur -Previous $null) | Should Be 0
+        (Measure-TaskWatcherCpuDelta -Current $cur -Previous @{ '100' = 3000.0 }) | Should Be 0
+
+        (Test-TaskWatcherActive -CpuPercent 2.99 -ThresholdPercent 3.0) | Should Be $false
+        (Test-TaskWatcherActive -CpuPercent 3.0 -ThresholdPercent 3.0) | Should Be $true
+
+        (Get-TaskWatcherMessageText -AppDisplayName 'Agent工作台' -ToolName 'DSH' -DurationSec 42) | Should Be '[Agent工作台] DSH 任务已完成（耗时 42 秒）'
+        (Get-TaskWatcherMessageText -AppDisplayName '' -ToolName '' -DurationSec -5) | Should Be '[Agent工作台] AI 任务已完成（耗时 0 秒）'
+
+        $st = New-TaskWatcherState -ToolIds @('antigravity', 'gemini', 'dsh', 'workbuddy')
+        (@($st.Slots).Count) | Should Be 4
+        $st.Slots[0].ToolId | Should Be 'antigravity'
+        $st.Slots[3].ToolId | Should Be 'workbuddy'
+        $t0 = [datetime]::UtcNow
+
+        # tick1 仅建立基线
+        $e0 = @(Update-TaskWatcherState -State $st -CpuPercent @(60, 0, 0, 0) -NowUtc $t0 -BusyMinSeconds 5 -IdleConfirmSeconds 4)
+        $e0.Count | Should Be 0
+        $st.Slots[0].Phase | Should Be 'Idle'
+
+        # 短活跃 2.5s：不进 Busy
+        $e1 = @(Update-TaskWatcherState -State $st -CpuPercent @(60, 0, 0, 0) -NowUtc $t0.AddSeconds(2.5) -BusyMinSeconds 5 -IdleConfirmSeconds 4)
+        $e1.Count | Should Be 0
+        $st.Slots[0].Phase | Should Be 'Idle'
+
+        # 连续活跃满 5s：进入 Busy 并记录开始时间
+        $e2 = @(Update-TaskWatcherState -State $st -CpuPercent @(60, 0, 0, 0) -NowUtc $t0.AddSeconds(5) -BusyMinSeconds 5 -IdleConfirmSeconds 4)
+        $e2.Count | Should Be 0
+        $st.Slots[0].Phase | Should Be 'Busy'
+        ($null -ne $st.Slots[0].ActiveStartUtc) | Should Be $true
+
+        # 安静 2.5s：未满 4s，不触发完成
+        $e3 = @(Update-TaskWatcherState -State $st -CpuPercent @(0, 0, 0, 0) -NowUtc $t0.AddSeconds(7.5) -BusyMinSeconds 5 -IdleConfirmSeconds 4)
+        $e3.Count | Should Be 0
+        $st.Slots[0].Phase | Should Be 'Busy'
+
+        # 安静满 4s：触发一次完成事件，Phase=Done，HasUnreadDone=绿点
+        $e4 = @(Update-TaskWatcherState -State $st -CpuPercent @(0, 0, 0, 0) -NowUtc $t0.AddSeconds(10) -BusyMinSeconds 5 -IdleConfirmSeconds 4)
+        $e4.Count | Should Be 1
+        ([int]$e4[0].SlotIndex) | Should Be 0
+        ([int]$e4[0].DurationSec) | Should Be 5
+        $st.Slots[0].Phase | Should Be 'Done'
+        ([bool]$st.Slots[0].HasUnreadDone) | Should Be $true
+        ([int]$st.Slots[0].CompletionCount) | Should Be 1
+        ([int]$st.Slots[0].BusyDurationSec) | Should Be 5
+
+        # 同一份安静不会重复上报
+        $e5 = @(Update-TaskWatcherState -State $st -CpuPercent @(0, 0, 0, 0) -NowUtc $t0.AddSeconds(12.5) -BusyMinSeconds 5 -IdleConfirmSeconds 4)
+        $e5.Count | Should Be 0
+        ([int]$st.Slots[0].CompletionCount) | Should Be 1
+
+        # 清除未读 -> 回到 Idle；重复清除返回 false
+        (Clear-TaskWatcherUnread -State $st -SlotIndex 0) | Should Be $true
+        $st.Slots[0].Phase | Should Be 'Idle'
+        ([bool]$st.Slots[0].HasUnreadDone) | Should Be $false
+        (Clear-TaskWatcherUnread -State $st -SlotIndex 0) | Should Be $false
+
+        # 防骚扰：完成瞬间该槽位窗口正被聚焦 -> 静默忽略（不亮灯、不推手机）
+        $st2 = New-TaskWatcherState
+        $b = [datetime]::UtcNow
+        [void](Update-TaskWatcherState -State $st2 -CpuPercent @(0, 0, 90, 0) -NowUtc $b -BusyMinSeconds 2 -IdleConfirmSeconds 2)
+        [void](Update-TaskWatcherState -State $st2 -CpuPercent @(0, 0, 90, 0) -NowUtc $b.AddSeconds(2) -BusyMinSeconds 2 -IdleConfirmSeconds 2)
+        $st2.Slots[2].Phase | Should Be 'Busy'
+        [void](Update-TaskWatcherState -State $st2 -CpuPercent @(0, 0, 90, 0) -NowUtc $b.AddSeconds(4) -BusyMinSeconds 2 -IdleConfirmSeconds 2)
+        $focusedQuiet = @(Update-TaskWatcherState -State $st2 -CpuPercent @(0, 0, 0, 0) -NowUtc $b.AddSeconds(6) -BusyMinSeconds 2 -IdleConfirmSeconds 2 -FocusedSlot @($false, $false, $true, $false))
+        $focusedQuiet.Count | Should Be 0
+        ([int]$st2.Slots[2].SuppressedCount) | Should Be 1
+        ([int]$st2.Slots[2].CompletionCount) | Should Be 0
+        ([bool]$st2.Slots[2].HasUnreadDone) | Should Be $false
+        $st2.Slots[2].Phase | Should Be 'Idle'
+
+        # 同一时刻非聚焦槽位正常上报
+        [void](Update-TaskWatcherState -State $st2 -CpuPercent @(0, 0, 0, 90) -NowUtc $b.AddSeconds(8) -BusyMinSeconds 2 -IdleConfirmSeconds 2)
+        [void](Update-TaskWatcherState -State $st2 -CpuPercent @(0, 0, 0, 90) -NowUtc $b.AddSeconds(10) -BusyMinSeconds 2 -IdleConfirmSeconds 2)
+        $evNormal = @(Update-TaskWatcherState -State $st2 -CpuPercent @(0, 0, 0, 0) -NowUtc $b.AddSeconds(12) -BusyMinSeconds 2 -IdleConfirmSeconds 2 -FocusedSlot @($false, $false, $true, $false))
+        $evNormal.Count | Should Be 1
+        ([int]$evNormal[0].SlotIndex) | Should Be 3
+        ([bool]$st2.Slots[3].HasUnreadDone) | Should Be $true
+
+        # 采样器：单次枚举即可给出每槽位快照（本机进程名必然命中 powershell/pwsh）
+        $snap = Get-TaskWatcherCpuSnapshots -SlotProcessNames @('powershell', '', 'pwsh', '')
+        ($snap.ContainsKey(0)) | Should Be $true
+        ($snap.ContainsKey(3)) | Should Be $true
+        ($null -ne $snap[0]) | Should Be $true
+    }
+
+    It 'builds WeCom / ServerChan / PushPlus / CustomJson payloads and validates the URL' {
+        . (Join-Path $srcDir 'ConfigManager.ps1')
+        . (Join-Path $srcDir 'TaskWatcher.ps1')
+
+        $msg = Get-TaskWatcherMessageText -AppDisplayName 'Agent工作台' -ToolName 'DSH' -DurationSec 42
+
+        $wecom = Build-WebhookRequest -Provider 'WeCom' -Url 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=YOUR_KEY' -Message $msg -AppDisplayName 'Agent工作台' -ToolName 'DSH' -DurationSec 42
+        ([bool]$wecom.Valid) | Should Be $true
+        ([string]$wecom.Provider) | Should Be 'WeCom'
+        ([string]$wecom.ContentType) | Should Match 'application/json'
+        ([string]$wecom.Url) | Should Be 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=YOUR_KEY'
+        $j1 = [string]$wecom.Body | ConvertFrom-Json
+        ([string]$j1.msgtype) | Should Be 'text'
+        ([string]$j1.text.content) | Should Be $msg
+
+        $sc = Build-WebhookRequest -Provider 'ServerChan' -Url 'https://sctapi.ftqq.com/YOUR_SENDKEY.send' -Message $msg -AppDisplayName 'Agent工作台' -ToolName 'DSH' -DurationSec 42
+        ([bool]$sc.Valid) | Should Be $true
+        $j2 = [string]$sc.Body | ConvertFrom-Json
+        ([string]$j2.title) | Should Be '[Agent工作台] DSH 任务已完成'
+        ([string]$j2.desp) | Should Be $msg
+
+        $pp = Build-WebhookRequest -Provider 'pushplus' -Url 'https://www.pushplus.plus/send?token=YOUR_TOKEN' -Message $msg -AppDisplayName 'Agent工作台' -ToolName 'DSH' -DurationSec 42
+        ([string]$pp.Provider) | Should Be 'PushPlus'
+        ([bool]$pp.Valid) | Should Be $true
+        $j3 = [string]$pp.Body | ConvertFrom-Json
+        ([string]$j3.title) | Should Be '[Agent工作台] DSH 任务已完成'
+        ([string]$j3.content) | Should Be $msg
+
+        $cj = Build-WebhookRequest -Provider 'CustomJson' -Url 'https://example.com/custom' -Message $msg -AppDisplayName 'Agent工作台' -ToolName 'DSH' -DurationSec 42
+        ([bool]$cj.Valid) | Should Be $true
+        $j4 = [string]$cj.Body | ConvertFrom-Json
+        ([string]$j4.app) | Should Be 'Agent工作台'
+        ([string]$j4.tool) | Should Be 'DSH'
+        ([int]$j4.durationSec) | Should Be 42
+        ([string]$j4.message) | Should Be $msg
+
+        # 未知协议回落 WeCom
+        $fallback = Build-WebhookRequest -Provider 'Telegram' -Url 'https://example.com/x' -Message $msg
+        ([string]$fallback.Provider) | Should Be 'WeCom'
+        $jf = [string]$fallback.Body | ConvertFrom-Json
+        ([string]$jf.msgtype) | Should Be 'text'
+
+        # URL 校验：空 / 非绝对 / 非 http(s) 一律 Valid=false 且给出可读错误
+        $empty = Build-WebhookRequest -Provider 'WeCom' -Url '' -Message $msg
+        ([bool]$empty.Valid) | Should Be $false
+        ([string]$empty.Error) | Should Match 'URL'
+        ((Build-WebhookRequest -Provider 'WeCom' -Url 'notaurl' -Message $msg).Valid) | Should Be $false
+        ((Build-WebhookRequest -Provider 'WeCom' -Url 'ftp://example.com/x' -Message $msg).Valid) | Should Be $false
+        ((Build-WebhookRequest -Provider 'WeCom' -Url 'https://example.com/x' -Message $msg).Valid) | Should Be $true
+
+        # 异步发送：立即返回（不阻塞），失败只写日志，回收后无残留
+        $req = Build-WebhookRequest -Provider 'CustomJson' -Url 'http://127.0.0.1:1/hook' -Message $msg -AppDisplayName 'Agent工作台' -ToolName 'DSH' -DurationSec 42
+        $logs = New-Object System.Collections.Generic.List[string]
+        $logger = { param([string]$line) [void]$logs.Add([string]$line) }.GetNewClosure()
+        $st = New-TaskWatcherState
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        $job = Send-WebhookNotificationAsync -Request $req -TimeoutMs 5000 -OnLog $logger
+        $sw.Stop()
+        ($null -ne $job) | Should Be $true
+        ($sw.ElapsedMilliseconds -lt 2000) | Should Be $true
+        $st.PendingWebhook = @($job)
+        $deadline = [DateTime]::UtcNow.AddSeconds(15)
+        $pending = 1
+        while ([DateTime]::UtcNow -lt $deadline) {
+            if (@($st.PendingWebhook).Count -eq 0) { $st.PendingWebhook = @($job) }
+            $pending = Receive-TaskWatcherWebhook -State $st -OnLog $logger
+            if ($pending -eq 0) { break }
+            Start-Sleep -Milliseconds 200
+        }
+        $pending | Should Be 0
+        (@($st.PendingWebhook).Count) | Should Be 0
+        (@($logs).Count -gt 0) | Should Be $true
+        ((@($logs) -join ' ') -match '\[TaskWatcher\]') | Should Be $true
+        ((@($logs) -join ' ') -match 'FAIL') | Should Be $true
+
+        # 无效请求不派发、不抛异常
+        $invalid = Build-WebhookRequest -Provider 'WeCom' -Url '' -Message $msg
+        ($null -eq (Send-WebhookNotificationAsync -Request $invalid -TimeoutMs 1000 -OnLog $logger)) | Should Be $true
+        ((@($logs) -join ' ') -match 'skipped') | Should Be $true
+    }
+
+    It 'toggles the task-notification card in settings, persists, and dispatches the test message asynchronously' {
+        $body = @'
+param([string]$RootDir)
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Windows.Forms
+. (Join-Path $RootDir 'src\WindowController.ps1')
+. (Join-Path $RootDir 'src\MasterTopBarUI.ps1')
+Initialize-Win32Native
+
+function Pump([int]$ms) {
+    $frame = New-Object System.Windows.Threading.DispatcherFrame
+    $t = New-Object System.Windows.Threading.DispatcherTimer
+    $t.Interval = [TimeSpan]::FromMilliseconds($ms)
+    $t.Add_Tick({ param($s, $e) $s.Stop(); $frame.Continue = $false })
+    $t.Start()
+    [System.Windows.Threading.Dispatcher]::PushFrame($frame)
+}
+
+$tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("wb_taskui_" + [Guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
+$ctx = $null
+$sctx = $null
+try {
+    $cfgPath = Join-Path $tmpDir 'config.json'
+    $ctx = Build-MasterTopBarContext -ConfigPath $cfgPath -SkipInitialAlign -SkipProxyCheck
+    & $ctx.State.OpenSettings
+    Pump 260
+    $sctx = $ctx.State.SettingsCtx
+    if ($null -eq $sctx) { throw 'SettingsCtx null' }
+    & $sctx.SelectPage 4
+    Pump 160
+
+    if (@($ctx.State.TaskUnread).Count -ne 4) { throw 'TaskUnread is not a 4-slot array' }
+
+    $segMap = @{
+        EnableTaskWatcher = 'TaskWatcher'
+        TaskNotifyBadge   = 'TaskBadge'
+        TaskNotifySound   = 'TaskSound'
+        TaskNotifyToast   = 'TaskToast'
+        TaskNotifyWebhook = 'TaskWebhook'
+    }
+    foreach ($field in @('EnableTaskWatcher', 'TaskNotifyBadge', 'TaskNotifySound', 'TaskNotifyToast', 'TaskNotifyWebhook')) {
+        $group = [string]$segMap[$field]
+        if (-not $sctx.Segs.ContainsKey($group)) { throw "segment missing: $group" }
+        $seg = $sctx.Segs[$group]
+        $on = @($seg.Items | Where-Object { [string]$_.Tag -eq 'on' })
+        $off = @($seg.Items | Where-Object { [string]$_.Tag -eq 'off' })
+        if ($on.Count -ne 1 -or $off.Count -ne 1) { throw "segment items wrong: $group" }
+        $initial = [bool]$ctx.State.Config.$field
+        $expect = -not $initial
+        $probe = if ($initial) { $off[0] } else { $on[0] }
+        $probe.IsChecked = $true
+        Pump 420
+        if ([bool]$ctx.State.Config.$field -ne $expect) { throw "$field not flipped in runtime config" }
+        $disk = Read-WorkbenchConfig -Path $cfgPath
+        if ([bool]$disk.$field -ne $expect) { throw "$field not persisted to disk" }
+    }
+
+    if (-not $sctx.Segs.ContainsKey('WebhookProvider')) { throw 'provider segment missing' }
+    $pseg = $sctx.Segs['WebhookProvider']
+    $tags = @($pseg.Items | ForEach-Object { [string]$_.Tag })
+    if (($tags -join ',') -ne 'WeCom,ServerChan,PushPlus,CustomJson') { throw "provider tags wrong: $($tags -join ',')" }
+    $pushPlus = @($pseg.Items | Where-Object { [string]$_.Tag -eq 'PushPlus' })[0]
+    $pushPlus.IsChecked = $true
+    Pump 420
+    if ([string]$ctx.State.Config.WebhookProvider -ne 'PushPlus') { throw 'provider not applied at runtime' }
+    if ([string](Read-WorkbenchConfig -Path $cfgPath).WebhookProvider -ne 'PushPlus') { throw 'provider not persisted' }
+
+    if ($null -eq $sctx.WebhookBox) { throw 'WebhookBox missing' }
+    $sctx.WebhookBox.Text = 'https://example.com/custom-hook'
+    Pump 500
+    if ([string]$ctx.State.Config.WebhookUrl -ne 'https://example.com/custom-hook') { throw 'webhook url not applied at runtime' }
+    if ([string](Read-WorkbenchConfig -Path $cfgPath).WebhookUrl -ne 'https://example.com/custom-hook') { throw 'webhook url not persisted' }
+
+    if ($null -eq $sctx.WebhookTestBtn) { throw 'test button missing' }
+    $sctx.WebhookBox.Text = ''
+    Pump 500
+    $sctx.WebhookTestBtn.RaiseEvent((New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.Button]::ClickEvent)))
+    Pump 240
+    if ([string]$sctx.WebhookTestStatus.Text -ne '请先填写 URL') { throw "empty-url status wrong: $($sctx.WebhookTestStatus.Text)" }
+
+    $sctx.WebhookBox.Text = 'http://127.0.0.1:1/hook'
+    Pump 500
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $sctx.WebhookTestBtn.RaiseEvent((New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.Button]::ClickEvent)))
+    $sw.Stop()
+    if ($sw.ElapsedMilliseconds -gt 2000) { throw "test button blocked the UI thread for $($sw.ElapsedMilliseconds)ms" }
+    if ([string]$sctx.WebhookTestStatus.Text -ne '已发送') { throw "dispatch status wrong: $($sctx.WebhookTestStatus.Text)" }
+
+    # 总开关重新打开后，一次巡检必须真正初始化状态机（先清空，避免被心跳提前初始化而假绿）
+    $twSeg = $sctx.Segs['TaskWatcher']
+    $twOn = @($twSeg.Items | Where-Object { [string]$_.Tag -eq 'on' })[0]
+    if (-not [bool]$twOn.IsChecked) {
+        $twOn.IsChecked = $true
+        Pump 420
+    }
+    if (-not [bool]$ctx.State.Config.EnableTaskWatcher) { throw 'EnableTaskWatcher not re-enabled' }
+    $ctx.State.TaskWatcherState = $null
+    & $ctx.State.TaskWatcherTick
+    if ($null -eq $ctx.State.TaskWatcherState) { throw 'TaskWatcherState not initialised by the health tick' }
+    if (@($ctx.State.TaskWatcherState.Slots).Count -ne 4) { throw 'TaskWatcher slots != 4' }
+    if (-not $ctx.State.TaskWatcherState.CpuSnapshots.ContainsKey(0)) { throw 'CpuSnapshots not per-slot' }
+
+    # 绿点渲染：TaskUnread -> 胶囊前缀 ● + 2px 绿边；熄灭后恢复 1px
+    if ($null -eq $ctx.State.RefreshBarUI) { throw 'RefreshBarUI missing' }
+    $ctx.State.Config.TaskNotifyBadge = $true
+    $ctx.State.TaskUnread = @($true, $false, $false, $false)
+    & $ctx.State.RefreshBarUI
+    Pump 80
+    $btn0 = $ctx.State.SlotButtons[0]
+    if (-not ([string]$btn0.Content).StartsWith('●')) { throw "badge prefix missing: $($btn0.Content)" }
+    if ([double]$btn0.BorderThickness.Top -ne 2) { throw "badge border not 2px: $($btn0.BorderThickness.Top)" }
+    $ctx.State.TaskUnread = @($false, $false, $false, $false)
+    & $ctx.State.RefreshBarUI
+    Pump 80
+    if (([string]$btn0.Content).StartsWith('●')) { throw "badge prefix not cleared: $($btn0.Content)" }
+    if ([double]$btn0.BorderThickness.Top -ne 1) { throw "badge border not restored: $($btn0.BorderThickness.Top)" }
+} finally {
+    if ($null -ne $sctx) { try { Close-SettingsWindow -Context $sctx } catch { } }
+    if ($null -ne $ctx -and $null -ne $ctx.Window) { try { $ctx.State.IsExiting = $true; $ctx.Window.Close() } catch { } }
+    Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+'@
+        $tmpChild = Join-Path ([System.IO.Path]::GetTempPath()) ("wb_pester_taskui_" + [Guid]::NewGuid().ToString('N') + '.ps1')
+        try {
+            [System.IO.File]::WriteAllText($tmpChild, $body, (New-Object System.Text.UTF8Encoding($true)))
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = 'powershell.exe'
+            $psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -STA -File `"$tmpChild`" -RootDir `"$root`""
+            $psi.UseShellExecute = $false
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            $psi.CreateNoWindow = $true
+            $p = [System.Diagnostics.Process]::Start($psi)
+            $outTask = $p.StandardOutput.ReadToEndAsync()
+            $errTask = $p.StandardError.ReadToEndAsync()
+            if (-not $p.WaitForExit(40000)) { try { $p.Kill() } catch { }; throw 'STA task-settings test timed out' }
+            if ($p.ExitCode -ne 0) { throw "STA task-settings test failed ($($p.ExitCode)): $($errTask.Result) $($outTask.Result)" }
+        } finally {
+            Remove-Item -LiteralPath $tmpChild -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+Describe 'Startup settle window (启动护航 / 迟到窗口 / 静默期)' {
+    $guardChildBody = @'
+param([string]$RootDir, [string]$Scenario)
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+. (Join-Path $RootDir 'src\WindowController.ps1')
+. (Join-Path $RootDir 'src\MasterTopBarUI.ps1')
+Initialize-Win32Native
+
+function Pump([int]$ms) {
+    $frame = New-Object System.Windows.Threading.DispatcherFrame
+    $t = New-Object System.Windows.Threading.DispatcherTimer
+    $t.Interval = [TimeSpan]::FromMilliseconds($ms)
+    $t.Add_Tick({ param($s, $e) $s.Stop(); $frame.Continue = $false })
+    $t.Start()
+    [System.Windows.Threading.Dispatcher]::PushFrame($frame)
+}
+
+# 独立进程名的探针窗口：绝不能被「工作台 底板 / 顶栏」等同为 powershell 进程的窗口抢走 Select-ToolWindow
+$csLines = @(
+    'using System;',
+    'using System.Drawing;',
+    'using System.Windows.Forms;',
+    'internal static class WbProbeApp {',
+    '    [STAThread]',
+    '    private static void Main(string[] args) {',
+    '        Application.EnableVisualStyles();',
+    '        Form f = new Form();',
+    '        f.Text = args.Length > 0 ? args[0] : "WbProbeWindow";',
+    '        f.StartPosition = FormStartPosition.Manual;',
+    '        f.Bounds = new Rectangle(300, 300, 520, 400);',
+    '        Timer t = new Timer();',
+    '        t.Interval = 40000;',
+    '        t.Tick += delegate { f.Close(); };',
+    '        t.Start();',
+    '        Application.Run(f);',
+    '    }',
+    '}'
+)
+$csText = ($csLines -join [Environment]::NewLine)
+
+$tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ('wb_guard_' + [Guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
+$csPath = Join-Path $tmpDir 'WbProbe.cs'
+$exePath = Join-Path $tmpDir 'wbprobe.exe'
+[System.IO.File]::WriteAllText($csPath, $csText, (New-Object System.Text.UTF8Encoding($false)))
+$csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+if (-not (Test-Path -LiteralPath $csc)) { $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework\v4.0.30319\csc.exe' }
+& $csc /nologo /target:winexe /out:$exePath /reference:System.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll $csPath | Out-Null
+if (-not (Test-Path -LiteralPath $exePath)) { throw 'probe exe compile failed' }
+
+$probeProc = Start-Process -FilePath $exePath -ArgumentList 'WorkbenchGuardProbe' -PassThru
+$probeHwnd = [IntPtr]::Zero
+for ($wi = 0; $wi -lt 60; $wi++) {
+    Start-Sleep -Milliseconds 100
+    $probeProc.Refresh()
+    if ($probeProc.MainWindowHandle -ne [IntPtr]::Zero) { $probeHwnd = $probeProc.MainWindowHandle; break }
+}
+if ($probeHwnd -eq [IntPtr]::Zero) { throw 'probe window did not appear' }
+
+    $ctx = $null
+    try {
+        if ($Scenario -eq 'FlashApi') {
+            # Win32Native.StopWindowFlash：无效/有效句柄都必须可调用且不抛异常
+            $zeroRes = [Workbench.Native.Win32Api]::StopWindowFlash([IntPtr]::Zero)
+            if ($null -ne $zeroRes -and [bool]$zeroRes) { throw 'StopWindowFlash must return false for a zero hwnd' }
+            $fakeRes = [Workbench.Native.Win32Api]::StopWindowFlash([IntPtr]::new(987654321))
+            if ($null -ne $fakeRes -and [bool]$fakeRes) { throw 'StopWindowFlash must return false for an invalid hwnd' }
+            $validRes = [Workbench.Native.Win32Api]::StopWindowFlash($probeHwnd)
+            if ($null -eq $validRes) { throw 'StopWindowFlash returned null for a valid hwnd' }
+            $allRes = [Workbench.Native.Win32Api]::StopWindowFlashAll([IntPtr[]]@($probeHwnd, [IntPtr]::Zero, [IntPtr]::new(987654321)))
+            if ($allRes -lt 0 -or $allRes -gt 1) { throw "StopWindowFlashAll returned $allRes" }
+            $psRes = Clear-WindowFlash -Hwnds ([IntPtr[]]@($probeHwnd, [IntPtr]::Zero))
+            if ($psRes -lt 0 -or $psRes -gt 1) { throw "Clear-WindowFlash returned $psRes" }
+            # 二次调用（重复清红）同样必须安全
+            [void][Workbench.Native.Win32Api]::StopWindowFlash($probeHwnd)
+            return
+        }
+
+    $cfgPath = Join-Path $tmpDir 'config.json'
+    $cfg = New-DefaultWorkbenchConfig
+    $cfg.AutoLaunchOnStart = $false
+    $cfg.BackdropEnabled = $true
+    if ($Scenario -eq 'HiddenSlot') { $cfg.Mode = 'Split1x2' } else { $cfg.Mode = 'Grid2x2' }
+    [void](Save-WorkbenchConfig -Config $cfg -Path $cfgPath)
+
+    $ctx = Build-MasterTopBarContext -ConfigPath $cfgPath -SkipInitialAlign -SkipProxyCheck
+    Pump 250
+    foreach ($tid in @('antigravity', 'gemini', 'dsh', 'workbuddy')) {
+        $ctx.State.Config.Tools.$tid.ProcessName = 'wb_probe_absent'
+        $ctx.State.Config.Tools.$tid.ExePath = ''
+    }
+    if ($Scenario -eq 'HiddenSlot') {
+        $ctx.State.Config.Tools.antigravity.ProcessName = 'wbprobe'
+        $ctx.State.Config.Layouts.Split1x2 = @('workbuddy', 'dsh', 'antigravity', 'workbuddy')
+    } else {
+        $ctx.State.Config.Tools.dsh.ProcessName = 'wbprobe'
+        $ctx.State.Config.Layouts.Grid2x2 = @('dsh', 'workbuddy', 'workbuddy', 'workbuddy')
+    }
+    $ctx.State.StartPresenceWatch = $null
+    $ctx.State.HasAlignedOnce = $true
+    $ctx.State.SlotOffline = @($true, $true, $true, $true)
+    $ctx.State.SlotHwnds = @([IntPtr]::Zero, [IntPtr]::Zero, [IntPtr]::Zero, [IntPtr]::Zero)
+
+    $logText = ''
+    if ($Scenario -eq 'HiddenSlot') {
+        [void](Start-StartupSettle -State $ctx.State -Log $ctx.State.WriteLog)
+        $interval = [double]$ctx.State.HealthTimer.Interval.TotalMilliseconds
+        if ($interval -ne 600) { throw "settle interval must be 600ms, got $interval" }
+        $ctx.State.HealthTimer.Interval = [TimeSpan]::FromMilliseconds(150)
+        Pump 1800
+        if ([IntPtr]$ctx.State.SlotHwnds[2] -ne $probeHwnd) { throw 'late hidden-slot window was not claimed' }
+        if ([bool]$ctx.State.SlotOffline[2]) { throw 'hidden slot must be online after claim' }
+        if (-not (@($ctx.State.ModeHiddenHwnds) -contains $probeHwnd)) { throw 'hidden hwnd not tracked in ModeHiddenHwnds' }
+        if (-not [Workbench.Native.Win32Api]::IsIconic($probeHwnd)) { throw 'late hidden-slot window must be minimized' }
+        $btn2 = [string]$ctx.State.Controls['BtnSlot2'].Content
+        if ($btn2 -notmatch '藏') { throw "slot2 capsule wrong: $btn2" }
+        if ($btn2 -match '离线') { throw "slot2 capsule must not show offline: $btn2" }
+        if (Test-Path -LiteralPath $ctx.State.LogPath) { $logText = [System.IO.File]::ReadAllText([string]$ctx.State.LogPath, [System.Text.Encoding]::UTF8) }
+        if ($logText -notmatch '\[StartupSettle\] hidden slot=2') { throw 'missing startup-settle hidden log line' }
+        if ($logText -notmatch '\[StartupSettle\] armed duration=45000ms interval=600ms') { throw 'missing startup-settle armed log line' }
+    } elseif ($Scenario -eq 'VisibleRestoreZOrder') {
+        # 可见槽位窗口启动时处于最小化：护航 pass 必须先复原、再对齐、再抬到底板之上
+        # 必须用本实例自己的底板句柄（标题检索会误取到另一个正在运行的工作台实例）
+        $bdHwnd = [IntPtr]$ctx.State.BackdropHwnd
+        if ($bdHwnd -eq [IntPtr]::Zero) { throw 'stage backdrop hwnd not found (BackdropEnabled must stay true)' }
+        [Workbench.Native.Win32Api]::MinimizeWindows([IntPtr[]]@($probeHwnd))
+        Start-Sleep -Milliseconds 250
+        if (-not [Workbench.Native.Win32Api]::IsIconic($probeHwnd)) { throw 'probe window did not minimize' }
+        [void](Start-StartupSettle -State $ctx.State -Log $ctx.State.WriteLog)
+        $ctx.State.HealthTimer.Interval = [TimeSpan]::FromMilliseconds(150)
+        Pump 1800
+        if ([IntPtr]$ctx.State.SlotHwnds[0] -ne $probeHwnd) { throw 'minimized visible window was not claimed' }
+        if ([Workbench.Native.Win32Api]::IsIconic($probeHwnd)) { throw 'minimized visible window was not restored' }
+        if (-not [Workbench.Native.Win32Api]::IsWindowAbove($probeHwnd, $bdHwnd)) { throw 'slot window is not above the stage backdrop' }
+        $target = Get-SlotTargetRect -Config $ctx.State.Config -WorkArea $ctx.State.Metrics.WorkArea -SlotIndex 0 -TopBarHeight $ctx.State.BarHeightPx -ZoomedSlot -1
+        $rect = [Workbench.Native.Win32Api]::GetWindowDwmRect($probeHwnd)
+        $dx = [Math]::Abs([int]$rect.Left - [int]$target.Left)
+        $dy = [Math]::Abs([int]$rect.Top - [int]$target.Top)
+        if ($dx -gt 8 -or $dy -gt 8) { throw "restored window not aligned: dx=$dx dy=$dy" }
+        if (Test-Path -LiteralPath $ctx.State.LogPath) { $logText = [System.IO.File]::ReadAllText([string]$ctx.State.LogPath, [System.Text.Encoding]::UTF8) }
+        if ($logText -notmatch '\[StartupSettle\] visible slot=0') { throw 'missing startup-settle visible log line' }
+        if ($logText -notmatch 'aboveBackdrop=True') { throw 'z-order result not reported as above backdrop' }
+    } elseif ($Scenario -eq 'PostSettleClaim') {
+        # 护航期早已结束（>25s，这里刻意不 arm）：普通 HealthTimer 认领迟到可见窗口也必须复原/对齐/置于底板之上
+        # 必须用本实例自己的底板句柄（标题检索会误取到另一个正在运行的工作台实例）
+        $bdHwnd = [IntPtr]$ctx.State.BackdropHwnd
+        if ($bdHwnd -eq [IntPtr]::Zero) { throw 'stage backdrop hwnd not found (BackdropEnabled must stay true)' }
+        if ([bool]($ctx.State.StartupSettleUntilTicks -gt 0)) { throw 'settle must be inactive for the post-settle scenario' }
+        # 迟到窗口停在屏幕中央且被底板压住
+        [Workbench.Native.Win32Api]::BringGroupToFront([IntPtr]::Zero, [IntPtr[]]@($bdHwnd), $bdHwnd, [IntPtr]::Zero, $false)
+        if (-not [Workbench.Native.Win32Api]::IsWindowAbove($bdHwnd, $probeHwnd)) { throw 'sabotage failed: backdrop is not above the probe' }
+        $ctx.State.HealthTimer.Interval = [TimeSpan]::FromMilliseconds(150)
+        Pump 1800
+        if ([IntPtr]$ctx.State.SlotHwnds[0] -ne $probeHwnd) { throw 'post-settle claim did not happen' }
+        if ([Workbench.Native.Win32Api]::IsIconic($probeHwnd)) { throw 'claimed window must not stay minimized' }
+        if (-not [Workbench.Native.Win32Api]::IsWindowAbove($probeHwnd, $bdHwnd)) { throw 'claimed window is still below the stage backdrop' }
+        $target = Get-SlotTargetRect -Config $ctx.State.Config -WorkArea $ctx.State.Metrics.WorkArea -SlotIndex 0 -TopBarHeight $ctx.State.BarHeightPx -ZoomedSlot -1
+        $rect = [Workbench.Native.Win32Api]::GetWindowDwmRect($probeHwnd)
+        $dx = [Math]::Abs([int]$rect.Left - [int]$target.Left)
+        $dy = [Math]::Abs([int]$rect.Top - [int]$target.Top)
+        if ($dx -gt 8 -or $dy -gt 8) { throw "post-settle claim not aligned: dx=$dx dy=$dy" }
+        if (Test-Path -LiteralPath $ctx.State.LogPath) { $logText = [System.IO.File]::ReadAllText([string]$ctx.State.LogPath, [System.Text.Encoding]::UTF8) }
+        if ($logText -notmatch '\[Claim\] presented slot=0') { throw 'missing [Claim] presented log line' }
+    } elseif ($Scenario -eq 'ZOrderAutoCorrect') {
+        # 先正常认领（在线、位于底板之上），再把底板抬到它上面，巡检必须自动纠偏
+        # 必须用本实例自己的底板句柄（标题检索会误取到另一个正在运行的工作台实例）
+        $bdHwnd = [IntPtr]$ctx.State.BackdropHwnd
+        if ($bdHwnd -eq [IntPtr]::Zero) { throw 'stage backdrop hwnd not found (BackdropEnabled must stay true)' }
+        $ctx.State.HealthTimer.Interval = [TimeSpan]::FromMilliseconds(150)
+        Pump 1500
+        if ([IntPtr]$ctx.State.SlotHwnds[0] -ne $probeHwnd) { throw 'baseline claim failed' }
+        if (-not [Workbench.Native.Win32Api]::IsWindowAbove($probeHwnd, $bdHwnd)) { throw 'baseline z-order wrong' }
+        [Workbench.Native.Win32Api]::BringGroupToFront([IntPtr]::Zero, [IntPtr[]]@($bdHwnd), $bdHwnd, [IntPtr]::Zero, $false)
+        if (-not [Workbench.Native.Win32Api]::IsWindowAbove($bdHwnd, $probeHwnd)) { throw 'sabotage failed' }
+        Pump 1200
+        if (-not [Workbench.Native.Win32Api]::IsWindowAbove($probeHwnd, $bdHwnd)) { throw 'health tick did not raise the covered slot window' }
+        if (Test-Path -LiteralPath $ctx.State.LogPath) { $logText = [System.IO.File]::ReadAllText([string]$ctx.State.LogPath, [System.Text.Encoding]::UTF8) }
+        if ($logText -notmatch '\[Health\] zorder-restored needed=1') { throw 'missing [Health] zorder-restored log line' }
+    } elseif ($Scenario -eq 'PresentRestores') {
+        # 通用链路：最小化窗口 -> 复原 + 对齐 + 置于底板之上
+        # 必须用本实例自己的底板句柄（标题检索会误取到另一个正在运行的工作台实例）
+        $bdHwnd = [IntPtr]$ctx.State.BackdropHwnd
+        if ($bdHwnd -eq [IntPtr]::Zero) { throw 'stage backdrop hwnd not found (BackdropEnabled must stay true)' }
+        [Workbench.Native.Win32Api]::MinimizeWindows([IntPtr[]]@($probeHwnd))
+        Start-Sleep -Milliseconds 300
+        if (-not [Workbench.Native.Win32Api]::IsIconic($probeHwnd)) { throw 'probe window did not minimize' }
+        [Workbench.Native.Win32Api]::BringGroupToFront([IntPtr]::Zero, [IntPtr[]]@($bdHwnd), $bdHwnd, [IntPtr]::Zero, $false)
+        $pres = Invoke-SlotWindowPresent -Config $ctx.State.Config -SlotIndex 0 -Hwnd $probeHwnd -TopBarHeight $ctx.State.BarHeightPx -ZoomedSlot -1 -TopBarHwnd $ctx.State.TopBarHwnd -BackdropHwnd $bdHwnd -ManagedHwnds ([IntPtr[]]@($probeHwnd)) -LogPath $ctx.State.LogPath
+        if (-not [bool]$pres.Restored) { throw 'present chain did not restore the minimized window' }
+        if ([Workbench.Native.Win32Api]::IsIconic($probeHwnd)) { throw 'window still minimized after present chain' }
+        if (-not [bool]$pres.Aligned) { throw 'present chain did not align the window' }
+        if (-not [bool]$pres.AboveBackdrop) { throw 'present chain did not place the window above the backdrop' }
+        $target = Get-SlotTargetRect -Config $ctx.State.Config -WorkArea $ctx.State.Metrics.WorkArea -SlotIndex 0 -TopBarHeight $ctx.State.BarHeightPx -ZoomedSlot -1
+        $rect = [Workbench.Native.Win32Api]::GetWindowDwmRect($probeHwnd)
+        if ([Math]::Abs([int]$rect.Left - [int]$target.Left) -gt 8) { throw 'present chain alignment off target' }
+    } else {
+        [void](Start-StartupSettle -State $ctx.State -Log $ctx.State.WriteLog)
+        if ([double]$ctx.State.HealthTimer.Interval.TotalMilliseconds -ne 600) { throw 'settle must speed the health timer to 600ms' }
+        [void](Stop-StartupSettle -State $ctx.State -Log $ctx.State.WriteLog)
+        if ([double]$ctx.State.HealthTimer.Interval.TotalMilliseconds -ne 2500) { throw 'settle expiry must restore 2500ms' }
+        $ctx.State.HealthTimer.Interval = [TimeSpan]::FromMilliseconds(120)
+        $ctx.State.TaskWatcherTick = { throw 'TaskWatcherProbeBoom' }
+        Pump 1600
+        if ([IntPtr]$ctx.State.SlotHwnds[0] -ne $probeHwnd) { throw 'claim skipped after TaskWatcherTick exception' }
+        if ([bool]$ctx.State.SlotOffline[0]) { throw 'slot 0 must be online after claim' }
+        $target = Get-SlotTargetRect -Config $ctx.State.Config -WorkArea $ctx.State.Metrics.WorkArea -SlotIndex 0 -TopBarHeight $ctx.State.BarHeightPx -ZoomedSlot -1
+        $rect = [Workbench.Native.Win32Api]::GetWindowDwmRect($probeHwnd)
+        $dx = [Math]::Abs([int]$rect.Left - [int]$target.Left)
+        $dy = [Math]::Abs([int]$rect.Top - [int]$target.Top)
+        $dw = [Math]::Abs(([int]$rect.Right - [int]$rect.Left) - ([int]$target.Right - [int]$target.Left))
+        $dh = [Math]::Abs(([int]$rect.Bottom - [int]$rect.Top) - ([int]$target.Bottom - [int]$target.Top))
+        if ($dx -gt 8 -or $dy -gt 8 -or $dw -gt 8 -or $dh -gt 8) { throw "late window not aligned: dx=$dx dy=$dy dw=$dw dh=$dh" }
+        $status = [string]$ctx.State.Controls['TxtStatus'].Text
+        if ($status -notmatch '1/4') { throw "status not refreshed after claim: $status" }
+        if (Test-Path -LiteralPath $ctx.State.LogPath) { $logText = [System.IO.File]::ReadAllText([string]$ctx.State.LogPath, [System.Text.Encoding]::UTF8) }
+        if ($logText -notmatch '\[TaskWatcher\] tick exception: TaskWatcherProbeBoom') { throw 'TaskWatcher exception was not isolated into the log' }
+    }
+} finally {
+    if ($null -ne $ctx -and $null -ne $ctx.Window) { try { $ctx.State.IsExiting = $true; $ctx.Window.Close() } catch { } }
+    try {
+        if (-not $probeProc.HasExited) {
+            $probeProc.Kill()
+            [void]$probeProc.WaitForExit(1500)
+        }
+    } catch { }
+    try { $probeProc.Dispose() } catch { }
+    # 探针 exe 刚被结束时常有短暂文件占用：重试删除，确保不留在 TEMP
+    for ($cleanTry = 0; $cleanTry -lt 6; $cleanTry++) {
+        if (-not (Test-Path -LiteralPath $tmpDir)) { break }
+        Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+        if (Test-Path -LiteralPath $tmpDir) { Start-Sleep -Milliseconds 150 }
+    }
+}
+'@
+
+    function Invoke-GuardChild {
+        param([string]$Scenario)
+        $tmpChild = Join-Path ([System.IO.Path]::GetTempPath()) ("wb_pester_guard_" + [Guid]::NewGuid().ToString('N') + '.ps1')
+        try {
+            [System.IO.File]::WriteAllText($tmpChild, $guardChildBody, (New-Object System.Text.UTF8Encoding($true)))
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = 'powershell.exe'
+            $psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -STA -File `"$tmpChild`" -RootDir `"$root`" -Scenario `"$Scenario`""
+            $psi.UseShellExecute = $false
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            $psi.CreateNoWindow = $true
+            $p = [System.Diagnostics.Process]::Start($psi)
+            $outTask = $p.StandardOutput.ReadToEndAsync()
+            $errTask = $p.StandardError.ReadToEndAsync()
+            if (-not $p.WaitForExit(60000)) { try { $p.Kill() } catch { }; throw "STA startup-guard test ($Scenario) timed out" }
+            if ($p.ExitCode -ne 0) { throw "STA startup-guard test ($Scenario) failed ($($p.ExitCode)): $($errTask.Result) $($outTask.Result)" }
+        } finally {
+            Remove-Item -LiteralPath $tmpChild -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    It 'keeps the health tick claiming and aligning even when TaskWatcherTick throws' {
+        Invoke-GuardChild -Scenario 'Isolation'
+    }
+
+    It 'claims and minimizes a late mode-hidden slot in Split1x2 during the settle window' {
+        Invoke-GuardChild -Scenario 'HiddenSlot'
+    }
+
+    It 'restores a minimized visible slot window and raises it above the stage backdrop during settle' {
+        Invoke-GuardChild -Scenario 'VisibleRestoreZOrder'
+    }
+
+    It 'still restores, aligns and raises a late visible window claimed after the settle window ended' {
+        Invoke-GuardChild -Scenario 'PostSettleClaim'
+    }
+
+    It 'auto-raises a visible slot window when the health tick finds it covered by the stage backdrop' {
+        Invoke-GuardChild -Scenario 'ZOrderAutoCorrect'
+    }
+
+    It 'restores a minimized window through Invoke-SlotWindowPresent (restore + align + above backdrop)' {
+        Invoke-GuardChild -Scenario 'PresentRestores'
+    }
+
+    It 'exposes StopWindowFlash for valid and invalid hwnds without throwing' {
+        Invoke-GuardChild -Scenario 'FlashApi'
+    }
+
+    It 'stays silent for the first 15 seconds so cold-start CPU spikes never light the completion badge' {
+        . (Join-Path $srcDir 'ConfigManager.ps1')
+        . (Join-Path $srcDir 'TaskWatcher.ps1')
+
+        (Get-TaskWatcherStartupSilenceSeconds) | Should Be 15
+
+        $st = New-TaskWatcherState -ToolIds @('antigravity', 'gemini', 'dsh', 'workbuddy') -SilenceSeconds (Get-TaskWatcherStartupSilenceSeconds)
+        ([int]$st.SilenceSeconds) | Should Be 15
+        ($null -ne $st.SilenceUntilUtc) | Should Be $true
+
+        $t0 = [datetime]::UtcNow
+        @(Update-TaskWatcherState -State $st -CpuPercent @(90, 80, 70, 60) -NowUtc $t0 -BusyMinSeconds 2 -IdleConfirmSeconds 2).Count | Should Be 0
+
+        # 静默期内（前 15s）连续冷启动高负载：0 事件、全部 Idle、无绿点
+        foreach ($s in @(2, 4, 6, 8, 10, 12, 14)) {
+            $ev = @(Update-TaskWatcherState -State $st -CpuPercent @(90, 80, 70, 60) -NowUtc $t0.AddSeconds($s) -BusyMinSeconds 2 -IdleConfirmSeconds 2)
+            $ev.Count | Should Be 0
+            foreach ($sl in @($st.Slots)) {
+                $sl.Phase | Should Be 'Idle'
+                ([bool]$sl.HasUnreadDone) | Should Be $false
+            }
+        }
+        ((@($st.Slots) | ForEach-Object { [int]$_.CompletionCount }) -join ',') | Should Be '0,0,0,0'
+
+        # 静默期结束后才允许进入 Busy，并正常产出完成事件
+        @(Update-TaskWatcherState -State $st -CpuPercent @(90, 0, 0, 0) -NowUtc $t0.AddSeconds(16) -BusyMinSeconds 2 -IdleConfirmSeconds 2).Count | Should Be 0
+        $st.Slots[0].Phase | Should Be 'Busy'
+        $ev2 = @(Update-TaskWatcherState -State $st -CpuPercent @(0, 0, 0, 0) -NowUtc $t0.AddSeconds(18) -BusyMinSeconds 2 -IdleConfirmSeconds 2)
+        $ev2.Count | Should Be 1
+        ([int]$ev2[0].SlotIndex) | Should Be 0
+        ([int]$ev2[0].DurationSec -ge 1) | Should Be $true
+        ([bool]$st.Slots[0].HasUnreadDone) | Should Be $true
+
+        # 默认（不传静默）语义保持不变，旧用例不受影响
+        $st2 = New-TaskWatcherState
+        ([int]$st2.SilenceSeconds) | Should Be 0
+        ($null -eq $st2.SilenceUntilUtc) | Should Be $true
+
+        # 接线：顶栏创建 watcher 时必须带 15s 静默
+        $uiText = [System.IO.File]::ReadAllText((Join-Path $srcDir 'MasterTopBarUI.ps1'), [System.Text.Encoding]::UTF8)
+        $uiText.Contains('-SilenceSeconds (Get-TaskWatcherStartupSilenceSeconds)') | Should Be $true
+        $uiText.Contains('[StartupSettle] visible slot=') | Should Be $true
+    }
+}
+
+Describe 'Task focus policy (前台防打扰 / AFK)' {
+    It 'normalises TaskNotifyFocusPolicy and applies Always / MuteFocused / SmartAfk with the 15s AFK threshold' {
+        . (Join-Path $srcDir 'ConfigManager.ps1')
+        . (Join-Path $srcDir 'TaskWatcher.ps1')
+
+        (Get-TaskWatcherAfkThresholdSeconds) | Should Be 15
+
+        # 默认值与归一化（非法值/空值一律回落 SmartAfk）
+        ((New-DefaultWorkbenchConfig).TaskNotifyFocusPolicy) | Should Be 'SmartAfk'
+        (Resolve-TaskNotifyFocusPolicy -Value '') | Should Be 'SmartAfk'
+        (Resolve-TaskNotifyFocusPolicy -Value 'smartafk') | Should Be 'SmartAfk'
+        (Resolve-TaskNotifyFocusPolicy -Value 'AFK') | Should Be 'SmartAfk'
+        (Resolve-TaskNotifyFocusPolicy -Value 'always') | Should Be 'Always'
+        (Resolve-TaskNotifyFocusPolicy -Value 'MuteFocused') | Should Be 'MuteFocused'
+        (Resolve-TaskNotifyFocusPolicy -Value 'mute') | Should Be 'MuteFocused'
+        (Resolve-TaskNotifyFocusPolicy -Value 'Telegram') | Should Be 'SmartAfk'
+
+        # 配置合并：旧配置缺字段回落；显式值保留
+        ((Merge-WorkbenchConfig -Raw ([PSCustomObject]@{ Mode = 'Grid2x2' })).TaskNotifyFocusPolicy) | Should Be 'SmartAfk'
+        ((Merge-WorkbenchConfig -Raw ([PSCustomObject]@{ TaskNotifyFocusPolicy = 'MuteFocused' })).TaskNotifyFocusPolicy) | Should Be 'MuteFocused'
+        ((Merge-WorkbenchConfig -Raw ([PSCustomObject]@{ TaskNotifyFocusPolicy = 'nonsense' })).TaskNotifyFocusPolicy) | Should Be 'SmartAfk'
+
+        # 落盘往返
+        $tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ('wb_focuscfg_' + [Guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
+        try {
+            $cfgPath = Join-Path $tmpDir 'config.json'
+            $cfg = New-DefaultWorkbenchConfig
+            $cfg.TaskNotifyFocusPolicy = 'Always'
+            [void](Save-WorkbenchConfig -Config $cfg -Path $cfgPath)
+            ([string](Read-WorkbenchConfig -Path $cfgPath).TaskNotifyFocusPolicy) | Should Be 'Always'
+        } finally {
+            Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+
+        # 一次「Busy 已成立 -> 转入安静」的完成事件，按策略与空闲时长判定是否被拦截
+        function Invoke-PolicyProbe {
+            param([string]$Policy, [double]$Idle, [bool]$Focused)
+            $st = New-TaskWatcherState -ToolIds @('a', 'b', 'c', 'd')
+            $t0 = [datetime]::UtcNow
+            [void](Update-TaskWatcherState -State $st -CpuPercent @(90, 0, 0, 0) -NowUtc $t0 -BusyMinSeconds 2 -IdleConfirmSeconds 2)
+            [void](Update-TaskWatcherState -State $st -CpuPercent @(90, 0, 0, 0) -NowUtc $t0.AddSeconds(2) -BusyMinSeconds 2 -IdleConfirmSeconds 2)
+            [void](Update-TaskWatcherState -State $st -CpuPercent @(90, 0, 0, 0) -NowUtc $t0.AddSeconds(4) -BusyMinSeconds 2 -IdleConfirmSeconds 2)
+            $ev = @(Update-TaskWatcherState -State $st -CpuPercent @(0, 0, 0, 0) -NowUtc $t0.AddSeconds(6) -BusyMinSeconds 2 -IdleConfirmSeconds 2 -FocusedSlot @($Focused, $false, $false, $false) -UserIdleSeconds $Idle -FocusPolicy $Policy)
+            return [PSCustomObject]@{
+                Events     = $ev.Count
+                Suppressed = [int]$st.Slots[0].SuppressedCount
+                Unread     = [bool]$st.Slots[0].HasUnreadDone
+                Policy     = if ($ev.Count -gt 0) { [string]$ev[0].Policy } else { '' }
+                Idle       = if ($ev.Count -gt 0) { [double]$ev[0].UserIdleSec } else { -1 }
+            }
+        }
+
+        # Always：永不拦截（前台 + 刚动过键鼠也照常产出）
+        $r = Invoke-PolicyProbe -Policy 'Always' -Idle 2 -Focused $true
+        $r.Events | Should Be 1
+        $r.Suppressed | Should Be 0
+        $r.Unread | Should Be $true
+        $r.Policy | Should Be 'Always'
+
+        # MuteFocused：只要在前台就拦截（兼容旧行为），与空闲时长无关
+        $r = Invoke-PolicyProbe -Policy 'MuteFocused' -Idle 2 -Focused $true
+        $r.Events | Should Be 0
+        $r.Suppressed | Should Be 1
+        $r.Unread | Should Be $false
+        $r = Invoke-PolicyProbe -Policy 'MuteFocused' -Idle 20 -Focused $true
+        $r.Events | Should Be 0
+        $r.Suppressed | Should Be 1
+
+        # SmartAfk：前台 + 15s 内动过键鼠 -> 拦截；闲置 >= 15s（挂机）-> 照常提醒
+        $r = Invoke-PolicyProbe -Policy 'SmartAfk' -Idle 2 -Focused $true
+        $r.Events | Should Be 0
+        $r.Suppressed | Should Be 1
+        $r.Unread | Should Be $false
+
+        $r = Invoke-PolicyProbe -Policy 'SmartAfk' -Idle 14 -Focused $true
+        $r.Events | Should Be 0
+        $r.Suppressed | Should Be 1
+
+        $r = Invoke-PolicyProbe -Policy 'SmartAfk' -Idle 15 -Focused $true
+        $r.Events | Should Be 1
+        $r.Suppressed | Should Be 0
+        $r.Unread | Should Be $true
+        $r.Policy | Should Be 'SmartAfk'
+        $r.Idle | Should Be 15
+
+        $r = Invoke-PolicyProbe -Policy 'SmartAfk' -Idle 20 -Focused $true
+        $r.Events | Should Be 1
+        $r.Unread | Should Be $true
+
+        # 不在前台：三种策略都照常提醒
+        foreach ($pol in @('SmartAfk', 'Always', 'MuteFocused')) {
+            $r = Invoke-PolicyProbe -Policy $pol -Idle 2 -Focused $false
+            $r.Events | Should Be 1
+            $r.Unread | Should Be $true
+        }
+
+        # 接线：巡检必须把 AFK 秒数与策略传进状态机
+        $uiText = [System.IO.File]::ReadAllText((Join-Path $srcDir 'MasterTopBarUI.ps1'), [System.Text.Encoding]::UTF8)
+        $uiText.Contains('GetUserIdleSeconds') | Should Be $true
+        $uiText.Contains('-FocusPolicy $focusPolicy') | Should Be $true
+    }
+
+    It 'switches the 前台防打扰 segment in settings, refreshes the hint text, and persists the policy' {
+        $body = @'
+param([string]$RootDir)
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Windows.Forms
+. (Join-Path $RootDir 'src\WindowController.ps1')
+. (Join-Path $RootDir 'src\MasterTopBarUI.ps1')
+Initialize-Win32Native
+
+function Pump([int]$ms) {
+    $frame = New-Object System.Windows.Threading.DispatcherFrame
+    $t = New-Object System.Windows.Threading.DispatcherTimer
+    $t.Interval = [TimeSpan]::FromMilliseconds($ms)
+    $t.Add_Tick({ param($s, $e) $s.Stop(); $frame.Continue = $false })
+    $t.Start()
+    [System.Windows.Threading.Dispatcher]::PushFrame($frame)
+}
+
+$tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("wb_focusui_" + [Guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
+$ctx = $null
+$sctx = $null
+try {
+    $cfgPath = Join-Path $tmpDir 'config.json'
+    $ctx = Build-MasterTopBarContext -ConfigPath $cfgPath -SkipInitialAlign -SkipProxyCheck
+    & $ctx.State.OpenSettings
+    Pump 260
+    $sctx = $ctx.State.SettingsCtx
+    if ($null -eq $sctx) { throw 'SettingsCtx null' }
+    & $sctx.SelectPage 4
+    Pump 160
+
+    if (-not $sctx.Segs.ContainsKey('TaskFocusPolicy')) { throw 'focus-policy segment missing' }
+    $seg = $sctx.Segs['TaskFocusPolicy']
+    $tags = @($seg.Items | ForEach-Object { [string]$_.Tag })
+    if (($tags -join ',') -ne 'SmartAfk,Always,MuteFocused') { throw "focus tags wrong: $($tags -join ',')" }
+    $labels = @($seg.Items | ForEach-Object { [string]$_.Content })
+    if (($labels -join ',') -ne '智能AFK,总是提醒,前台静默') { throw "focus labels wrong: $($labels -join ',')" }
+
+    if ($null -eq $sctx.FocusPolicyHint) { throw 'FocusPolicyHint textblock missing' }
+    if ([string]$sctx.FocusPolicyHint.TextWrapping -ne 'Wrap') { throw 'hint text must wrap' }
+
+    $expected = @{
+        SmartAfk    = '智能AFK（默认）：窗口在前台且 15 秒内动过键鼠才拦截；超过 15 秒没动（挂机/离开电脑）照常提醒和推微信。'
+        Always      = '总是提醒：不管窗口在不在前台、人在不在电脑前，只要长任务跑完就推。'
+        MuteFocused = '前台静默：窗口在前台就一律拦截。'
+    }
+    if ([string]$ctx.State.Config.TaskNotifyFocusPolicy -ne 'SmartAfk') { throw "default policy wrong: $($ctx.State.Config.TaskNotifyFocusPolicy)" }
+    if ([string]$sctx.FocusPolicyHint.Text -ne [string]$expected['SmartAfk']) { throw "default hint wrong: $($sctx.FocusPolicyHint.Text)" }
+
+    foreach ($pol in @('Always', 'MuteFocused', 'SmartAfk')) {
+        $rb = @($seg.Items | Where-Object { [string]$_.Tag -eq $pol })[0]
+        if ($null -eq $rb) { throw "segment item missing: $pol" }
+        $rb.IsChecked = $true
+        Pump 420
+        if ([string]$ctx.State.Config.TaskNotifyFocusPolicy -ne $pol) { throw "$pol not applied at runtime" }
+        $disk = Read-WorkbenchConfig -Path $cfgPath
+        if ([string]$disk.TaskNotifyFocusPolicy -ne $pol) { throw "$pol not persisted to disk" }
+        if ([string]$sctx.FocusPolicyHint.Text -ne [string]$expected[$pol]) { throw "hint not refreshed for ${pol}: $($sctx.FocusPolicyHint.Text)" }
+    }
+
+    # SyncFromConfig 必须把三选一状态与说明文案一起同步回来
+    $ctx.State.Config.TaskNotifyFocusPolicy = 'MuteFocused'
+    $sctx.Config.TaskNotifyFocusPolicy = 'MuteFocused'
+    & $sctx.SyncFromConfig
+    Pump 120
+    if ([string]$sctx.FocusPolicyHint.Text -ne [string]$expected['MuteFocused']) { throw 'SyncFromConfig did not refresh the hint text' }
+    $checked = @($seg.Items | Where-Object { [bool]$_.IsChecked } | ForEach-Object { [string]$_.Tag })
+    if (($checked -join ',') -ne 'MuteFocused') { throw "segment not synced: $($checked -join ',')" }
+} finally {
+    if ($null -ne $sctx) { try { Close-SettingsWindow -Context $sctx } catch { } }
+    if ($null -ne $ctx -and $null -ne $ctx.Window) { try { $ctx.State.IsExiting = $true; $ctx.Window.Close() } catch { } }
+    Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+'@
+        $tmpChild = Join-Path ([System.IO.Path]::GetTempPath()) ("wb_pester_focusui_" + [Guid]::NewGuid().ToString('N') + '.ps1')
+        try {
+            [System.IO.File]::WriteAllText($tmpChild, $body, (New-Object System.Text.UTF8Encoding($true)))
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = 'powershell.exe'
+            $psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -STA -File `"$tmpChild`" -RootDir `"$root`""
+            $psi.UseShellExecute = $false
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            $psi.CreateNoWindow = $true
+            $p = [System.Diagnostics.Process]::Start($psi)
+            $outTask = $p.StandardOutput.ReadToEndAsync()
+            $errTask = $p.StandardError.ReadToEndAsync()
+            if (-not $p.WaitForExit(40000)) { try { $p.Kill() } catch { }; throw 'STA focus-policy test timed out' }
+            if ($p.ExitCode -ne 0) { throw "STA focus-policy test failed ($($p.ExitCode)): $($errTask.Result) $($outTask.Result)" }
+        } finally {
+            Remove-Item -LiteralPath $tmpChild -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+Describe 'Task busy duration picker (最短任务时长 10/15/30/60)' {
+    It 'defaults to 15s, switches the 4-step segment in settings, and persists the chosen duration' {
+        . (Join-Path $srcDir 'ConfigManager.ps1')
+        . (Join-Path $srcDir 'TaskWatcher.ps1')
+
+        # 默认值与旧配置回落
+        ([int](New-DefaultWorkbenchConfig).TaskBusyMinSeconds) | Should Be 15
+        ([int](Merge-WorkbenchConfig -Raw ([PSCustomObject]@{ Mode = 'Grid2x2' })).TaskBusyMinSeconds) | Should Be 15
+        # 15s 默认值必须过滤掉 10 秒以内的短问答：3s/10s 活跃不进 Busy，15s 才进
+        $st = New-TaskWatcherState -ToolIds @('a', 'b', 'c', 'd')
+        $t0 = [datetime]::UtcNow
+        [void](Update-TaskWatcherState -State $st -CpuPercent @(90, 0, 0, 0) -NowUtc $t0)
+        [void](Update-TaskWatcherState -State $st -CpuPercent @(90, 0, 0, 0) -NowUtc $t0.AddSeconds(10))
+        $st.Slots[0].Phase | Should Be 'Idle'
+        [void](Update-TaskWatcherState -State $st -CpuPercent @(90, 0, 0, 0) -NowUtc $t0.AddSeconds(14))
+        $st.Slots[0].Phase | Should Be 'Idle'
+        [void](Update-TaskWatcherState -State $st -CpuPercent @(90, 0, 0, 0) -NowUtc $t0.AddSeconds(15))
+        $st.Slots[0].Phase | Should Be 'Busy'
+        ($null -ne $st.Slots[0].ActiveStartUtc) | Should Be $true
+
+        $body = @'
+param([string]$RootDir)
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Windows.Forms
+. (Join-Path $RootDir 'src\WindowController.ps1')
+. (Join-Path $RootDir 'src\MasterTopBarUI.ps1')
+Initialize-Win32Native
+
+function Pump([int]$ms) {
+    $frame = New-Object System.Windows.Threading.DispatcherFrame
+    $t = New-Object System.Windows.Threading.DispatcherTimer
+    $t.Interval = [TimeSpan]::FromMilliseconds($ms)
+    $t.Add_Tick({ param($s, $e) $s.Stop(); $frame.Continue = $false })
+    $t.Start()
+    [System.Windows.Threading.Dispatcher]::PushFrame($frame)
+}
+
+$tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("wb_busyui_" + [Guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
+$ctx = $null
+$sctx = $null
+try {
+    $cfgPath = Join-Path $tmpDir 'config.json'
+    $ctx = Build-MasterTopBarContext -ConfigPath $cfgPath -SkipInitialAlign -SkipProxyCheck
+    & $ctx.State.OpenSettings
+    Pump 260
+    $sctx = $ctx.State.SettingsCtx
+    if ($null -eq $sctx) { throw 'SettingsCtx null' }
+    & $sctx.SelectPage 4
+    Pump 160
+
+    if (-not $sctx.Segs.ContainsKey('TaskBusyDuration')) { throw 'busy-duration segment missing' }
+    $seg = $sctx.Segs['TaskBusyDuration']
+    $tags = @($seg.Items | ForEach-Object { [string]$_.Tag })
+    if (($tags -join ',') -ne '10,15,30,60') { throw "busy tags wrong: $($tags -join ',')" }
+    $labels = @($seg.Items | ForEach-Object { [string]$_.Content })
+    if (($labels -join ',') -ne '10秒,15秒,30秒,60秒') { throw "busy labels wrong: $($labels -join ',')" }
+
+    $checked = @($seg.Items | Where-Object { [bool]$_.IsChecked } | ForEach-Object { [string]$_.Tag })
+    if (($checked -join ',') -ne '15') { throw "default selection wrong: $($checked -join ',')" }
+
+    foreach ($pair in @(@('10', 10), @('30', 30), @('60', 60), @('15', 15))) {
+        $tag = [string]$pair[0]
+        $expect = [int]$pair[1]
+        $rb = @($seg.Items | Where-Object { [string]$_.Tag -eq $tag })[0]
+        if ($null -eq $rb) { throw "segment item missing: $tag" }
+        $rb.IsChecked = $true
+        Pump 420
+        if ([int]$ctx.State.Config.TaskBusyMinSeconds -ne $expect) { throw "$tag not applied at runtime ($($ctx.State.Config.TaskBusyMinSeconds))" }
+        $disk = Read-WorkbenchConfig -Path $cfgPath
+        if ([int]$disk.TaskBusyMinSeconds -ne $expect) { throw "$tag not persisted to disk ($($disk.TaskBusyMinSeconds))" }
+    }
+
+    # 非档位值（手改 config）回显到最接近档位；SyncFromConfig 正常同步档位
+    $ctx.State.Config.TaskBusyMinSeconds = 30
+    $sctx.Config.TaskBusyMinSeconds = 30
+    & $sctx.SyncFromConfig
+    Pump 120
+    $checked2 = @($seg.Items | Where-Object { [bool]$_.IsChecked } | ForEach-Object { [string]$_.Tag })
+    if (($checked2 -join ',') -ne '30') { throw "SyncFromConfig did not select 30: $($checked2 -join ',')" }
+
+
+} finally {
+    if ($null -ne $sctx) { try { Close-SettingsWindow -Context $sctx } catch { } }
+    if ($null -ne $ctx -and $null -ne $ctx.Window) { try { $ctx.State.IsExiting = $true; $ctx.Window.Close() } catch { } }
+    Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+'@
+        $tmpChild = Join-Path ([System.IO.Path]::GetTempPath()) ("wb_pester_busyui_" + [Guid]::NewGuid().ToString('N') + '.ps1')
+        try {
+            [System.IO.File]::WriteAllText($tmpChild, $body, (New-Object System.Text.UTF8Encoding($true)))
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = 'powershell.exe'
+            $psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -STA -File `"$tmpChild`" -RootDir `"$root`""
+            $psi.UseShellExecute = $false
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            $psi.CreateNoWindow = $true
+            $p = [System.Diagnostics.Process]::Start($psi)
+            $outTask = $p.StandardOutput.ReadToEndAsync()
+            $errTask = $p.StandardError.ReadToEndAsync()
+            if (-not $p.WaitForExit(40000)) { try { $p.Kill() } catch { }; throw 'STA busy-duration test timed out' }
+            if ($p.ExitCode -ne 0) { throw "STA busy-duration test failed ($($p.ExitCode)): $($errTask.Result) $($outTask.Result)" }
+        } finally {
+            Remove-Item -LiteralPath $tmpChild -Force -ErrorAction SilentlyContinue
+        }
+
+        # 接线：源码里必须有档位段与说明文案
+        $settingsText = [System.IO.File]::ReadAllText((Join-Path $srcDir 'SettingsWindow.ps1'), [System.Text.Encoding]::UTF8)
+        $settingsText.Contains("GroupName 'TaskBusyDuration'") | Should Be $true
+        $settingsText.Contains('过滤普通短问答') | Should Be $true
+    }
+}
+
+Describe 'Settings scrollbar theme (极简滚动条 / 主题自适应)' {
+    It 'loads the arrow-less slim scrollbar style and repaints its three brushes on theme switch' {
+        $body = @'
+param([string]$RootDir)
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Windows.Forms
+. (Join-Path $RootDir 'src\WindowController.ps1')
+. (Join-Path $RootDir 'src\MasterTopBarUI.ps1')
+Initialize-Win32Native
+
+function Pump([int]$ms) {
+    $frame = New-Object System.Windows.Threading.DispatcherFrame
+    $t = New-Object System.Windows.Threading.DispatcherTimer
+    $t.Interval = [TimeSpan]::FromMilliseconds($ms)
+    $t.Add_Tick({ param($s, $e) $s.Stop(); $frame.Continue = $false })
+    $t.Start()
+    [System.Windows.Threading.Dispatcher]::PushFrame($frame)
+}
+
+function Find-Visual([System.Windows.DependencyObject]$root, [string]$typeName) {
+    if ($null -eq $root) { return @() }
+    $out = @()
+    if ($root.GetType().Name -eq $typeName) { $out += $root }
+    $n = [System.Windows.Media.VisualTreeHelper]::GetChildrenCount($root)
+    for ($i = 0; $i -lt $n; $i++) {
+        $out += Find-Visual -root ([System.Windows.Media.VisualTreeHelper]::GetChild($root, $i)) -typeName $typeName
+    }
+    return $out
+}
+
+$tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("wb_scrolltest_" + [Guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
+$ctx = $null
+$sctx = $null
+try {
+    $cfgPath = Join-Path $tmpDir 'config.json'
+    $ctx = Build-MasterTopBarContext -ConfigPath $cfgPath -SkipInitialAlign -SkipProxyCheck
+    & $ctx.State.OpenSettings
+    Pump 300
+    $sctx = $ctx.State.SettingsCtx
+    if ($null -eq $sctx) { throw 'SettingsCtx null (XamlParseException?)' }
+
+    foreach ($key in @('ScrollThumbBrush', 'ScrollThumbHoverBrush', 'ScrollThumbDragBrush', 'VerticalScrollBarTemplate', 'HorizontalScrollBarTemplate')) {
+        if (-not $sctx.Window.Resources.Contains($key)) { throw "resource missing: $key" }
+    }
+
+    # 全局 ScrollBar 样式：8px 宽 + 2px 边距 + 无箭头 + 圆角 Thumb
+    $bars = @()
+    foreach ($sv in @(Find-Visual -root $sctx.Window -typeName 'ScrollViewer')) {
+        $bars += @(Find-Visual -root $sv -typeName 'ScrollBar' | Where-Object { $_.Orientation -eq 'Vertical' })
+    }
+    if ($bars.Count -eq 0) { throw 'no vertical ScrollBar found' }
+    $bar = $bars[0]
+    if ([double]$bar.Width -ne 8) { throw "scrollbar width must be 8, got $($bar.Width)" }
+    if ([double]$bar.Margin.Left -ne 2 -or [double]$bar.Margin.Top -ne 2) { throw "scrollbar margin must be 2, got $($bar.Margin)" }
+    if ($null -eq $bar.Template) { throw 'scrollbar style not applied' }
+
+    $bar.Visibility = [System.Windows.Visibility]::Visible
+    [void]$bar.ApplyTemplate()
+    $bar.Measure((New-Object System.Windows.Size(8, 220)))
+    $bar.Arrange((New-Object System.Windows.Rect(0, 0, 8, 220)))
+    $bar.UpdateLayout()
+
+    $thumbs = @(Find-Visual -root $bar -typeName 'Thumb')
+    if ($thumbs.Count -lt 1) { throw 'scrollbar thumb missing' }
+    $tb = @(Find-Visual -root $thumbs[0] -typeName 'Border')
+    if ($tb.Count -lt 1) { throw 'thumb border missing' }
+    if ([double]$tb[0].CornerRadius.TopLeft -lt 3) { throw "thumb corner radius too small: $($tb[0].CornerRadius.TopLeft)" }
+    $thumbBrushHex = $tb[0].Background.Color.ToString()
+    $resThumbHex = $sctx.Window.Resources['ScrollThumbBrush'].Color.ToString()
+    if ($thumbBrushHex -ne $resThumbHex) { throw "thumb does not use ScrollThumbBrush ($thumbBrushHex vs $resThumbHex)" }
+
+    # 无箭头：模板内的 RepeatButton 必须完全透明（仅作翻页命中区）
+    $reps = @(Find-Visual -root $bar -typeName 'RepeatButton')
+    if ($reps.Count -lt 2) { throw "expected 2 paging repeat buttons, got $($reps.Count)" }
+    foreach ($r in $reps) { if ([double]$r.Opacity -gt 0.01) { throw 'repeat button must be invisible (no arrow buttons)' } }
+
+    # 切主题：三个画刷同步更新，拖动态跟随强调色
+    $seen = @()
+    foreach ($tn in @('TokyoNight', 'WarmDark', 'OledBlack', 'CyberPurple', 'FogBlue', 'DeepCharcoal')) {
+        $preset = Get-WorkbenchThemePreset -Name $tn
+        $ctx.State.Config.ThemeName = $tn
+        $sctx.Config.ThemeName = $tn
+        $sctx.Theme = $preset
+        & $sctx.ApplySettingsTheme
+        Pump 80
+        $thumbNow = $sctx.Window.Resources['ScrollThumbBrush'].Color.ToString()
+        $hoverNow = $sctx.Window.Resources['ScrollThumbHoverBrush'].Color.ToString()
+        $dragNow = $sctx.Window.Resources['ScrollThumbDragBrush'].Color.ToString()
+        $accentWant = ([System.Windows.Media.ColorConverter]::ConvertFromString([string]$preset.Accent)).ToString()
+        if ($dragNow -ne $accentWant) { throw "drag brush must equal accent for ${tn}: $dragNow vs $accentWant" }
+        if ($thumbNow -eq $hoverNow) { throw "hover brush must differ from thumb for ${tn}" }
+        $seen += $thumbNow
+    }
+    if (@($seen | Select-Object -Unique).Count -lt 3) { throw 'thumb color did not vary across themes' }
+
+    # 滚轮滚动仍可用
+    $sv2 = $sctx.Window.FindName('Scroller')
+    if ($null -ne $sv2 -and $sv2.ScrollableHeight -gt 0) {
+        $sv2.ScrollToVerticalOffset([Math]::Min(20, $sv2.ScrollableHeight))
+        Pump 60
+        if ([double]$sv2.VerticalOffset -le 0) { throw 'ScrollViewer offset did not move' }
+    }
+} finally {
+    if ($null -ne $sctx) { try { Close-SettingsWindow -Context $sctx } catch { } }
+    if ($null -ne $ctx -and $null -ne $ctx.Window) { try { $ctx.State.IsExiting = $true; $ctx.Window.Close() } catch { } }
+    Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+'@
+        $tmpChild = Join-Path ([System.IO.Path]::GetTempPath()) ("wb_pester_scroll_" + [Guid]::NewGuid().ToString('N') + '.ps1')
+        try {
+            [System.IO.File]::WriteAllText($tmpChild, $body, (New-Object System.Text.UTF8Encoding($true)))
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = 'powershell.exe'
+            $psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -STA -File `"$tmpChild`" -RootDir `"$root`""
+            $psi.UseShellExecute = $false
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            $psi.CreateNoWindow = $true
+            $p = [System.Diagnostics.Process]::Start($psi)
+            $outTask = $p.StandardOutput.ReadToEndAsync()
+            $errTask = $p.StandardError.ReadToEndAsync()
+            if (-not $p.WaitForExit(45000)) { try { $p.Kill() } catch { }; throw 'STA scrollbar test timed out' }
+            if ($p.ExitCode -ne 0) { throw "STA scrollbar test failed ($($p.ExitCode)): $($errTask.Result) $($outTask.Result)" }
+        } finally {
+            Remove-Item -LiteralPath $tmpChild -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+Describe 'Slot app stop/restart service (单槽位关闭 / 重启)' {
+    It 'never kills msedge for the shared-browser slot, unbinds the hwnd and resets the task monitor' {
+        . (Join-Path $srcDir 'WindowController.ps1')
+        . (Join-Path $srcDir 'ConfigManager.ps1')
+        . (Join-Path $srcDir 'TaskWatcher.ps1')
+        Initialize-Win32Native
+
+        $tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ('wb_slotstop_' + [Guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
+        $csLines = @(
+            'using System;',
+            'using System.Drawing;',
+            'using System.Windows.Forms;',
+            'internal static class WbSlotProbe {',
+            '    [STAThread]',
+            '    private static void Main(string[] args) {',
+            '        Application.EnableVisualStyles();',
+            '        Form f = new Form();',
+            '        f.Text = args.Length > 0 ? args[0] : "SlotStopProbe";',
+            '        f.StartPosition = FormStartPosition.Manual;',
+            '        f.Bounds = new Rectangle(320, 320, 480, 360);',
+            '        Timer t = new Timer();',
+            '        t.Interval = 30000;',
+            '        t.Tick += delegate { f.Close(); };',
+            '        t.Start();',
+            '        Application.Run(f);',
+            '    }',
+            '}'
+        )
+        $csPath = Join-Path $tmpDir 'WbSlotProbe.cs'
+        $exePath = Join-Path $tmpDir 'wbslotprobe.exe'
+        [System.IO.File]::WriteAllText($csPath, ($csLines -join [Environment]::NewLine), (New-Object System.Text.UTF8Encoding($false)))
+        $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+        if (-not (Test-Path -LiteralPath $csc)) { $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework\v4.0.30319\csc.exe' }
+        & $csc /nologo /target:winexe /out:$exePath /reference:System.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll $csPath | Out-Null
+        if (-not (Test-Path -LiteralPath $exePath)) { throw 'slot probe exe compile failed' }
+
+        $proc = Start-Process -FilePath $exePath -ArgumentList 'SlotStopProbe' -PassThru
+        $probeHwnd = [IntPtr]::Zero
+        try {
+            for ($wi = 0; $wi -lt 60; $wi++) {
+                Start-Sleep -Milliseconds 100
+                $proc.Refresh()
+                if ($proc.MainWindowHandle -ne [IntPtr]::Zero) { $probeHwnd = $proc.MainWindowHandle; break }
+            }
+            if ($probeHwnd -eq [IntPtr]::Zero) { throw 'slot probe window did not appear' }
+
+            $cfg = New-DefaultWorkbenchConfig
+            $cfg.Mode = 'Split1x2'
+            $cfg.Layouts.Split1x2 = @('gemini', 'dsh', 'antigravity', 'workbuddy')   # 槽位0 = 共享浏览器
+            $cfg.Tools.gemini.ProcessName = 'msedge'
+
+            $tw = New-TaskWatcherState -ToolIds @('gemini', 'dsh', 'antigravity', 'workbuddy')
+            $tw.Slots[0].Phase = 'Busy'
+            $tw.Slots[0].HasUnreadDone = $true
+            $tw.Slots[0].ActiveStartUtc = [DateTime]::UtcNow.AddSeconds(-30)
+            $tw.Slots[0].ActiveStreakSec = 5.0
+
+            $state = [hashtable]::Synchronized(@{
+                SlotHwnds             = @($probeHwnd, [IntPtr]::Zero, [IntPtr]::Zero, [IntPtr]::Zero)
+                LastKnownSlotHwnds    = @($probeHwnd, [IntPtr]::Zero, [IntPtr]::Zero, [IntPtr]::Zero)
+                SlotOffline           = @($false, $true, $true, $true)
+                SlotClaimCooldownTicks = @([long]0, [long]0, [long]0, [long]0)
+                ModeHiddenHwnds       = @($probeHwnd)
+                TaskWatcherState      = $tw
+                TaskUnread            = @($true, $false, $false, $false)
+                ZoomedSlot            = -1
+                SelectedSlot          = -1
+            })
+
+            $msedgeBefore = @(Get-Process -Name msedge -ErrorAction SilentlyContinue).Count
+            $logPath = Join-Path $tmpDir 'workbench.log'
+            $res = Stop-SlotApp -Config $cfg -SlotIndex 0 -State $state -Hwnd $probeHwnd -CloseWaitMs 2500 -LogPath $logPath
+            $msedgeAfter = @(Get-Process -Name msedge -ErrorAction SilentlyContinue).Count
+
+            ([bool]$res.Ok) | Should Be $true
+            ([string]$res.ToolId) | Should Be 'gemini'
+            ([bool]$res.Shared) | Should Be $true
+            ([int]$res.Forced) | Should Be 0
+            (@($res.KilledPids).Count) | Should Be 0
+            $msedgeAfter | Should Be $msedgeBefore
+
+            # hwnd 解绑 + 离线 + 隐藏列表清理
+            ([IntPtr]$state.SlotHwnds[0] -eq [IntPtr]::Zero) | Should Be $true
+            ([IntPtr]$state.LastKnownSlotHwnds[0] -eq [IntPtr]::Zero) | Should Be $true
+            ([bool]$state.SlotOffline[0]) | Should Be $true
+            (@($state.ModeHiddenHwnds).Count) | Should Be 0
+
+            # TaskWatcher 状态清零（防止重启期间误推「任务完成」）
+            ([string]$state.TaskWatcherState.Slots[0].Phase) | Should Be 'Idle'
+            ([bool]$state.TaskWatcherState.Slots[0].HasUnreadDone) | Should Be $false
+            ([double]$state.TaskWatcherState.Slots[0].ActiveStreakSec) | Should Be 0
+            ([bool]$state.TaskUnread[0]) | Should Be $false
+
+            # 日志
+            $logText = [System.IO.File]::ReadAllText($logPath, [System.Text.Encoding]::UTF8)
+            ($logText -match '\[SlotAction\] stop slot=0 tool=gemini shared=True') | Should Be $true
+        } finally {
+            try { if (-not $proc.HasExited) { $proc.Kill(); [void]$proc.WaitForExit(1500) } } catch { }
+            try { $proc.Dispose() } catch { }
+            for ($cleanTry = 0; $cleanTry -lt 6; $cleanTry++) {
+                if (-not (Test-Path -LiteralPath $tmpDir)) { break }
+                Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+                if (Test-Path -LiteralPath $tmpDir) { Start-Sleep -Milliseconds 150 }
+            }
+        }
+    }
+
+    It 'binds a dark ContextMenu with 重启此应用 / 关闭此应用 to all four top bar capsules' {
+        $body = @'
+param([string]$RootDir)
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Windows.Forms
+. (Join-Path $RootDir 'src\WindowController.ps1')
+. (Join-Path $RootDir 'src\MasterTopBarUI.ps1')
+Initialize-Win32Native
+
+$tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("wb_slotmenu_" + [Guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
+$ctx = $null
+try {
+    $cfgPath = Join-Path $tmpDir 'config.json'
+    $cfg = New-DefaultWorkbenchConfig
+    $cfg.AutoLaunchOnStart = $false
+    [void](Save-WorkbenchConfig -Config $cfg -Path $cfgPath)
+    $ctx = Build-MasterTopBarContext -ConfigPath $cfgPath -SkipInitialAlign -SkipProxyCheck
+    $ctx.State.StartPresenceWatch = $null
+
+    if (@($ctx.State.SlotMenus).Count -ne 4) { throw "SlotMenus count = $(@($ctx.State.SlotMenus).Count)" }
+    if (-not ($ctx.State.SlotActionInvoke -is [scriptblock])) { throw 'SlotActionInvoke not registered' }
+
+    for ($i = 0; $i -lt 4; $i++) {
+        $btn = $ctx.State.SlotButtons[$i]
+        $cm = $btn.ContextMenu
+        if ($null -eq $cm) { throw "slot $i has no ContextMenu" }
+        $headers = @($cm.Items | Where-Object { $_.GetType().Name -eq 'MenuItem' } | ForEach-Object { [string]$_.Header })
+        if ($headers -notcontains '重启此应用') { throw "slot $i missing 重启此应用" }
+        if ($headers -notcontains '关闭此应用') { throw "slot $i missing 关闭此应用" }
+        # 深色主题：自绘模板的背景画刷必须是深色（R+G+B 均值 < 96）
+        if (-not $cm.Resources.Contains('SlotMenuBgBrush')) { throw "slot $i missing SlotMenuBgBrush" }
+        $c = $cm.Resources['SlotMenuBgBrush'].Color
+        $avg = ([int]$c.R + [int]$c.G + [int]$c.B) / 3
+        if ($avg -ge 96) { throw "slot $i menu background too light: $($c.ToString())" }
+
+        # 点「重启此应用」必须触发异步执行器（不真正操作进程：这里只验证菜单项可点击且回调存在）
+        $mi = @($cm.Items | Where-Object { $_.GetType().Name -eq 'MenuItem' -and [string]$_.Header -eq '重启此应用' })[0]
+        if (-not $mi.IsEnabled) { throw "slot $i restart item disabled unexpectedly" }
+    }
+} finally {
+    if ($null -ne $ctx -and $null -ne $ctx.Window) { try { $ctx.State.IsExiting = $true; $ctx.Window.Close() } catch { } }
+    Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+'@
+        $tmpChild = Join-Path ([System.IO.Path]::GetTempPath()) ("wb_pester_slotmenu_" + [Guid]::NewGuid().ToString('N') + '.ps1')
+        try {
+            [System.IO.File]::WriteAllText($tmpChild, $body, (New-Object System.Text.UTF8Encoding($true)))
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = 'powershell.exe'
+            $psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -STA -File `"$tmpChild`" -RootDir `"$root`""
+            $psi.UseShellExecute = $false
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            $psi.CreateNoWindow = $true
+            $p = [System.Diagnostics.Process]::Start($psi)
+            $outTask = $p.StandardOutput.ReadToEndAsync()
+            $errTask = $p.StandardError.ReadToEndAsync()
+            if (-not $p.WaitForExit(45000)) { try { $p.Kill() } catch { }; throw 'STA slot-menu test timed out' }
+            if ($p.ExitCode -ne 0) { throw "STA slot-menu test failed ($($p.ExitCode)): $($errTask.Result) $($outTask.Result)" }
+        } finally {
+            Remove-Item -LiteralPath $tmpChild -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    It 'draws the context menu with custom templates (no icon column) and hides the separator with 升为主格' {
+        $body = @'
+param([string]$RootDir)
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Windows.Forms
+. (Join-Path $RootDir 'src\WindowController.ps1')
+. (Join-Path $RootDir 'src\MasterTopBarUI.ps1')
+Initialize-Win32Native
+
+function Pump([int]$ms) {
+    $frame = New-Object System.Windows.Threading.DispatcherFrame
+    $t = New-Object System.Windows.Threading.DispatcherTimer
+    $t.Interval = [TimeSpan]::FromMilliseconds($ms)
+    $t.Add_Tick({ param($s, $e) $s.Stop(); $frame.Continue = $false })
+    $t.Start()
+    [System.Windows.Threading.Dispatcher]::PushFrame($frame)
+}
+
+$tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("wb_menuui_" + [Guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
+$ctx = $null
+try {
+    $cfgPath = Join-Path $tmpDir 'config.json'
+    $cfg = New-DefaultWorkbenchConfig
+    $cfg.AutoLaunchOnStart = $false
+    $cfg.Mode = 'Split1x2'
+    [void](Save-WorkbenchConfig -Config $cfg -Path $cfgPath)
+    $ctx = Build-MasterTopBarContext -ConfigPath $cfgPath -SkipInitialAlign -SkipProxyCheck
+    $ctx.State.StartPresenceWatch = $null
+    Pump 150
+
+    $sm = @($ctx.State.SlotMenus)[1]
+    $menu = $sm.Menu
+
+    # 自绘模板：根节点是 Border（彻底去掉默认左侧图标列）
+    if ($null -eq $menu.Template) { throw 'ContextMenu template missing' }
+    if ($menu.Template.LoadContent().GetType().Name -ne 'Border') { throw 'ContextMenu template root must be Border' }
+    foreach ($it in @($menu.Items | Where-Object { $_.GetType().Name -eq 'MenuItem' })) {
+        if ($null -eq $it.Template) { throw "MenuItem [$($it.Header)] template missing" }
+        if ($it.Template.LoadContent().GetType().Name -ne 'Border') { throw "MenuItem [$($it.Header)] must use Border root (no icon column)" }
+        if ([double]$it.FontSize -ne 12.5) { throw "MenuItem [$($it.Header)] font size = $($it.FontSize)" }
+    }
+    $seps = @($menu.Items | Where-Object { $_.GetType().Name -eq 'Separator' })
+    if ($seps.Count -ne 1) { throw "separator count = $($seps.Count)" }
+    if ($null -eq $seps[0].Template) { throw 'Separator template missing' }
+
+    # 主题画刷必须是强类型 SolidColorBrush
+    foreach ($k in @('SlotMenuBgBrush', 'SlotMenuFgBrush', 'SlotMenuBorderBrush', 'SlotMenuHoverBrush')) {
+        if (-not $menu.Resources.Contains($k)) { throw "menu resource missing: $k" }
+        if ($menu.Resources[$k].GetType().Name -ne 'SolidColorBrush') { throw "$k is not SolidColorBrush" }
+    }
+
+    $promote = @($menu.Items | Where-Object { $_.GetType().Name -eq 'MenuItem' -and [string]$_.Header -eq '升为主格' })[0]
+
+    # 5:5：升为主格 + 分割线一起隐藏
+    & $ctx.State.RefreshBarUI
+    Pump 80
+    if ([string]$promote.Visibility -ne 'Collapsed') { throw '升为主格 should be collapsed in Split1x2' }
+    if ([string]$seps[0].Visibility -ne 'Collapsed') { throw "separator should be collapsed in Split1x2 (got $($seps[0].Visibility))" }
+
+    # 1大2：两项同时可见
+    $ctx.State.Config.Mode = 'Focus1Plus2'
+    & $ctx.State.RefreshBarUI
+    Pump 80
+    if ([string]$promote.Visibility -ne 'Visible') { throw '升为主格 should be visible in Focus1Plus2' }
+    if ([string]$seps[0].Visibility -ne 'Visible') { throw 'separator should be visible in Focus1Plus2' }
+
+    # 主题切换：菜单画刷同步更新
+    $bgBefore = $menu.Resources['SlotMenuBgBrush'].Color.ToString()
+    $hoverBefore = $menu.Resources['SlotMenuHoverBrush'].Color.ToString()
+    $ctx.State.Config.ThemeName = 'CyberPurple'
+    $ctx.State.Theme = Get-WorkbenchThemePreset -Name 'CyberPurple'
+    if ($null -ne $ctx.State.RefreshSlotMenuTheme) { & $ctx.State.RefreshSlotMenuTheme }
+    Pump 60
+    $bgAfter = $menu.Resources['SlotMenuBgBrush'].Color.ToString()
+    $hoverAfter = $menu.Resources['SlotMenuHoverBrush'].Color.ToString()
+    if ($bgBefore -eq $bgAfter) { throw 'menu background did not follow the theme' }
+    if ($hoverBefore -eq $hoverAfter) { throw 'menu hover brush did not follow the theme accent' }
+} finally {
+    if ($null -ne $ctx -and $null -ne $ctx.Window) { try { $ctx.State.IsExiting = $true; $ctx.Window.Close() } catch { } }
+    Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+'@
+        $tmpChild = Join-Path ([System.IO.Path]::GetTempPath()) ("wb_pester_menuui_" + [Guid]::NewGuid().ToString('N') + '.ps1')
+        try {
+            [System.IO.File]::WriteAllText($tmpChild, $body, (New-Object System.Text.UTF8Encoding($true)))
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = 'powershell.exe'
+            $psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -STA -File `"$tmpChild`" -RootDir `"$root`""
+            $psi.UseShellExecute = $false
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            $psi.CreateNoWindow = $true
+            $p = [System.Diagnostics.Process]::Start($psi)
+            $outTask = $p.StandardOutput.ReadToEndAsync()
+            $errTask = $p.StandardError.ReadToEndAsync()
+            if (-not $p.WaitForExit(45000)) { try { $p.Kill() } catch { }; throw 'STA menu-style test timed out' }
+            if ($p.ExitCode -ne 0) { throw "STA menu-style test failed ($($p.ExitCode)): $($errTask.Result) $($outTask.Result)" }
+        } finally {
+            Remove-Item -LiteralPath $tmpChild -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+}
+
+Describe 'System event realign & settings quick entries (休眠唤醒归位 / 顶部留白 / 维护入口)' {
+    It 'subscribes only Resume for power, realigns with a 1800ms debounce, and unsubscribes on exit' {
+        $uiText = [System.IO.File]::ReadAllText((Join-Path $srcDir 'MasterTopBarUI.ps1'), [System.Text.Encoding]::UTF8)
+
+        # 订阅：PowerModeChanged + DisplaySettingsChanged（外加锁屏解锁），且功耗事件只认 Resume
+        $uiText.Contains('add_PowerModeChanged') | Should Be $true
+        $uiText.Contains('add_DisplaySettingsChanged') | Should Be $true
+        $uiText.Contains('[Microsoft.Win32.PowerModes]::Resume') | Should Be $true
+        $uiText.Contains("`$postToUi 'power-resume'") | Should Be $true
+        $uiText.Contains("`$postToUi 'display-changed'") | Should Be $true
+
+        # 防抖 1800ms（等在 1.5~2s 区间内）+ DispatcherTimer 投递到 UI 线程
+        $uiText.Contains('[TimeSpan]::FromMilliseconds(1800)') | Should Be $true
+        $uiText.Contains('New-Object System.Windows.Threading.DispatcherTimer') | Should Be $true
+        $uiText.Contains('[void]$uiDispatcher.BeginInvoke') | Should Be $true
+
+        # 归位三步：重算工作区 + ApplyAlignAndLink + 短时护航
+        $uiText.Contains('[Workbench.Native.Win32Api]::GetPrimaryMonitorMetrics()') | Should Be $true
+        $uiText.Contains('$st.BarRect = Get-MasterTopBarRect') | Should Be $true
+        $uiText.Contains('MoveWindowExact($st.TopBarHwnd') | Should Be $true
+        $uiText.Contains('& $st.ApplyAlignAndLink $false $null $metrics.WorkArea') | Should Be $true
+        $uiText.Contains('& $st.StartPresenceWatch') | Should Be $true
+
+        # 日志标记
+        $uiText.Contains("[SystemEvent] ") | Should Be $true
+        $uiText.Contains('-> realign') | Should Be $true
+
+        # 解绑：卸载逻辑成对调用 remove_*，且退出路径（ExitWorkbench / 清理块 / Closed）都调到
+        $uiText.Contains('remove_PowerModeChanged') | Should Be $true
+        $uiText.Contains('remove_DisplaySettingsChanged') | Should Be $true
+        $uiText.Contains('remove_SessionSwitch') | Should Be $true
+        $uiText.Contains('$state.SystemEventsRegistered = $false') | Should Be $true
+        $uiText.Contains('[SystemEvent] unsubscribed') | Should Be $true
+
+        $unregisterCalls = ([regex]::Matches($uiText, '\$st\.UnregisterSystemEvents|\$state\.UnregisterSystemEvents')).Count
+        ($unregisterCalls -ge 4) | Should Be $true      # 定义 1 处 + ExitWorkbench 1 处 + Closed 1 处 + 清理块 1 处
+        $uiText.Contains('try { if ($null -ne $st.UnregisterSystemEvents) { & $st.UnregisterSystemEvents } } catch { }') | Should Be $true
+
+        # 状态字段必须在构造时初始化（StrictMode 下解绑路径不会因缺少键抛错）
+        $uiText.Contains('SystemEventsRegistered = $false') | Should Be $true
+        $uiText.Contains('SystemEventHandlers = @()') | Should Be $true
+    }
+
+    It 'debounces a system event into one realign with the recomputed work area, then unsubscribes idempotently' {
+        $body = @'
+param([string]$RootDir)
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Windows.Forms
+. (Join-Path $RootDir 'src\WindowController.ps1')
+. (Join-Path $RootDir 'src\MasterTopBarUI.ps1')
+Initialize-Win32Native
+
+function Pump([int]$ms) {
+    $frame = New-Object System.Windows.Threading.DispatcherFrame
+    $t = New-Object System.Windows.Threading.DispatcherTimer
+    $t.Interval = [TimeSpan]::FromMilliseconds($ms)
+    $t.Add_Tick({ param($s, $e) $s.Stop(); $frame.Continue = $false })
+    $t.Start()
+    [System.Windows.Threading.Dispatcher]::PushFrame($frame)
+}
+
+$tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("wb_sysevent_" + [Guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
+$ctx = $null
+try {
+    $cfgPath = Join-Path $tmpDir 'config.json'
+    $cfg = New-DefaultWorkbenchConfig
+    $cfg.AutoLaunchOnStart = $false
+    $cfg.AutoAlignOnWake = $true
+    [void](Save-WorkbenchConfig -Config $cfg -Path $cfgPath)
+    $ctx = Build-MasterTopBarContext -ConfigPath $cfgPath -SkipInitialAlign -SkipProxyCheck
+    Pump 150
+
+    # 只留 SystemEvents 防抖这一条路径：停掉巡检/唤醒/护航计时器，避免它们也调用归位
+    $st = $ctx.State
+    foreach ($timerName in @('HealthTimer', 'WakeTimer', 'SettleTimer', 'PresenceTimer')) {
+        $tm = $st.$timerName
+        if ($null -ne $tm) { try { $tm.Stop() } catch { } }
+    }
+    $st.GroupMinimized = $false
+    $st.IsExiting = $false
+
+    $counters = @{ Align = 0; Presence = 0; Area = $null; BarRectTop = $null }
+    $st.ApplyAlignAndLink = {
+        param([bool]$LaunchMissing, $CustomWindows = $null, $CustomWorkArea = $null)
+        $counters.Align++
+        $counters.Area = $CustomWorkArea
+        $counters.BarRectTop = $ctx.State.BarRect.Top
+        return $null
+    }
+    $st.StartPresenceWatch = { $counters.Presence++ }
+
+    $logPath = [string]$st.LogPath
+    # 1) 事件到达只排期，1800ms 内不动窗口
+    & $st.ScheduleAutoAlign 'display-changed'
+    Pump 400
+    if ([int]$counters.Align -ne 0) { throw "realign fired before the debounce window (align=$($counters.Align))" }
+    $sched = [System.IO.File]::ReadAllText($logPath, [System.Text.Encoding]::UTF8)
+    if ($sched -notmatch '\[SystemEvent\] display-changed scheduled -> realign in 1800ms') { throw 'debounce schedule was not logged' }
+
+    # 2) 防抖到期：一次归位 + 一次短时护航，且带重算后的工作区
+    Pump 1800
+    if ([int]$counters.Align -ne 1) { throw "expected exactly 1 realign after debounce, got $($counters.Align)" }
+    if ([int]$counters.Presence -ne 1) { throw "expected presence watch once, got $($counters.Presence)" }
+    if ($null -eq $counters.Area) { throw 'realign did not receive a recomputed work area' }
+    if ([int]$counters.Area.Right -le [int]$counters.Area.Left) { throw 'recomputed work area is empty' }
+    if ($null -eq $counters.BarRectTop) { throw 'top bar rect was not recomputed before realign' }
+    $done = [System.IO.File]::ReadAllText($logPath, [System.Text.Encoding]::UTF8)
+    if ($done -notmatch '\[SystemEvent\] display-changed -> realign') { throw 'realign was not logged with the [SystemEvent] tag' }
+
+    # 3) 重复排期 → 仍然只归位一次（防抖合并），不会堆积
+    & $st.ScheduleAutoAlign 'power-resume'
+    Pump 300
+    & $st.ScheduleAutoAlign 'power-resume'
+    Pump 2000
+    if ([int]$counters.Align -ne 2) { throw "debounce did not coalesce repeated events (align=$($counters.Align))" }
+
+    # 4) 解绑：幂等、不抛错、清空处理器并写下日志
+    if (-not [bool]$st.SystemEventsRegistered) { throw 'handlers were not registered at all' }
+    & $st.UnregisterSystemEvents
+    if ([bool]$st.SystemEventsRegistered) { throw 'SystemEventsRegistered stayed true after unsubscribe' }
+    if (@($st.SystemEventHandlers).Count -ne 0) { throw 'handler list was not cleared on unsubscribe' }
+    & $st.UnregisterSystemEvents
+    & $st.UnregisterSystemEvents
+    $after = [System.IO.File]::ReadAllText($logPath, [System.Text.Encoding]::UTF8)
+    if ($after -notmatch '\[SystemEvent\] unsubscribed') { throw 'unsubscribe was not logged' }
+} finally {
+    if ($null -ne $ctx -and $null -ne $ctx.Window) { try { $ctx.State.IsExiting = $true; $ctx.Window.Close() } catch { } }
+    Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+'@
+        $tmpChild = Join-Path ([System.IO.Path]::GetTempPath()) ("wb_pester_sysevent_" + [Guid]::NewGuid().ToString('N') + '.ps1')
+        try {
+            [System.IO.File]::WriteAllText($tmpChild, $body, (New-Object System.Text.UTF8Encoding($true)))
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = 'powershell.exe'
+            $psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -STA -File `"$tmpChild`" -RootDir `"$root`""
+            $psi.UseShellExecute = $false
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            $psi.CreateNoWindow = $true
+            $p = [System.Diagnostics.Process]::Start($psi)
+            $outTask = $p.StandardOutput.ReadToEndAsync()
+            $errTask = $p.StandardError.ReadToEndAsync()
+            if (-not $p.WaitForExit(45000)) { try { $p.Kill() } catch { }; throw 'STA system-event realign test timed out' }
+            if ($p.ExitCode -ne 0) { throw "STA system-event realign test failed ($($p.ExitCode)): $($errTask.Result) $($outTask.Result)" }
+        } finally {
+            Remove-Item -LiteralPath $tmpChild -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    It 'keeps top padding on the first card, resets scroll on page switch, and shows the two maintenance buttons' {
+        $body = @'
+param([string]$RootDir)
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName PresentationFramework
+Add-Type -AssemblyName PresentationCore
+Add-Type -AssemblyName WindowsBase
+Add-Type -AssemblyName System.Windows.Forms
+. (Join-Path $RootDir 'src\ConfigManager.ps1')
+. (Join-Path $RootDir 'src\LayoutEngine.ps1')
+. (Join-Path $RootDir 'src\ThemePresets.ps1')
+. (Join-Path $RootDir 'src\StageBackdrop.ps1')
+. (Join-Path $RootDir 'src\SettingsWindow.ps1')
+
+function Pump([int]$ms) {
+    $frame = New-Object System.Windows.Threading.DispatcherFrame
+    $t = New-Object System.Windows.Threading.DispatcherTimer
+    $t.Interval = [TimeSpan]::FromMilliseconds($ms)
+    $t.Add_Tick({ param($s, $e) $s.Stop(); $frame.Continue = $false })
+    $t.Start()
+    [System.Windows.Threading.Dispatcher]::PushFrame($frame)
+}
+
+$tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("wb_quickentry_" + [Guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
+$cfgPath = Join-Path $tmpDir 'config.json'
+$cfg = Save-WorkbenchConfig -Config (New-DefaultWorkbenchConfig) -Path $cfgPath
+$state = [hashtable]::Synchronized(@{
+    Config = $cfg; ConfigPath = $cfgPath; RootDir = $RootDir
+    ActiveHotkey = 'Ctrl+Alt+Space'; ActiveAltTabHotkey = 'Alt+Oem3'; ActiveZoomHotkey = 'Alt+Q'
+    ActiveSlotHotkeys = @('Alt+1', 'Alt+2', 'Alt+3', 'Alt+4'); HotkeySummary = ''
+    SlotHwnds = @([IntPtr]::Zero, [IntPtr]::Zero, [IntPtr]::Zero, [IntPtr]::Zero)
+    SlotOffline = @($true, $true, $true, $true)
+    ModeHiddenHwnds = @(); ManagedHwnds = @()
+    StageBackdrop = $null; LinkController = $null
+    ApplyAlignAndLink = $null; RefreshBarUI = $null; RefreshProxyDisplay = $null
+    RestartCompact = $null; ApplyTheme = $null
+})
+$ctx = $null
+try {
+    $ctx = New-SettingsWindowContext -State $state
+    [void](Show-SettingsWindow -Context $ctx)
+    Pump 350
+    $ctx.Window.UpdateLayout()
+    Pump 120
+
+    # 1) 顶部留白：首卡不得贴住滚动视口顶边（修复前实测 0，圆角边框被视口切掉）
+    $scroller = $ctx.Window.FindName('Scroller')
+    if ($null -eq $scroller) { throw 'Scroller not found' }
+    if ([double]$scroller.Padding.Top -le 0) { throw "scroller top padding = $($scroller.Padding.Top) (expected > 0)" }
+    if ([double]$scroller.Margin.Top -le 0) { throw "scroller top margin = $($scroller.Margin.Top) (expected > 0)" }
+    $firstCard = $ctx.Pages[0].Children[0]
+    $cardTop = [double]$firstCard.TranslatePoint((New-Object System.Windows.Point(0, 0)), $scroller).Y
+    if ($cardTop -lt 4) { throw "first card top offset = $cardTop (expected >= 4 with breathing room)" }
+
+    # 2) 换页必须回到顶部：矮窗口下先滚动，再换页，偏移应归零
+    $ctx.Window.Height = 320
+    Pump 220
+    $ctx.Window.UpdateLayout()
+    Pump 120
+    $scroller.ScrollToVerticalOffset(70)
+    Pump 150
+    if ([double]$scroller.VerticalOffset -le 0) { throw 'precondition failed: scroller did not scroll in a short window' }
+    & $ctx.SelectPage 4
+    Pump 200
+    if ([double]$scroller.VerticalOffset -ne 0) { throw "page switch kept scroll offset $($scroller.VerticalOffset) (top card would be clipped)" }
+    if ([int]$ctx.ActivePage -ne 4) { throw "SelectPage 4 did not switch pages (ActivePage=$($ctx.ActivePage))" }
+    $ctx.Window.Height = 580
+    Pump 200
+    $ctx.Window.UpdateLayout()
+    Pump 120
+
+    # 3) 两个维护快捷按钮：存在、在诊断页可见、文案精确
+    $manual = $ctx.ManualBtn
+    $logDir = $ctx.LogDirBtn
+    if ($null -eq $manual -or $null -eq $logDir) { throw 'maintenance buttons missing from context' }
+    if ([string]$manual.Content -ne '打开使用说明书') { throw "manual button text = [$($manual.Content)]" }
+    if ([string]$logDir.Content -ne '打开日志目录') { throw "log dir button text = [$($logDir.Content)]" }
+    if ($manual.Visibility -ne [System.Windows.Visibility]::Visible) { throw 'manual button not visible on page 5' }
+    if ($logDir.Visibility -ne [System.Windows.Visibility]::Visible) { throw 'log dir button not visible on page 5' }
+
+    # 4) 说明书缺失分支：只写温和提示，不抛错、不弹窗
+    $realRoot = [string]$ctx.RootDir
+    $ctx.RootDir = (Join-Path $tmpDir 'no-manual-here')
+    $manual.RaiseEvent((New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.Primitives.ButtonBase]::ClickEvent)))
+    Pump 150
+    $hint = [string]$ctx.OpsStatus.Text
+    $ctx.RootDir = $realRoot
+    if ($hint -notmatch '没找到') { throw "missing-manual hint = [$hint]" }
+
+    # 5) 源码级接线：打开说明书 / 日志目录分别走默认程序与资源管理器
+    $src = [System.IO.File]::ReadAllText((Join-Path $RootDir 'src\SettingsWindow.ps1'), [System.Text.Encoding]::UTF8)
+    if (-not $src.Contains('使用说明书.md')) { throw 'SettingsWindow does not reference 使用说明书.md' }
+    if (-not $src.Contains("Start-Process -FilePath 'explorer.exe'")) { throw 'log dir button does not use explorer.exe' }
+    if (-not $src.Contains('ScrollToTop')) { throw 'SelectPage does not reset the scroll offset' }
+} finally {
+    if ($null -ne $ctx) { try { Close-SettingsWindow -Context $ctx } catch { } }
+    Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+'@
+        $tmpChild = Join-Path ([System.IO.Path]::GetTempPath()) ("wb_pester_quickentry_" + [Guid]::NewGuid().ToString('N') + '.ps1')
+        try {
+            [System.IO.File]::WriteAllText($tmpChild, $body, (New-Object System.Text.UTF8Encoding($true)))
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = 'powershell.exe'
+            $psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -STA -File `"$tmpChild`" -RootDir `"$root`""
+            $psi.UseShellExecute = $false
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            $psi.CreateNoWindow = $true
+            $p = [System.Diagnostics.Process]::Start($psi)
+            $outTask = $p.StandardOutput.ReadToEndAsync()
+            $errTask = $p.StandardError.ReadToEndAsync()
+            if (-not $p.WaitForExit(45000)) { try { $p.Kill() } catch { }; throw 'STA quick-entry test timed out' }
+            if ($p.ExitCode -ne 0) { throw "STA quick-entry test failed ($($p.ExitCode)): $($errTask.Result) $($outTask.Result)" }
+        } finally {
+            Remove-Item -LiteralPath $tmpChild -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+Describe 'Gemini isolation & slot paste flow (独立进程隔离 / 聚焦粘贴)' {
+    It 'ships GeminiIsolatedProfile and paste-hotkey defaults, upgrades legacy configs, and persists them' {
+        . (Join-Path $srcDir 'ConfigManager.ps1')
+
+        $def = New-DefaultWorkbenchConfig
+        ([bool]$def.GeminiIsolatedProfile) | Should Be $false
+        ([bool]$def.EnableSlotPasteHotkeys) | Should Be $true
+        (@($def.SlotPasteHotkeys).Count) | Should Be 4
+        ([string]$def.SlotPasteHotkeys[0]) | Should Be 'Alt+Shift+1'
+        ([string]$def.SlotPasteHotkeys[3]) | Should Be 'Alt+Shift+4'
+
+        $custom = Merge-WorkbenchConfig -Raw ([PSCustomObject]@{
+            GeminiIsolatedProfile = $true
+            EnableSlotPasteHotkeys = $false
+            SlotPasteHotkeys = @('Ctrl+Alt+F1', '', 'Alt+Shift+3', 'Alt+Shift+4')
+        })
+        ([bool]$custom.GeminiIsolatedProfile) | Should Be $true
+        ([bool]$custom.EnableSlotPasteHotkeys) | Should Be $false
+        ([string]$custom.SlotPasteHotkeys[0]) | Should Be 'Ctrl+Alt+F1'
+        ([string]$custom.SlotPasteHotkeys[1]) | Should Be ''
+
+        # 旧配置（缺字段）平滑兼容：默认不隔离、粘贴热键默认开
+        $legacy = Merge-WorkbenchConfig -Raw ([PSCustomObject]@{ Mode = 'Grid2x2' })
+        ([bool]$legacy.GeminiIsolatedProfile) | Should Be $false
+        ([bool]$legacy.EnableSlotPasteHotkeys) | Should Be $true
+        (@($legacy.SlotPasteHotkeys).Count) | Should Be 4
+
+        $tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("wb_iso_cfg_" + [Guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
+        try {
+            $cfgPath = Join-Path $tmpDir 'config.json'
+            [void](Save-WorkbenchConfig -Config $custom -Path $cfgPath)
+            $loaded = Read-WorkbenchConfig -Path $cfgPath
+            ([bool]$loaded.GeminiIsolatedProfile) | Should Be $true
+            ([bool]$loaded.EnableSlotPasteHotkeys) | Should Be $false
+            ([string]$loaded.SlotPasteHotkeys[0]) | Should Be 'Ctrl+Alt+F1'
+        } finally {
+            Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    It 'appends an isolated --user-data-dir only when enabled, only for gemini, and never twice' {
+        . (Join-Path $srcDir 'ConfigManager.ps1')
+        . (Join-Path $srcDir 'LayoutEngine.ps1')
+        . (Join-Path $srcDir 'WindowMatcher.ps1')
+
+        $off = New-DefaultWorkbenchConfig
+        $on = New-DefaultWorkbenchConfig
+        $on.GeminiIsolatedProfile = $true
+        $baseArgs = '--app=https://gemini.google.com'
+
+        # 关闭：不产生 profile 目录、不追加参数
+        (Get-GeminiIsolatedUserDataDir -Config $off) | Should Be ''
+        (Resolve-ToolLaunchArguments -Config $off -ToolId 'gemini' -BaseArguments $baseArgs) | Should Be $baseArgs
+
+        # 开启：独立目录 + 追加 --user-data-dir（原始参数保留）
+        $dir = Get-GeminiIsolatedUserDataDir -Config $on
+        ([string]::IsNullOrWhiteSpace($dir)) | Should Be $false
+        $dir | Should Match 'WorkbenchData'
+        $dir | Should Match 'edge-gemini-profile'
+
+        $onArgs = Resolve-ToolLaunchArguments -Config $on -ToolId 'gemini' -BaseArguments $baseArgs
+        $onArgs.StartsWith($baseArgs) | Should Be $true
+        $onArgs | Should Match '--user-data-dir="'
+        $onArgs.Contains($dir) | Should Be $true
+
+        # 幂等：已有 --user-data-dir 不重复追加
+        $manual = '--app=x --user-data-dir="C:\custom\edge"'
+        (Resolve-ToolLaunchArguments -Config $on -ToolId 'gemini' -BaseArguments $manual) | Should Be $manual
+        (([regex]::Matches($onArgs, '--user-data-dir')).Count) | Should Be 1
+
+        # 其它工具绝不受影响
+        (Resolve-ToolLaunchArguments -Config $on -ToolId 'dsh' -BaseArguments '--force-device-scale-factor=1.0') | Should Be '--force-device-scale-factor=1.0'
+        (Resolve-ToolLaunchArguments -Config $on -ToolId 'workbuddy' -BaseArguments '') | Should Be ''
+
+        # 启动计划同样带上隔离参数（这是真实拉起路径）
+        $planOn = @(Get-LaunchPlan -Config $on -Windows @() -RunningProcessNames @('notepad'))
+        $geminiOn = @($planOn | Where-Object { [string]$_.ToolId -eq 'gemini' })[0]
+        ([string]$geminiOn.Action) | Should Be 'Launch'
+        ([string]$geminiOn.Arguments) | Should Match '--user-data-dir='
+
+        $planOff = @(Get-LaunchPlan -Config $off -Windows @() -RunningProcessNames @('notepad'))
+        $geminiOff = @($planOff | Where-Object { [string]$_.ToolId -eq 'gemini' })[0]
+        ([string]$geminiOff.Arguments) | Should Be $baseArgs
+    }
+
+    It 'scopes CPU sampling to the bound window process tree and ignores unrelated same-name browsers' {
+        . (Join-Path $srcDir 'TaskWatcher.ps1')
+
+        # 进程内模拟：100 是隔离后的 Gemini 根进程，101/102 是它的子进程；200/201 是日常 Edge 浏览
+        $table = @(
+            [PSCustomObject]@{ Pid = 100; Name = 'msedge'; ParentPid = 1;   CpuMs = 1000 },
+            [PSCustomObject]@{ Pid = 101; Name = 'msedge'; ParentPid = 100; CpuMs = 500 },
+            [PSCustomObject]@{ Pid = 102; Name = 'msedge'; ParentPid = 101; CpuMs = 250 },
+            [PSCustomObject]@{ Pid = 200; Name = 'msedge'; ParentPid = 1;   CpuMs = 9000 },
+            [PSCustomObject]@{ Pid = 201; Name = 'msedge'; ParentPid = 200; CpuMs = 8000 },
+            [PSCustomObject]@{ Pid = 300; Name = 'DeepSeek Harness'; ParentPid = 1; CpuMs = 700 },
+            [PSCustomObject]@{ Pid = 301; Name = 'node'; ParentPid = 300; CpuMs = 600 }
+        )
+        $names = @('msedge', 'DeepSeek Harness', '', '')
+
+        # 1) 未隔离（无 anchor）：按进程名聚合 -> 日常浏览被算进来（这正是误报根源）
+        $legacy = Get-TaskWatcherCpuSnapshots -SlotProcessNames $names -ProcessTable $table
+        (@($legacy[0].Keys) | Sort-Object { [int]$_ }) -join ',' | Should Be '100,101,102,200,201'
+        (($legacy[0].Values | Measure-Object -Sum).Sum) | Should Be 18750
+
+        # 2) 隔离后（anchor=100）：只统计该进程树
+        $scoped = Get-TaskWatcherCpuSnapshots -SlotProcessNames $names -SlotAnchorPids @(100, 300, 0, 0) -ProcessTable $table
+        (@($scoped[0].Keys) | Sort-Object { [int]$_ }) -join ',' | Should Be '100,101,102'
+        (($scoped[0].Values | Measure-Object -Sum).Sum) | Should Be 1750
+        (@($scoped[1].Keys) | Sort-Object { [int]$_ }) -join ',' | Should Be '300,301'
+
+        # 3) 增量计算只认树内进程：日常浏览狂跑也不会被判成 Gemini 活跃
+        $prev = @{ 0 = @{ '100' = 1000.0; '101' = 500.0; '102' = 250.0 }; 1 = @{ '300' = 700.0; '301' = 600.0 } }
+        $cur = Get-TaskWatcherCpuSnapshots -SlotProcessNames $names -SlotAnchorPids @(100, 300, 0, 0) -ProcessTable @(
+            [PSCustomObject]@{ Pid = 100; Name = 'msedge'; ParentPid = 1;   CpuMs = 1100 },
+            [PSCustomObject]@{ Pid = 101; Name = 'msedge'; ParentPid = 100; CpuMs = 700 },
+            [PSCustomObject]@{ Pid = 102; Name = 'msedge'; ParentPid = 101; CpuMs = 900 },
+            [PSCustomObject]@{ Pid = 200; Name = 'msedge'; ParentPid = 1;   CpuMs = 60000 },
+            [PSCustomObject]@{ Pid = 201; Name = 'msedge'; ParentPid = 200; CpuMs = 50000 },
+            [PSCustomObject]@{ Pid = 300; Name = 'DeepSeek Harness'; ParentPid = 1; CpuMs = 800 },
+            [PSCustomObject]@{ Pid = 301; Name = 'node'; ParentPid = 300; CpuMs = 700 }
+        )
+        (Measure-TaskWatcherCpuDelta -Current $cur[0] -Previous $prev[0]) | Should Be 950
+        (Measure-TaskWatcherCpuDelta -Current $cur[1] -Previous $prev[1]) | Should Be 200
+
+        # 4) anchor 决策：gemini 只在隔离开启后按进程树采样，其它工具天然独占
+        $resolver = { param($h)
+            if ([IntPtr]$h -eq [IntPtr]11) { return 100 }
+            if ([IntPtr]$h -eq [IntPtr]22) { return 300 }
+            return 0
+        }
+        $hwnds = @([IntPtr]11, [IntPtr]22, [IntPtr]::Zero, [IntPtr]::Zero)
+        $toolIds = @('gemini', 'dsh', 'workbuddy', 'antigravity')
+        # 门控 1 之后，锚点解析先看「窗口是否真的活着」；假句柄要显式注入存活判定才是有效窗口
+        $aliveFake = { param($h) return $true }
+
+        $anchorsOff = Resolve-TaskWatcherSlotAnchors -ToolIds $toolIds -SlotHwnds $hwnds -GeminiIsolated $false -WindowPidResolver $resolver -WindowAliveResolver $aliveFake
+        ($anchorsOff -join ',') | Should Be '0,300,0,0'
+
+        $anchorsOn = Resolve-TaskWatcherSlotAnchors -ToolIds $toolIds -SlotHwnds $hwnds -GeminiIsolated $true -WindowPidResolver $resolver -WindowAliveResolver $aliveFake
+        ($anchorsOn -join ',') | Should Be '100,300,0,0'
+
+        # 窗口已死（IsWindow=false）时，即使是独占工具也不给锚点 -> 由门控 1 直接跳过采样
+        $aliveNone = { param($h) return $false }
+        $anchorsDead = Resolve-TaskWatcherSlotAnchors -ToolIds $toolIds -SlotHwnds $hwnds -GeminiIsolated $true -WindowPidResolver $resolver -WindowAliveResolver $aliveNone
+        ($anchorsDead -join ',') | Should Be '0,0,0,0'
+
+        # 5) 巡检日志：采样范围只在变化时记一次；无活窗口 -> 明确记 none（不再假装按名字采样）
+        $logLines = New-Object System.Collections.ArrayList
+        $logger = { param($m) [void]$logLines.Add([string]$m) }
+        $state = New-TaskWatcherState
+        $null = Invoke-TaskWatcherPatrol -State $state -SlotProcessNames $names -ProcessTable $table -Log $logger -NowUtc ([DateTime]::UtcNow)
+        $null = Invoke-TaskWatcherPatrol -State $state -SlotProcessNames $names -ProcessTable $table -Log $logger -NowUtc ([DateTime]::UtcNow.AddSeconds(3))
+        (@($logLines | Where-Object { $_ -match 'anchor scope' }).Count) | Should Be 1
+        ((@($logLines | Where-Object { $_ -match 'anchor scope' })[0]) -match 'none \(no live window') | Should Be $true
+    }
+
+    It 'keeps the clipboard guard for Alt+Shift+1~4 and never sends Enter' {
+        . (Join-Path $srcDir 'SlotPasteFlow.ps1')
+        . (Join-Path $srcDir 'ConfigManager.ps1')
+
+        # 剪贴板空值保护：空 / 纯空白一律不执行（只提示）
+        $empty = New-SlotPastePlan -SlotIndex 0 -ClipboardText ''
+        ([bool]$empty.Allowed) | Should Be $false
+        ([string]$empty.Reason) | Should Be 'ClipboardEmpty'
+
+        $blank = New-SlotPastePlan -SlotIndex 2 -ClipboardText ("   " + [Environment]::NewLine + "  ")
+        ([bool]$blank.Allowed) | Should Be $false
+        ([string]$blank.Reason) | Should Be 'ClipboardEmpty'
+
+        $nullCase = New-SlotPastePlan -SlotIndex 1 -ClipboardText $null
+        ([bool]$nullCase.Allowed) | Should Be $false
+
+        # 有文本：只发 Ctrl+V，延时 120ms，绝不自动回车
+        $ok = New-SlotPastePlan -SlotIndex 3 -ClipboardText 'hello 世界'
+        ([bool]$ok.Allowed) | Should Be $true
+        ([string]$ok.Reason) | Should Be 'Ok'
+        ([int]$ok.DelayMs) | Should Be 120
+        ([string]$ok.Keys) | Should Be 'Ctrl+V'
+        ([string]$ok.SendKeys) | Should Be '^v'
+        ([bool]$ok.PressEnter) | Should Be $false
+        ([int]$ok.TextLength) | Should Be ('hello 世界').Length
+        ([int]$ok.SlotIndex) | Should Be 3
+
+        # 热键注册清单：默认 4 个；总开关关闭 -> 全关；单槽置空 -> 只关该槽
+        $def = New-DefaultWorkbenchConfig
+        $defaultRegs = @(Get-SlotPasteRegistrations -Config $def)
+        ($defaultRegs.Count) | Should Be 4
+        (@($defaultRegs | Where-Object { [bool]$_.Enabled }).Count) | Should Be 4
+        ([string]$defaultRegs[0].Hotkey) | Should Be 'Alt+Shift+1'
+        ([string]$defaultRegs[3].Hotkey) | Should Be 'Alt+Shift+4'
+
+        $disabled = New-DefaultWorkbenchConfig
+        $disabled.EnableSlotPasteHotkeys = $false
+        (@(@(Get-SlotPasteRegistrations -Config $disabled) | Where-Object { [bool]$_.Enabled }).Count) | Should Be 0
+
+        $partial = New-DefaultWorkbenchConfig
+        $partial.SlotPasteHotkeys = @('Alt+Shift+1', '', 'Alt+Shift+3', 'Alt+Shift+4')
+        $partialRegs = @(Get-SlotPasteRegistrations -Config $partial)
+        ([bool]$partialRegs[1].Enabled) | Should Be $false
+        ([bool]$partialRegs[0].Enabled) | Should Be $true
+        (@($partialRegs | Where-Object { [bool]$_.Enabled }).Count) | Should Be 3
+    }
+
+    It 'wires the paste hotkeys, the isolation toggle, and tree-based sampling into the UI sources' {
+        $uiText = [System.IO.File]::ReadAllText((Join-Path $srcDir 'MasterTopBarUI.ps1'), [System.Text.Encoding]::UTF8)
+        $settingsText = [System.IO.File]::ReadAllText((Join-Path $srcDir 'SettingsWindow.ps1'), [System.Text.Encoding]::UTF8)
+        $taskText = [System.IO.File]::ReadAllText((Join-Path $srcDir 'TaskWatcher.ps1'), [System.Text.Encoding]::UTF8)
+
+        # Alt+Shift+1~4：独立 id 段 + 注册 + 分发 + 退出解绑
+        $uiText.Contains('PasteHotkeyIds      = @(9020, 9021, 9022, 9023)') | Should Be $true
+        $uiText.Contains('Get-SlotPasteRegistrations -Config $state.Config') | Should Be $true
+        $uiText.Contains("[HotkeyReg] paste slot=") | Should Be $true
+        $uiText.Contains('& $hookPasteSlot $pasteIdx') | Should Be $true
+        $uiText.Contains('$st.PasteTimer.Stop()') | Should Be $true
+        $uiText.Contains('UnregisterHotKey($st.HwndSource.Handle, [int]$phId)') | Should Be $true
+
+        # 剪贴板空值保护 + 只粘贴不回车
+        $uiText.Contains('New-SlotPastePlan') | Should Be $true
+        $uiText.Contains("'剪贴板为空'") | Should Be $true
+        $uiText.Contains('[System.Windows.Forms.SendKeys]::SendWait') | Should Be $true
+        ($uiText -match '\{ENTER\}') | Should Be $false
+        ($uiText -match '(?i)SendKeys\]::SendWait\(.{0,6}\{ENTER\}') | Should Be $false
+
+        # 采样接线：巡检把槽位句柄传下去，TaskWatcher 走窗口 PID + 进程树
+        $uiText.Contains('-SlotHwnds @($state.SlotHwnds)') | Should Be $true
+        $taskText.Contains('function Resolve-TaskWatcherSlotAnchors') | Should Be $true
+        $taskText.Contains('function Get-TaskWatcherProcessSubtreePids') | Should Be $true
+        $taskText.Contains('[Workbench.Native.Win32Api]::GetWindowProcessId($handle)') | Should Be $true
+        $taskText.Contains('-SlotAnchorPids $anchors') | Should Be $true
+        $taskText.Contains('GeminiIsolatedProfile') | Should Be $true
+
+        # 设置页：独立隔离开关 + 说明文案
+        $settingsText.Contains("Field = 'GeminiIsolatedProfile'") | Should Be $true
+        $settingsText.Contains('Gemini 独立浏览器隔离') | Should Be $true
+        $settingsText.Contains('开启后 Gemini 使用独立 Edge 进程，彻底避免日常看网页触发误报（首次开启需重新登录一次 Google）。') | Should Be $true
+    }
+}
+Describe 'TaskWatcher false-positive gates (无窗口 / 无锚点 / 进程消失 的 Done 误报门控)' {
+    It 'keeps an offline Gemini slot Idle even when background msedge spikes and falls back' {
+        . (Join-Path $srcDir 'ConfigManager.ps1')
+        . (Join-Path $srcDir 'LayoutEngine.ps1')
+        . (Join-Path $srcDir 'WindowMatcher.ps1')
+        . (Join-Path $srcDir 'TaskWatcher.ps1')
+
+        $cfg = New-DefaultWorkbenchConfig
+        $cfg.GeminiIsolatedProfile = $false
+        $names = @('Antigravity', 'msedge', 'DeepSeek Harness', 'WorkBuddy')
+
+        # 日常 Edge 浏览：持续高负载后再回落（这正是真机误报的 CPU 形状）
+        $t0 = [datetime]::UtcNow
+        function New-EdgeTable([double]$baseMs) {
+            return @(
+                [PSCustomObject]@{ Pid = 5860; Name = 'msedge'; ParentPid = 1;    CpuMs = $baseMs },
+                [PSCustomObject]@{ Pid = 1000; Name = 'msedge'; ParentPid = 5860; CpuMs = $baseMs + 5000 },
+                [PSCustomObject]@{ Pid = 17068; Name = 'msedge'; ParentPid = 5860; CpuMs = $baseMs }
+            )
+        }
+
+        $logLines = New-Object System.Collections.ArrayList
+        $logger = { param($m) [void]$logLines.Add([string]$m) }
+        $state = New-TaskWatcherState -ToolIds @('antigravity', 'gemini', 'dsh', 'workbuddy')
+
+        # Gemini 槽位：SlotOffline=$true、hwnd=0（真机「没开 Gemini」的情形）
+        $hwnds = @([IntPtr]::Zero, [IntPtr]::Zero, [IntPtr]::Zero, [IntPtr]::Zero)
+        $offline = @($false, $true, $false, $false)
+        $aliveResolver = { param($h) return $false }
+
+        $events = @()
+        # 1) 基线
+        $events += @(Invoke-TaskWatcherPatrol -State $state -Config $cfg -SlotProcessNames $names -SlotHwnds $hwnds -SlotOffline $offline `
+                -WindowAliveResolver $aliveResolver -ProcessTable (New-EdgeTable 1000) -Log $logger `
+                -NowUtc $t0 -BusyMinSeconds 2 -IdleConfirmSeconds 1)
+        # 2)(3) 高负载持续 6 秒（若采样误入，会进入 Busy）
+        $events += @(Invoke-TaskWatcherPatrol -State $state -Config $cfg -SlotProcessNames $names -SlotHwnds $hwnds -SlotOffline $offline `
+                -WindowAliveResolver $aliveResolver -ProcessTable (New-EdgeTable 4000) -Log $logger `
+                -NowUtc $t0.AddSeconds(3) -BusyMinSeconds 2 -IdleConfirmSeconds 1)
+        $events += @(Invoke-TaskWatcherPatrol -State $state -Config $cfg -SlotProcessNames $names -SlotHwnds $hwnds -SlotOffline $offline `
+                -WindowAliveResolver $aliveResolver -ProcessTable (New-EdgeTable 10000) -Log $logger `
+                -NowUtc $t0.AddSeconds(6) -BusyMinSeconds 2 -IdleConfirmSeconds 1)
+        # 4) CPU 回落（旧逻辑就在这里判 Done 并推微信）
+        $events += @(Invoke-TaskWatcherPatrol -State $state -Config $cfg -SlotProcessNames $names -SlotHwnds $hwnds -SlotOffline $offline `
+                -WindowAliveResolver $aliveResolver -ProcessTable (New-EdgeTable 10000) -Log $logger `
+                -NowUtc $t0.AddSeconds(9) -BusyMinSeconds 2 -IdleConfirmSeconds 1)
+
+        ($events.Count) | Should Be 0
+        $gem = $state.Slots[1]
+        ([string]$gem.Phase) | Should Be 'Idle'
+        ([int]$gem.CompletionCount) | Should Be 0
+        ([double]$gem.CpuPercent) | Should Be 0
+        ([bool]$gem.HasUnreadDone) | Should Be $false
+
+        # 其它槽位也没窗口（hwnd=0）-> 全槽 none，日志明确写 none，不假装按名字采样
+        (@($logLines | Where-Object { $_ -match 'anchor scope -> none' }).Count) | Should Be 1
+
+        # 对照实验：若放开名字聚合（旧行为），同样进程表会算出非零 CPU —— 证明门控确实在起作用
+        $control = Get-TaskWatcherCpuSnapshots -SlotProcessNames $names -SlotModes @('none', 'name', 'none', 'none') -ProcessTable (New-EdgeTable 10000)
+        (@($control[1].Keys).Count) | Should Be 3
+    }
+
+    It 'never falls back to aggregating every msedge when isolation is on but the anchor pid is missing' {
+        . (Join-Path $srcDir 'ConfigManager.ps1')
+        . (Join-Path $srcDir 'LayoutEngine.ps1')
+        . (Join-Path $srcDir 'WindowMatcher.ps1')
+        . (Join-Path $srcDir 'TaskWatcher.ps1')
+
+        $names = @('Antigravity', 'msedge', 'DeepSeek Harness', 'WorkBuddy')
+        $table = @(
+            [PSCustomObject]@{ Pid = 5860; Name = 'msedge'; ParentPid = 1;    CpuMs = 10000 },
+            [PSCustomObject]@{ Pid = 1000; Name = 'msedge'; ParentPid = 5860; CpuMs = 15000 }
+        )
+
+        # 1) 采样层：none 模式的槽位桶必须为空（不回退名字聚合）
+        $snap = Get-TaskWatcherCpuSnapshots -SlotProcessNames $names -SlotModes @('none', 'none', 'none', 'none') -ProcessTable $table
+        (@($snap[1].Keys).Count) | Should Be 0
+
+        # 2) 决策层：隔离态 + 窗口活着但拿不到锚点 PID -> Mode=none（isolated-anchor-missing）
+        $hwndAlive = @([IntPtr]11, [IntPtr]22, [IntPtr]::Zero, [IntPtr]::Zero)
+        $toolIds = @('antigravity', 'gemini', 'dsh', 'workbuddy')
+        $aliveAll = { param($h) return $true }
+        $pidZero = { param($h)
+            if ([IntPtr]$h -eq [IntPtr]11) { return 300 }
+            return 0
+        }
+        $scopes = @(Resolve-TaskWatcherSlotScopes -ToolIds $toolIds -SlotHwnds $hwndAlive -SlotOffline @($false, $false, $false, $false) `
+                -GeminiIsolated $true -WindowAliveResolver $aliveAll -WindowPidResolver $pidZero)
+        ([string]$scopes[1].Mode) | Should Be 'none'
+        ([string]$scopes[1].Reason) | Should Be 'isolated-anchor-missing'
+        ([string]$scopes[0].Mode) | Should Be 'tree'
+
+        # 对照：共享模式 + 窗口活着 -> 才允许 name
+        $scopesShared = @(Resolve-TaskWatcherSlotScopes -ToolIds $toolIds -SlotHwnds $hwndAlive -SlotOffline @($false, $false, $false, $false) `
+                -GeminiIsolated $false -WindowAliveResolver $aliveAll -WindowPidResolver $pidZero)
+        ([string]$scopesShared[1].Mode) | Should Be 'name'
+
+        # 3) 巡检层：隔离态无锚点时该槽位 CPU 恒为 0，绝不因为后台 msedge 高负载而进入 Busy
+        $cfg = New-DefaultWorkbenchConfig
+        $cfg.GeminiIsolatedProfile = $true
+        $state = New-TaskWatcherState -ToolIds $toolIds
+        $t0 = [datetime]::UtcNow
+        $null = Invoke-TaskWatcherPatrol -State $state -Config $cfg -SlotProcessNames $names -SlotHwnds $hwndAlive -SlotOffline @($false, $false, $false, $false) `
+            -WindowAliveResolver $aliveAll -WindowPidResolver $pidZero -ProcessTable $table -NowUtc $t0 -BusyMinSeconds 2 -IdleConfirmSeconds 1
+        $null = Invoke-TaskWatcherPatrol -State $state -Config $cfg -SlotProcessNames $names -SlotHwnds $hwndAlive -SlotOffline @($false, $false, $false, $false) `
+            -WindowAliveResolver $aliveAll -WindowPidResolver $pidZero -ProcessTable @(
+                [PSCustomObject]@{ Pid = 5860; Name = 'msedge'; ParentPid = 1;    CpuMs = 90000 },
+                [PSCustomObject]@{ Pid = 1000; Name = 'msedge'; ParentPid = 5860; CpuMs = 95000 }
+            ) -NowUtc $t0.AddSeconds(3) -BusyMinSeconds 2 -IdleConfirmSeconds 1
+
+        ([double]$state.Slots[1].CpuPercent) | Should Be 0
+        ([string]$state.Slots[1].Phase) | Should Be 'Idle'
+    }
+
+    It 'resets a Busy slot to Idle when its window disappears and never reports completion' {
+        . (Join-Path $srcDir 'ConfigManager.ps1')
+        . (Join-Path $srcDir 'LayoutEngine.ps1')
+        . (Join-Path $srcDir 'WindowMatcher.ps1')
+        . (Join-Path $srcDir 'TaskWatcher.ps1')
+
+        $cfg = New-DefaultWorkbenchConfig
+        $names = @('Antigravity', 'msedge', 'DeepSeek Harness', 'WorkBuddy')
+        $state = New-TaskWatcherState -ToolIds @('antigravity', 'gemini', 'dsh', 'workbuddy')
+        $t0 = [datetime]::UtcNow
+
+        # 先让它真的跑成 Busy（窗口活着、按名字聚合、有持续负载）
+        $liveHwnds = @([IntPtr]::Zero, [IntPtr]22, [IntPtr]::Zero, [IntPtr]::Zero)
+        $alive = { param($h) return $true }
+        $pidResolver = { param($h) return 5860 }
+        $null = Invoke-TaskWatcherPatrol -State $state -Config $cfg -SlotProcessNames $names -SlotHwnds $liveHwnds -SlotOffline @($false, $false, $false, $false) `
+            -WindowAliveResolver $alive -WindowPidResolver $pidResolver -ProcessTable @(
+                [PSCustomObject]@{ Pid = 5860; Name = 'msedge'; ParentPid = 1; CpuMs = 1000 }
+            ) -NowUtc $t0 -BusyMinSeconds 2 -IdleConfirmSeconds 1
+        $null = Invoke-TaskWatcherPatrol -State $state -Config $cfg -SlotProcessNames $names -SlotHwnds $liveHwnds -SlotOffline @($false, $false, $false, $false) `
+            -WindowAliveResolver $alive -WindowPidResolver $pidResolver -ProcessTable @(
+                [PSCustomObject]@{ Pid = 5860; Name = 'msedge'; ParentPid = 1; CpuMs = 4000 }
+            ) -NowUtc $t0.AddSeconds(3) -BusyMinSeconds 2 -IdleConfirmSeconds 1
+        $null = Invoke-TaskWatcherPatrol -State $state -Config $cfg -SlotProcessNames $names -SlotHwnds $liveHwnds -SlotOffline @($false, $false, $false, $false) `
+            -WindowAliveResolver $alive -WindowPidResolver $pidResolver -ProcessTable @(
+                [PSCustomObject]@{ Pid = 5860; Name = 'msedge'; ParentPid = 1; CpuMs = 9000 }
+            ) -NowUtc $t0.AddSeconds(6) -BusyMinSeconds 2 -IdleConfirmSeconds 1
+        ([string]$state.Slots[1].Phase) | Should Be 'Busy'
+
+        # 窗口被关掉（hwnd 失效 + SlotOffline=true）：必须直接归零 Idle，且不产出完成事件
+        $logLines = New-Object System.Collections.ArrayList
+        $logger = { param($m) [void]$logLines.Add([string]$m) }
+        $deadHwnds = @([IntPtr]::Zero, [IntPtr]22, [IntPtr]::Zero, [IntPtr]::Zero)
+        $deadAlive = { param($h) return $false }
+        $events = @(Invoke-TaskWatcherPatrol -State $state -Config $cfg -SlotProcessNames $names -SlotHwnds $deadHwnds -SlotOffline @($false, $true, $false, $false) `
+                -WindowAliveResolver $deadAlive -WindowPidResolver $pidResolver -ProcessTable @(
+                    [PSCustomObject]@{ Pid = 5860; Name = 'msedge'; ParentPid = 1; CpuMs = 9000 }
+                ) -NowUtc $t0.AddSeconds(9) -BusyMinSeconds 2 -IdleConfirmSeconds 1 -Log $logger)
+
+        ($events.Count) | Should Be 0
+        ([string]$state.Slots[1].Phase) | Should Be 'Idle'
+        ([int]$state.Slots[1].CompletionCount) | Should Be 0
+        ([bool]$state.Slots[1].HasUnreadDone) | Should Be $false
+        (@($logLines | Where-Object { $_ -match '\[TaskWatcher\] slot=1 reset \(window/process gone\)' }).Count) | Should BeGreaterThan 0
+    }
+    It 'does not claim a normal browsing tab as the Gemini app window' {
+        . (Join-Path $srcDir 'WindowMatcher.ps1')
+
+        # 真机形态：普通 Edge 标签页标题是「<页面标题> - Google Gemini」，PWA 应用窗口标题就是「Google Gemini」
+        $tabOnly = @(
+            [PSCustomObject]@{ Hwnd = [IntPtr]200; ProcessName = 'msedge'; Title = '工作台维护 - Google Gemini'; ClassName = 'Chrome_WidgetWin_1'; HasBrowserTabBar = $false }
+        )
+        (Select-GeminiAppWindow -Windows $tabOnly) | Should BeNullOrEmpty
+
+        $mixed = @(
+            [PSCustomObject]@{ Hwnd = [IntPtr]200; ProcessName = 'msedge'; Title = '工作台维护 - Google Gemini'; ClassName = 'Chrome_WidgetWin_1'; HasBrowserTabBar = $false },
+            [PSCustomObject]@{ Hwnd = [IntPtr]104; ProcessName = 'msedge'; Title = 'Google Gemini'; ClassName = 'Chrome_WidgetWin_1'; HasBrowserTabBar = $false }
+        )
+        (Select-GeminiAppWindow -Windows $mixed).Hwnd | Should Be ([IntPtr]104)
+
+        # 更长的站点标题同样不该被认领（含 en dash / em dash 变体）
+        $dashes = @(
+            [PSCustomObject]@{ Hwnd = [IntPtr]201; ProcessName = 'msedge'; Title = 'Deep research - Google Gemini'; ClassName = 'Chrome_WidgetWin_1'; HasBrowserTabBar = $false },
+            [PSCustomObject]@{ Hwnd = [IntPtr]202; ProcessName = 'msedge'; Title = 'Chat – Google Gemini'; ClassName = 'Chrome_WidgetWin_1'; HasBrowserTabBar = $false }
+        )
+        (Select-GeminiAppWindow -Windows $dashes) | Should BeNullOrEmpty
+    }
+    It 'keeps the patrol alive when it samples the real process table (no injected table)' {
+        . (Join-Path $srcDir 'ConfigManager.ps1')
+        . (Join-Path $srcDir 'LayoutEngine.ps1')
+        . (Join-Path $srcDir 'WindowMatcher.ps1')
+        . (Join-Path $srcDir 'TaskWatcher.ps1')
+
+        # 回归：tree 模式 + 未注入 ProcessTable 时，曾因 @($null) 取 .Pid 抛 PropertyNotFound，
+        # 巡检整条链路被心跳的 try/catch 静默吞掉（表现为任务提醒完全失效、日志里再无 TaskWatcher 行）。
+        $cfg = New-DefaultWorkbenchConfig
+        $cfg.GeminiIsolatedProfile = $true   # 隔离态 -> gemini 走 tree 模式，必须拿到锚点
+        $state = New-TaskWatcherState -ToolIds @('antigravity', 'gemini', 'dsh', 'workbuddy')
+        $t0 = [datetime]::UtcNow
+        $hwnds = @([IntPtr]::Zero, [IntPtr]22, [IntPtr]::Zero, [IntPtr]::Zero)
+        $alive = { param($h) return $true }
+        $pidResolver = { param($h) return $PID }   # 锚点指向真实存在的进程
+
+        $threw = $false
+        try {
+            $ev = @(Invoke-TaskWatcherPatrol -State $state -Config $cfg -SlotProcessNames @('', 'msedge', '', '') `
+                    -SlotHwnds $hwnds -SlotOffline @($true, $false, $true, $true) -WindowAliveResolver $alive -WindowPidResolver $pidResolver `
+                    -NowUtc $t0 -BusyMinSeconds 2 -IdleConfirmSeconds 1)
+            $ev2 = @(Invoke-TaskWatcherPatrol -State $state -Config $cfg -SlotProcessNames @('', 'msedge', '', '') `
+                    -SlotHwnds $hwnds -SlotOffline @($true, $false, $true, $true) -WindowAliveResolver $alive -WindowPidResolver $pidResolver `
+                    -NowUtc $t0.AddSeconds(3) -BusyMinSeconds 2 -IdleConfirmSeconds 1)
+        } catch {
+            $threw = $true
+            throw ("patrol threw: " + $_.Exception.Message)
+        }
+        $threw | Should Be $false
+        ([double]$state.Slots[1].CpuPercent -ge 0) | Should Be $true
+        (@('Idle', 'Busy') -contains [string]$state.Slots[1].Phase) | Should Be $true
+    }
+}
+
+Describe 'Isolated Gemini claim & noise-window hiding (隔离态认领 / 后台黑框隐藏)' {
+    It 'claims an isolated Gemini window whose title turned into a conversation name, while keeping daily Edge tabs excluded' {
+        . (Join-Path $srcDir 'WindowMatcher.ps1')
+
+        $isolatedCmd = 'msedge.exe --app=https://gemini.google.com --user-data-dir="C:\Users\x\AppData\Local\WorkbenchData\edge-gemini-profile"'
+        $isolatedWin = [PSCustomObject]@{
+            Hwnd = [IntPtr]901; Pid = 100; ProcessName = 'msedge'; Title = '工作台维护 - Google Gemini'
+            ClassName = 'Chrome_WidgetWin_1'; HasBrowserTabBar = $false; CommandLine = $isolatedCmd
+        }
+        $dailyTab = [PSCustomObject]@{
+            Hwnd = [IntPtr]902; Pid = 200; ProcessName = 'msedge'; Title = '工作台维护 - Google Gemini'
+            ClassName = 'Chrome_WidgetWin_1'; HasBrowserTabBar = $false; CommandLine = 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe'
+        }
+
+        # 隔离实例：进对话后标题变成「对话名 - Google Gemini」也必须认领
+        (Test-GeminiIsolatedWindow -Win $isolatedWin) | Should Be $true
+        (Select-GeminiAppWindow -Windows @($isolatedWin)).Hwnd | Should Be ([IntPtr]901)
+
+        # 日常 Edge 的同名标签页：没有独立目录 -> 仍按原规则排除（防误报回退）
+        (Test-GeminiIsolatedWindow -Win $dailyTab) | Should Be $false
+        (Select-GeminiAppWindow -Windows @($dailyTab)) | Should BeNullOrEmpty
+
+        # 混合时优先隔离实例
+        (Select-GeminiAppWindow -Windows @($dailyTab, $isolatedWin)).Hwnd | Should Be ([IntPtr]901)
+
+        # 控制台窗口即使命令行命中也不得被当成 Gemini 窗口
+        $consoleWin = [PSCustomObject]@{
+            Hwnd = [IntPtr]903; Pid = 300; ProcessName = 'msedge'; Title = 'Google Gemini'
+            ClassName = 'ConsoleWindowClass'; HasBrowserTabBar = $false; CommandLine = $isolatedCmd
+        }
+        (Select-GeminiAppWindow -Windows @($consoleWin)) | Should BeNullOrEmpty
+    }
+
+    It 'closes only the isolated edge-gemini-profile tree and never kills daily msedge' {
+        . (Join-Path $srcDir 'ConfigManager.ps1')
+        . (Join-Path $srcDir 'LayoutEngine.ps1')
+        . (Join-Path $srcDir 'WindowController.ps1')
+
+        # 进程表模拟：100/101 是隔离实例根 + 渲染子进程；200/201 是日常 Edge
+        $table = @(
+            [PSCustomObject]@{ Pid = 100; ParentPid = 1;   Name = 'msedge'; CommandLine = 'msedge.exe --app=https://gemini.google.com --user-data-dir="C:\Users\x\AppData\Local\WorkbenchData\edge-gemini-profile"' },
+            [PSCustomObject]@{ Pid = 101; ParentPid = 100; Name = 'msedge'; CommandLine = 'msedge.exe --type=renderer --user-data-dir="C:\Users\x\AppData\Local\WorkbenchData\edge-gemini-profile"' },
+            [PSCustomObject]@{ Pid = 200; ParentPid = 1;   Name = 'msedge'; CommandLine = 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe --app=https://gemini.google.com' },
+            [PSCustomObject]@{ Pid = 201; ParentPid = 200; Name = 'msedge'; CommandLine = 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe --type=renderer' }
+        )
+
+        $ids = @(Get-IsolatedGeminiProcessIds -ProcessTable $table)
+        ($ids -join ',') | Should Be '100,101'
+        (@($ids | Where-Object { $_ -eq 200 -or $_ -eq 201 }).Count) | Should Be 0
+
+        $killed = New-Object System.Collections.ArrayList
+        $logLines = New-Object System.Collections.ArrayList
+        $logger = { param($m) [void]$logLines.Add([string]$m) }.GetNewClosure()
+        $killAction = { param($procId) [void]$killed.Add([int]$procId); return $true }.GetNewClosure()
+
+        $result = @(Stop-IsolatedGeminiProcesses -ProcessTable $table -KillAction $killAction -Log $logger -Reason 'exit')
+        ($result -join ',') | Should Be '100,101'
+        (@($killed) -join ',') | Should Be '100,101'
+        (@($killed | Where-Object { $_ -ge 200 }).Count) | Should Be 0
+        (@($logLines | Where-Object { $_ -match '\[IsolatedGemini\] reason=exit killed=2' }).Count) | Should Be 1
+
+        # 共享浏览器策略不变：通用强制关闭仍把 gemini 视为「不可裸杀进程名」
+        $cfg = New-DefaultWorkbenchConfig
+        (Test-CanForceCloseTool -ToolId 'gemini' -ToolConfig $cfg.Tools.gemini) | Should Be $false
+        # 隔离开关解析
+        (Test-GeminiIsolatedEnabled -Config $cfg) | Should Be $false
+        $cfgOn = New-DefaultWorkbenchConfig
+        $cfgOn.GeminiIsolatedProfile = $true
+        (Test-GeminiIsolatedEnabled -Config $cfgOn) | Should Be $true
+    }
+
+    It 'hides only dsh-market-index console windows, once per hwnd, without touching any process' {
+        . (Join-Path $srcDir 'ConfigManager.ps1')
+        . (Join-Path $srcDir 'LayoutEngine.ps1')
+        . (Join-Path $srcDir 'WindowController.ps1')
+
+        $windows = @(
+            [PSCustomObject]@{ Hwnd = [IntPtr]11; Pid = 1; ProcessName = 'powershell';       ClassName = 'ConsoleWindowClass';              Title = 'dsh-market-index :: building 42%' },
+            [PSCustomObject]@{ Hwnd = [IntPtr]12; Pid = 2; ProcessName = 'powershell';       ClassName = 'ConsoleWindowClass';              Title = 'Windows PowerShell' },
+            [PSCustomObject]@{ Hwnd = [IntPtr]13; Pid = 3; ProcessName = 'DeepSeek Harness'; ClassName = 'Chrome_WidgetWin_1';              Title = 'dsh-market-index 面板' },
+            [PSCustomObject]@{ Hwnd = [IntPtr]14; Pid = 4; ProcessName = 'WindowsTerminal';  ClassName = 'CASCADIA_HOSTING_WINDOW_CLASS';   Title = 'dsh-market-index (WSL)' }
+        )
+
+        $matched = @(Get-NoiseWindowMatches -Windows $windows -NoiseTitles @('dsh-market-index'))
+        $matchedHwnds = ($matched | ForEach-Object { [string]$_.Hwnd }) -join ','
+        $matchedHwnds | Should Be '11,14'
+
+        # 普通 PowerShell/CMD 终端、DSH 主窗口绝不命中
+        (@($matched | Where-Object { $_.Pid -eq 2 -or $_.Pid -eq 3 }).Count) | Should Be 0
+
+        # 空规则 = 关闭该功能
+        (@(Get-NoiseWindowMatches -Windows $windows -NoiseTitles @()).Count) | Should Be 0
+
+        $hid = New-Object System.Collections.ArrayList
+        $logLines = New-Object System.Collections.ArrayList
+        $state = @{ HiddenNoiseHwnds = @{} }
+        $hideAction = { param($h) [void]$hid.Add([string]$h); return $true }.GetNewClosure()
+        $logger = { param($m) [void]$logLines.Add([string]$m) }
+
+        $first = Hide-NoiseWindows -Windows $windows -Config (New-DefaultWorkbenchConfig) -State $state -HideAction $hideAction -Log $logger
+        ([int]$first) | Should Be 2
+        (($hid | ForEach-Object { $_ }) -join ',') | Should Be '11,14'
+        (@($logLines | Where-Object { $_ -match '\[NoiseHide\] hidden hwnd=' }).Count) | Should Be 2
+        ((@($logLines | Where-Object { $_ -match 'hidden hwnd=11' })[0]) -match 'dsh-market-index') | Should Be $true
+
+        # 同一 hwnd 只隐藏/记录一次，不刷屏
+        $second = Hide-NoiseWindows -Windows $windows -Config (New-DefaultWorkbenchConfig) -State $state -HideAction $hideAction -Log $logger
+        ([int]$second) | Should Be 0
+        (@($logLines | Where-Object { $_ -match '\[NoiseHide\]' }).Count) | Should Be 2
+        ([int]$state.HiddenNoiseHwnds.Count) | Should Be 2
+
+        # 配置可覆盖/清空
+        $cfg = New-DefaultWorkbenchConfig
+        ($cfg.AutoHideNoiseWindowTitles -join ',') | Should Be 'dsh-market-index'
+        $custom = Merge-WorkbenchConfig -Raw ([PSCustomObject]@{ AutoHideNoiseWindowTitles = @('  dsh-market-index  ', '', 'another-noise') })
+        ($custom.AutoHideNoiseWindowTitles -join '|') | Should Be 'dsh-market-index|another-noise'
+        $off = Merge-WorkbenchConfig -Raw ([PSCustomObject]@{ AutoHideNoiseWindowTitles = @() })
+        (@($off.AutoHideNoiseWindowTitles).Count) | Should Be 0
+
+        # 只隐藏、绝不结束进程：源码里该路径不得出现 Stop-Process
+        $wc = [System.IO.File]::ReadAllText((Join-Path $srcDir 'WindowController.ps1'), [System.Text.Encoding]::UTF8)
+        $fnStart = $wc.IndexOf('function Hide-NoiseWindows')
+        $fnEnd = $wc.IndexOf('function Test-CanForceCloseTool')
+        ($fnStart -ge 0 -and $fnEnd -gt $fnStart) | Should Be $true
+        $fnBody = $wc.Substring($fnStart, $fnEnd - $fnStart)
+        ($fnBody -match 'Stop-Process') | Should Be $false
+    }
+}
+Describe 'Backdrop Z-order layering (底板防遮挡 / 启动显形)' {
+    It 'lowers an over-raised backdrop below the lowest visible slot and stays quiet afterwards' {
+        . (Join-Path $srcDir 'ConfigManager.ps1')
+        . (Join-Path $srcDir 'LayoutEngine.ps1')
+        . (Join-Path $srcDir 'WindowController.ps1')
+
+        # Z-order 模型：rank 越小越靠前；99=底板 一开始在最前（-1）-> 压住所有槽位
+        $rank = @{ 13 = 0; 12 = 1; 11 = 2; 99 = -1 }
+        $isAbove = {
+            param($a, $b)
+            $ra = $rank[[int]$a]; $rb = $rank[[int]$b]
+            if ($null -eq $ra -or $null -eq $rb) { return $false }
+            return ($ra -lt $rb)
+        }.GetNewClosure()
+        $alive = { param($h) return $true }
+        $iconic = { param($h) return $false }
+
+        $lowerCalls = New-Object System.Collections.ArrayList
+        $logLines = New-Object System.Collections.ArrayList
+        $logger = { param($m) [void]$logLines.Add([string]$m) }.GetNewClosure()
+        $lowerAction = {
+            param($bd, $ins)
+            [void]$lowerCalls.Add("$bd->$ins")
+            # 模拟真实下压：底板跑到最低槽位之后
+            $rank[[int]$bd] = $rank[[int]$ins] + 1
+            return $true
+        }.GetNewClosure()
+
+        $slots = @([IntPtr]11, [IntPtr]12, [IntPtr]13)
+        $res = Invoke-SlotZOrderFix -SlotHwnds $slots -BackdropHwnd ([IntPtr]99) -Log $logger -Reason 'align' `
+            -RestoreAction { param($h) return $false } -LowerAction $lowerAction `
+            -IsAliveResolver $alive -IsIconicResolver $iconic -IsAboveResolver $isAbove
+
+        ([bool]$res.Lowered) | Should Be $true
+        ([int]$res.Plan.VisibleHwnds.Count) | Should Be 3
+        ([string]$res.Plan.InsertAfter) | Should Be '11'
+        (($lowerCalls | ForEach-Object { $_ }) -join ',') | Should Be '99->11'
+        (@($logLines | Where-Object { $_ -match '\[ZOrderFix\] lowered backdrop below visible slots=3 insertAfter=11' }).Count) | Should Be 1
+
+        # 再跑一次：底板已在最低槽位之下 -> 不再动、不再记日志（严禁刷屏）
+        $res2 = Invoke-SlotZOrderFix -SlotHwnds $slots -BackdropHwnd ([IntPtr]99) -Log $logger -Reason 'post-settle' `
+            -RestoreAction { param($h) return $false } -LowerAction $lowerAction `
+            -IsAliveResolver $alive -IsIconicResolver $iconic -IsAboveResolver $isAbove
+        ([bool]$res2.Lowered) | Should Be $false
+        (@($lowerCalls).Count) | Should Be 1
+        (@($logLines | Where-Object { $_ -match '\[ZOrderFix\] lowered' }).Count) | Should Be 1
+    }
+
+    It 'restores iconic or hidden slot windows without activation before layering' {
+        . (Join-Path $srcDir 'ConfigManager.ps1')
+        . (Join-Path $srcDir 'LayoutEngine.ps1')
+        . (Join-Path $srcDir 'WindowController.ps1')
+
+        # 21 正常；22 最小化；23 隐藏（不可见未 cloak=false）；99 底板在所有槽位之下
+        $state = @{ 21 = @{ Alive = $true; Iconic = $false }; 22 = @{ Alive = $true; Iconic = $true }; 23 = @{ Alive = $false; Iconic = $false } }
+        $rank = @{ 21 = 0; 22 = 1; 23 = 2; 99 = 3 }
+        $alive = { param($h) return [bool]$state[[int]$h].Alive }.GetNewClosure()
+        $iconic = { param($h) return [bool]$state[[int]$h].Iconic }.GetNewClosure()
+        $isAbove = { param($a, $b) return ($rank[[int]$a] -lt $rank[[int]$b]) }.GetNewClosure()
+
+        $restored = New-Object System.Collections.ArrayList
+        $restoreAction = {
+            param($h)
+            [void]$restored.Add([int]$h)
+            $state[[int]$h].Alive = $true
+            $state[[int]$h].Iconic = $false
+            $rank[[int]$h] = -2   # 显形后会被提到最前
+            return $true
+        }.GetNewClosure()
+        $logLines = New-Object System.Collections.ArrayList
+        $logger = { param($m) [void]$logLines.Add([string]$m) }.GetNewClosure()
+
+        $res = Invoke-SlotZOrderFix -SlotHwnds @([IntPtr]21, [IntPtr]22, [IntPtr]23) -BackdropHwnd ([IntPtr]99) -Log $logger -Reason 'align' `
+            -RestoreAction $restoreAction -LowerAction { param($bd, $ins) return $true } `
+            -IsAliveResolver $alive -IsIconicResolver $iconic -IsAboveResolver $isAbove
+
+        ([int]$res.Restored) | Should Be 2
+        (($restored | ForEach-Object { $_ }) -join ',') | Should Be '22,23'
+        (@($logLines | Where-Object { $_ -match '\[ZOrderFix\] restored 2 hidden/minimized slot\(s\) reason=align' }).Count) | Should Be 1
+        ([int]$res.Plan.VisibleHwnds.Count) | Should Be 3
+
+        # 接线核查：对齐/护航/收尾都必须调到这里，且用的是无激活显形 + 精准下压
+        $uiText = [System.IO.File]::ReadAllText((Join-Path $srcDir 'MasterTopBarUI.ps1'), [System.Text.Encoding]::UTF8)
+        $uiText.Contains("& `$state.ZOrderFix 'align'") | Should Be $true
+        $uiText.Contains("& `$state.ZOrderFix 'settle'") | Should Be $true
+        $uiText.Contains("& `$s2.ZOrderFix 'post-settle'") | Should Be $true
+        $uiText.Contains("[TimeSpan]::FromMilliseconds(400)") | Should Be $true
+        $cin = [System.IO.File]::ReadAllText((Join-Path $srcDir 'Win32Native.cs'), [System.Text.Encoding]::UTF8)
+        $cin.Contains('public static bool ShowWindowNoActivate') | Should Be $true
+        $cin.Contains('public static bool LowerWindowBelow') | Should Be $true
+    }
+}
+Describe 'Launch orchestration (ProxyGate 去重 / DSH 优先并发)' {
+    It 'never re-invokes ProxyGate while Antigravity is running or a gate launch is already in flight' {
+        . (Join-Path $srcDir 'ConfigManager.ps1')
+        . (Join-Path $srcDir 'LayoutEngine.ps1')
+        . (Join-Path $srcDir 'WindowMatcher.ps1')
+        . (Join-Path $srcDir 'WindowController.ps1')
+
+        $cfg = New-DefaultWorkbenchConfig   # Antigravity.UseProxyGate = true, ProxyGate.App = antigravity
+        $windows = @()
+
+        # 1) Antigravity 进程已存活 -> ReuseOnly，绝不调 ProxyGate
+        $planRunning = @(Get-LaunchPlan -Config $cfg -Windows $windows -RunningProcessNames @('Antigravity', 'explorer'))
+        $agRunning = @($planRunning | Where-Object { [string]$_.ToolId -eq 'antigravity' })[0]
+        ([string]$agRunning.Action) | Should Be 'ReuseOnly'
+        ([string]$agRunning.Arguments) | Should Be ''
+
+        # 2) 进程还没出，但 ProxyGate 正在跑（网络探测/拉起中）-> 也算启动中，不重复触发
+        $planInflight = @(Get-LaunchPlan -Config $cfg -Windows $windows -RunningProcessNames @('explorer') -ProxyGateInFlight $true)
+        $agInflight = @($planInflight | Where-Object { [string]$_.ToolId -eq 'antigravity' })[0]
+        ([string]$agInflight.Action) | Should Be 'ReuseOnly'
+        ([string]$agInflight.Reason) | Should Match 'in flight'
+
+        # 3) 真的没启动 -> 才允许发一次 ProxyGate，且必须带 -NonInteractive（永不弹确认框）
+        $planLaunch = @(Get-LaunchPlan -Config $cfg -Windows $windows -RunningProcessNames @('explorer'))
+        $agLaunch = @($planLaunch | Where-Object { [string]$_.ToolId -eq 'antigravity' })[0]
+        ([string]$agLaunch.Action) | Should Be 'LaunchViaProxyGate'
+        ([string]$agLaunch.Arguments) | Should Match '-NonInteractive'
+        ([string]$agLaunch.Arguments) | Should Match '-AllowTun'
+        ([string]$agLaunch.Arguments) | Should Match '-App antigravity'
+
+        # 4) 在途判定本身（注入进程表，进程内模拟）
+        $table = @(
+            [PSCustomObject]@{ Pid = 11; Name = 'powershell'; CommandLine = 'powershell.exe -NonInteractive -File "C:\pg\ProxyGate.ps1" -App antigravity -ProxyPort 7890 -AllowTun' },
+            [PSCustomObject]@{ Pid = 12; Name = 'powershell'; CommandLine = 'powershell.exe -File "C:\pg\ProxyGate.ps1" -CheckOnly -ProxyPort 7890 -NonInteractive' },
+            [PSCustomObject]@{ Pid = 13; Name = 'powershell'; CommandLine = 'powershell.exe -File "C:\pg\ProxyGate.ps1" -App other' }
+        )
+        (Test-ProxyGateInFlight -Config $cfg -ProcessTable $table) | Should Be $true
+        (Test-ProxyGateInFlight -Config $cfg -ProcessTable @($table[1], $table[2])) | Should Be $false
+        (Test-ProxyGateInFlight -Config $cfg -ProcessTable @()) | Should Be $false
+
+        # 5) 僵尸门：同一进程但已跑了 10 分钟（正常 gate 30s 内退出）-> 不再算在途，避免永久挡住启动
+        $staleRow = [PSCustomObject]@{
+            Pid = 14; Name = 'powershell'; StartTime = [DateTime]::Now.AddMinutes(-10)
+            CommandLine = 'powershell.exe -File "C:\pg\ProxyGate.ps1" -App antigravity -ProxyPort 7890'
+        }
+        (Test-ProxyGateInFlight -Config $cfg -ProcessTable @($staleRow)) | Should Be $false
+        $freshRow = [PSCustomObject]@{
+            Pid = 15; Name = 'powershell'; StartTime = [DateTime]::Now.AddSeconds(-5)
+            CommandLine = 'powershell.exe -File "C:\pg\ProxyGate.ps1" -App antigravity -ProxyPort 7890'
+        }
+        (Test-ProxyGateInFlight -Config $cfg -ProcessTable @($freshRow)) | Should Be $true
+    }
+
+    It 'fires the DSH launch first and never blocks the startup launch loop' {
+        . (Join-Path $srcDir 'ConfigManager.ps1')
+        . (Join-Path $srcDir 'LayoutEngine.ps1')
+        . (Join-Path $srcDir 'WindowMatcher.ps1')
+        . (Join-Path $srcDir 'WindowController.ps1')
+
+        # 布局顺序是 antigravity,gemini,dsh,workbuddy；拉起顺序必须把 dsh 提到第一
+        $order = @(Get-LaunchPriorityOrder -ToolIds @('antigravity', 'gemini', 'dsh', 'workbuddy'))
+        ($order -join '>') | Should Be 'dsh>antigravity>gemini>workbuddy'
+
+        # 只拉起缺的两个时同样 dsh 优先；未知工具排最后且保持稳定
+        $partial = @(Get-LaunchPriorityOrder -ToolIds @('workbuddy', 'unknown-x', 'dsh'))
+        ($partial -join '>') | Should Be 'dsh>workbuddy>unknown-x'
+        ((@(Get-LaunchPriorityOrder -ToolIds @()).Count)) | Should Be 0
+
+        # 接线核查：启动编排必须走优先级 + 只记日志发起，绝不阻塞等待窗口
+        $uiText = [System.IO.File]::ReadAllText((Join-Path $srcDir 'MasterTopBarUI.ps1'), [System.Text.Encoding]::UTF8)
+        $start = $uiText.IndexOf('$autoLaunchTimer.Add_Tick')
+        $end = $uiText.IndexOf('$autoLaunchTimer.Start()', $start)
+        ($start -ge 0 -and $end -gt $start) | Should Be $true
+        $block = $uiText.Substring($start, $end - $start)
+        $block.Contains('Get-LaunchPriorityOrder -ToolIds $launchIds') | Should Be $true
+        $block.Contains('[LaunchOrder]') | Should Be $true
+        $block.Contains('[Launch] tool=') | Should Be $true
+        $block.Contains('LaunchIssuedTicks') | Should Be $true
+        ($block -match 'Wait-ToolWindowsReady\s+-Config') | Should Be $false
+        ($block -match 'Start-Sleep\s+-') | Should Be $false
+        # 去重接线：启动编排与快捷方式兜底都要先问 in-flight
+        $block.Contains('Test-ProxyGateInFlight') | Should Be $true
+        $uiText.Contains('[ShortcutFallback] tool=') | Should Be $true
+        $fbStart = $uiText.IndexOf('# 快捷方式兜底')
+        $fbEnd = $uiText.IndexOf('if ($null -ne $st.UpdateSlotStatus)', $fbStart)
+        ($fbStart -ge 0 -and $fbEnd -gt $fbStart) | Should Be $true
+        $fbBlock = $uiText.Substring($fbStart, $fbEnd - $fbStart)
+        $fbBlock.Contains('Test-ProxyGateInFlight') | Should Be $true
+    }
+}
+Describe 'Startup auto-align (护航上限 / 抗回弹 / 终态收口)' {
+    It 'widens the settle window to 45s and still presents a slot claimed after the window' {
+        . (Join-Path $srcDir 'ConfigManager.ps1')
+        . (Join-Path $srcDir 'LayoutEngine.ps1')
+        . (Join-Path $srcDir 'WindowMatcher.ps1')
+        . (Join-Path $srcDir 'WindowController.ps1')
+        . (Join-Path $srcDir 'StartupGuard.ps1')
+
+        # 默认 45s（不再被 DSH 25~35s 慢启动拖爆）
+        (Get-StartupSettleDurationMs) | Should Be 45000
+        (Get-StartupSettleDurationMs -Config $null) | Should Be 45000
+        $cfg = New-DefaultWorkbenchConfig
+        $cfg.StartupSettleMs | Should Be 45000
+        (Get-StartupSettleDurationMs -Config $cfg) | Should Be 45000
+
+        # 配置可覆盖，但越界值一律回落默认
+        (Get-StartupSettleDurationMs -Config ([PSCustomObject]@{ StartupSettleMs = 60000 })) | Should Be 60000
+        (Get-StartupSettleDurationMs -Config ([PSCustomObject]@{ StartupSettleMs = 1000 })) | Should Be 45000
+        (Get-StartupSettleDurationMs -Config ([PSCustomObject]@{ StartupSettleMs = 999999 })) | Should Be 45000
+        (Merge-WorkbenchConfig -Raw ([PSCustomObject]@{ StartupSettleMs = 60000 })).StartupSettleMs | Should Be 60000
+        (Merge-WorkbenchConfig -Raw ([PSCustomObject]@{ StartupSettleMs = 1234 })).StartupSettleMs | Should Be 45000
+
+        # 接线：护航时长走配置；迟到认领（不论是否在护航期内）都会记录认领时间并触发单槽归位
+        $ui = [System.IO.File]::ReadAllText((Join-Path $srcDir 'MasterTopBarUI.ps1'), [System.Text.Encoding]::UTF8)
+        $ui.Contains('Get-StartupSettleDurationMs -Config $st.Config') | Should Be $true
+        $ui.Contains('$st.SlotClaimedAtTicks[$cIdx] = $nowTicks') | Should Be $true
+        $ui.Contains('SlotClaimedAtTicks') | Should Be $true
+        $claimStart = $ui.IndexOf('第二趟：离线槽位自动认领迟到新窗口')
+        $claimEnd = $ui.IndexOf('ApplyWindowStyle', $claimStart)
+        ($claimStart -ge 0 -and $claimEnd -gt $claimStart) | Should Be $true
+        $ui.Substring($claimStart, $claimEnd - $claimStart).Contains('Invoke-SlotWindowPresent') | Should Be $true
+    }
+
+    It 'corrects a fresh window inside the 3s bounce window and never while dragging' {
+        . (Join-Path $srcDir 'ConfigManager.ps1')
+        . (Join-Path $srcDir 'LayoutEngine.ps1')
+        . (Join-Path $srcDir 'WindowMatcher.ps1')
+        . (Join-Path $srcDir 'WindowController.ps1')
+
+        # 偏差计算：四边最大差值；缺失对象返回 -1
+        $target = [PSCustomObject]@{ Left = 6; Top = 52; Right = 1276; Bottom = 819; Width = 1270; Height = 767 }
+        $same = [PSCustomObject]@{ Left = 6; Top = 52; Right = 1276; Bottom = 819 }
+        (Get-SlotRectDeviationPx -Actual $same -Target $target) | Should Be 0
+        (Get-SlotRectDeviationPx -Actual ([PSCustomObject]@{ Left = 6; Top = 52; Right = 1296; Bottom = 819 }) -Target $target) | Should Be 20
+        (Get-SlotRectDeviationPx -Actual ([PSCustomObject]@{ Left = 2; Top = 52; Right = 1276; Bottom = 815 }) -Target $target) | Should Be 4
+        (Get-SlotRectDeviationPx -Actual $null -Target $target) | Should Be -1
+
+        # +800ms 检查点：12px 偏移 -> 纠偏
+        $d800 = Get-AutoAlignBounceDecision -ClaimAgeMs 900 -DeviationPx 12 -IsMaximized $false -LmbDown $false
+        $d800.Action | Should Be 'Realign'
+        $d800.CheckpointMs | Should Be 800
+        $d800.Reason | Should Be 'offset'
+
+        # +2000ms 检查点：应用自行最大化 -> 纠偏
+        $d2000 = Get-AutoAlignBounceDecision -ClaimAgeMs 2100 -DeviationPx 0 -IsMaximized $true -LmbDown $false
+        $d2000.Action | Should Be 'Realign'
+        $d2000.CheckpointMs | Should Be 2000
+        $d2000.Reason | Should Be 'maximized'
+
+        # 容差内 / 超窗口 / 用户按住左键 / 首个检查点之前：一律不干预
+        (Get-AutoAlignBounceDecision -ClaimAgeMs 900 -DeviationPx 5 -IsMaximized $false -LmbDown $false).Action | Should Be 'Skip'
+        (Get-AutoAlignBounceDecision -ClaimAgeMs 900 -DeviationPx 5 -IsMaximized $false -LmbDown $false).Reason | Should Be 'in-tolerance'
+        (Get-AutoAlignBounceDecision -ClaimAgeMs 3500 -DeviationPx 40 -IsMaximized $false -LmbDown $false).Reason | Should Be 'outside-window'
+        (Get-AutoAlignBounceDecision -ClaimAgeMs 900 -DeviationPx 40 -IsMaximized $false -LmbDown $true).Reason | Should Be 'mouse-down'
+        (Get-AutoAlignBounceDecision -ClaimAgeMs 500 -DeviationPx 40 -IsMaximized $false -LmbDown $false).Reason | Should Be 'before-first-checkpoint'
+
+        # 接线：巡检里只在 !lmbDown 时出手，且日志标签唯一
+        $ui = [System.IO.File]::ReadAllText((Join-Path $srcDir 'MasterTopBarUI.ps1'), [System.Text.Encoding]::UTF8)
+        $ui.Contains('[AutoAlignBounceFix] slot={0} tool={1} checkpoint={2}ms') | Should Be $true
+        $ui.Contains('Get-AutoAlignBounceDecision -ClaimAgeMs $ageMs') | Should Be $true
+        # 必须用 DWM 帧矩形比对（WindowRect 含隐形边框会把已对齐误判成偏移）
+        $ui.Contains('$rectB = if ($null -ne $infoB.DwmFrameRect)') | Should Be $true
+        $ui.Contains('-LmbDown $lmbDown') | Should Be $true
+    }
+
+    It 'terminal recap fixes only slots beyond 8px and stays silent when everything is aligned' {
+        . (Join-Path $srcDir 'ConfigManager.ps1')
+        . (Join-Path $srcDir 'LayoutEngine.ps1')
+        . (Join-Path $srcDir 'WindowMatcher.ps1')
+        . (Join-Path $srcDir 'WindowController.ps1')
+
+        # 全部对齐 -> 空计划（零重复操作、零刷屏）
+        $clean = @(
+            [PSCustomObject]@{ Index = 0; DeviationPx = 0; Occluded = $false; IsMaximized = $false },
+            [PSCustomObject]@{ Index = 1; DeviationPx = 3; Occluded = $false; IsMaximized = $false },
+            [PSCustomObject]@{ Index = 2; DeviationPx = 8; Occluded = $false; IsMaximized = $false }
+        )
+        (@(Get-SettleTerminalFixPlan -Items $clean -TolerancePx 8).Count) | Should Be 0
+
+        # 只挑 >8px、被底板遮挡、仍最大化的槽位
+        $mixed = @(
+            [PSCustomObject]@{ Index = 0; DeviationPx = 5; Occluded = $false; IsMaximized = $false },
+            [PSCustomObject]@{ Index = 1; DeviationPx = 9; Occluded = $false; IsMaximized = $false },
+            [PSCustomObject]@{ Index = 2; DeviationPx = 0; Occluded = $true; IsMaximized = $false },
+            [PSCustomObject]@{ Index = 3; DeviationPx = 2; Occluded = $false; IsMaximized = $true }
+        )
+        $fix = @(Get-SettleTerminalFixPlan -Items $mixed -TolerancePx 8)
+        ($fix -join ',') | Should Be '1,2,3'
+        (@(Get-SettleTerminalFixPlan -Items @() -TolerancePx 8).Count) | Should Be 0
+
+        # 接线：all-slots-ready 之后才收口，且只在有修正时写一行日志
+        $ui = [System.IO.File]::ReadAllText((Join-Path $srcDir 'MasterTopBarUI.ps1'), [System.Text.Encoding]::UTF8)
+        $ui.Contains('Get-SettleTerminalFixPlan -Items $itemsT -TolerancePx 8') | Should Be $true
+        $ui.Contains('[AutoAlignTerminal] checked={0} fixed={1}') | Should Be $true
+        $stopIdx = $ui.IndexOf("-Reason 'all-slots-ready'")
+        $termIdx = $ui.IndexOf('Get-SettleTerminalFixPlan -Items $itemsT', $stopIdx)
+        ($stopIdx -ge 0 -and $termIdx -gt $stopIdx) | Should Be $true
+    }
+}
+Describe 'Startup auto-kick (漏拉起兜底 / 托盘唤醒)' {
+    It 'relaunches a slot whose process vanished, exactly once, and never while the gate is in flight' {
+        . (Join-Path $srcDir 'ConfigManager.ps1')
+        . (Join-Path $srcDir 'LayoutEngine.ps1')
+        . (Join-Path $srcDir 'WindowMatcher.ps1')
+        . (Join-Path $srcDir 'WindowController.ps1')
+        . (Join-Path $srcDir 'StartupGuard.ps1')
+
+        # 启动 4s 前不动
+        (Get-StartupRelaunchDecision -ToolId 'workbuddy' -SlotIndex 3 -SlotOffline $true -ProcessExists $false -BootAgeMs 3000).Reason | Should Be 'too-early'
+        # 4s 后进程不存在 -> 补拉
+        $r = Get-StartupRelaunchDecision -ToolId 'workbuddy' -SlotIndex 3 -SlotOffline $true -ProcessExists $false -BootAgeMs 4500
+        $r.Action | Should Be 'Relaunch'
+        $r.Reason | Should Be 'process-missing'
+        $r.KillFirst | Should Be $false
+        # 已处理过 / 已在线 / 模式隐藏 -> 一律不动（防死循环）
+        (Get-StartupRelaunchDecision -ToolId 'workbuddy' -SlotIndex 3 -SlotOffline $true -ProcessExists $false -BootAgeMs 9000 -AlreadyHandled $true).Reason | Should Be 'already-handled'
+        (Get-StartupRelaunchDecision -ToolId 'workbuddy' -SlotIndex 3 -SlotOffline $false -ProcessExists $false -BootAgeMs 9000).Reason | Should Be 'online'
+        (Get-StartupRelaunchDecision -ToolId 'gemini' -SlotIndex 2 -SlotOffline $true -ProcessExists $false -BootAgeMs 9000 -Mode 'Split1x2').Reason | Should Be 'mode-hidden'
+        # Antigravity：ProxyGate 在途时绝不补拉（否则会二次触发 gate）
+        (Get-StartupRelaunchDecision -ToolId 'antigravity' -SlotIndex 0 -SlotOffline $true -ProcessExists $false -BootAgeMs 9000 -ProxyGateInFlight $true).Reason | Should Be 'gate-in-flight'
+        (Get-StartupRelaunchDecision -ToolId 'antigravity' -SlotIndex 0 -SlotOffline $true -ProcessExists $false -BootAgeMs 9000 -ProxyGateInFlight $false).Action | Should Be 'Relaunch'
+
+        # 补拉步骤按工具配置生成（WorkBuddy 必须带 cwd 与 shortcut 模式）
+        $cfg = New-DefaultWorkbenchConfig
+        $step = New-ToolLaunchStep -Config $cfg -ToolId 'workbuddy'
+        $step.Action | Should Be 'Launch'
+        $step.FilePath | Should Be ([string]$cfg.Tools.workbuddy.ExePath)
+        $step.Arguments | Should Be ([string]$cfg.Tools.workbuddy.Arguments)
+        $step.WorkingDirectory | Should Be ([string]$cfg.Tools.workbuddy.WorkingDirectory)
+        $step.LaunchViaShortcut | Should Be ([bool]$cfg.Tools.workbuddy.LaunchViaShortcut)
+        (New-ToolLaunchStep -Config $cfg -ToolId 'no-such-tool') | Should BeNullOrEmpty
+
+        # 接线：只在护航期判、每槽只记一次、日志标签唯一
+        $ui = [System.IO.File]::ReadAllText((Join-Path $srcDir 'MasterTopBarUI.ps1'), [System.Text.Encoding]::UTF8)
+        $ui.Contains('[StartupAutoRelaunch] slot={0} tool={1} reason={2}') | Should Be $true
+        $ui.Contains('$st.SlotAutoKickDone[$ai] = $true') | Should Be $true
+        $ui.Contains('SlotAutoKickDone') | Should Be $true
+        $ui.Contains('BootTicks') | Should Be $true
+        $kickIdx = $ui.IndexOf('护航期漏拉起兜底')
+        $kickEnd = $ui.IndexOf('第一趟：在线 -> 离线 失活判定', $kickIdx)
+        ($kickIdx -ge 0 -and $kickEnd -gt $kickIdx) | Should Be $true
+        $block = $ui.Substring($kickIdx, $kickEnd - $kickIdx)
+        $block.Contains('Test-StartupSettleActive -State $st') | Should Be $true
+        $block.Contains('Start-PlannedProcess -PlanStep $stepA') | Should Be $true
+        $block.Contains('New-ToolLaunchStep -Config $st.Config -ToolId $tidA') | Should Be $true
+        # Z-order 纠偏必须节流且只记一行（不得逐槽刷屏）
+        $ui.Contains('HealthZOrderTicks') | Should Be $true
+        $ui.Contains('[Health] zorder-restored needed={0}') | Should Be $true
+        ($ui -match '\[Health\] raised slot=') | Should Be $false
+    }
+
+    It 'wakes a windowless tray process once and never touches shared browsers' {
+        . (Join-Path $srcDir 'ConfigManager.ps1')
+        . (Join-Path $srcDir 'LayoutEngine.ps1')
+        . (Join-Path $srcDir 'WindowMatcher.ps1')
+        . (Join-Path $srcDir 'WindowController.ps1')
+        . (Join-Path $srcDir 'StartupGuard.ps1')
+
+        # 进程活着但没有可见窗口：6s 前不动
+        (Get-StartupRelaunchDecision -ToolId 'workbuddy' -SlotIndex 3 -SlotOffline $true -ProcessExists $true -BootAgeMs 5000).Reason | Should Be 'too-early'
+        # 6s 后 -> 唤醒；允许幽灵清理的客户端先精确结束残留再拉起
+        $w = Get-StartupRelaunchDecision -ToolId 'workbuddy' -SlotIndex 3 -SlotOffline $true -ProcessExists $true -BootAgeMs 6500 -AllowGhostProcessCleanup $true
+        $w.Action | Should Be 'Wake'
+        $w.Reason | Should Be 'no-visible-window'
+        $w.KillFirst | Should Be $true
+        $w2 = Get-StartupRelaunchDecision -ToolId 'workbuddy' -SlotIndex 3 -SlotOffline $true -ProcessExists $true -BootAgeMs 6500 -AllowGhostProcessCleanup $false
+        $w2.Action | Should Be 'Wake'
+        $w2.KillFirst | Should Be $false
+
+        # 共享浏览器 / 隔离 Gemini 一律不碰；Antigravity 的 gate 在途不碰
+        (Get-StartupRelaunchDecision -ToolId 'gemini' -SlotIndex 1 -SlotOffline $true -ProcessExists $true -BootAgeMs 9000).Reason | Should Be 'shared-browser-protected'
+        (Get-StartupRelaunchDecision -ToolId 'antigravity' -SlotIndex 0 -SlotOffline $true -ProcessExists $true -BootAgeMs 9000 -ProxyGateInFlight $true).Reason | Should Be 'gate-in-flight'
+        # 单次防重入
+        (Get-StartupRelaunchDecision -ToolId 'workbuddy' -SlotIndex 3 -SlotOffline $true -ProcessExists $true -BootAgeMs 9000 -AllowGhostProcessCleanup $true -AlreadyHandled $true).Reason | Should Be 'already-handled'
+    }
+}
+Describe 'Multi-layout & slot enable/disable' {
+    It 'computes Triple1Plus2 and Triple1x3 rects with top-bar avoidance, gaps and full coverage' {
+        . (Join-Path $srcDir 'ConfigManager.ps1')
+        . (Join-Path $srcDir 'LayoutEngine.ps1')
+        $wa = [PSCustomObject]@{ Left = 0; Top = 0; Right = 2560; Bottom = 1600 }
+        $top = 45; $gap = 8; $pad = 6
+        foreach ($m in @('Triple1Plus2', 'Triple1x3')) {
+            (Get-ModeCapacity -Mode $m) | Should Be 3
+            $r = @(Get-WorkbenchLayoutRects -WorkArea $wa -Mode $m -TopBarHeight $top -PaneGapPx $gap -StagePaddingPx $pad)
+            $vis = @($r | Where-Object { -not $_.IsHidden })
+            $vis.Count | Should Be 3
+            foreach ($v in $vis) {
+                ($v.Top -ge ($wa.Top + $top + $pad)) | Should Be $true          # 顶栏避让 + 边距
+                ($v.Left -ge ($wa.Left + $pad)) | Should Be $true
+                ($v.Right -le ($wa.Right - $pad)) | Should Be $true
+                ($v.Bottom -le ($wa.Bottom - $pad)) | Should Be $true
+            }
+            # 无重叠 + 间隙正确 + 覆盖整个可用区
+            for ($i = 0; $i -lt 2; $i++) {
+                for ($k = $i + 1; $k -lt 3; $k++) {
+                    $a = $vis[$i]; $b = $vis[$k]
+                    $overlapX = [Math]::Min($a.Right, $b.Right) - [Math]::Max($a.Left, $b.Left)
+                    $overlapY = [Math]::Min($a.Bottom, $b.Bottom) - [Math]::Max($a.Top, $b.Top)
+                    (($overlapX -le 0) -or ($overlapY -le 0)) | Should Be $true
+                }
+            }
+            $coverW = ($vis | ForEach-Object { $_.Width } | Measure-Object -Sum).Sum + $gap * 2
+            $coverH = ($vis | ForEach-Object { $_.Height } | Measure-Object -Sum).Sum
+            ($coverW -ge (2560 - 2 * $pad - 2)) | Should Be $true
+            if ($m -eq 'Triple1x3') { ($coverH -ge (1600 - $top - 2 * $pad - 1)) | Should Be $true }
+            else { ($vis[0].Height -ge (1600 - $top - 2 * $pad - 1)) | Should Be $true }
+        }
+    }
+
+    It 'validates EnabledLayouts and cycles strictly inside the whitelist' {
+        . (Join-Path $srcDir 'ConfigManager.ps1')
+        . (Join-Path $srcDir 'LayoutEngine.ps1')
+        $def = New-DefaultWorkbenchConfig
+        (@($def.EnabledLayouts) -join ',') | Should Be 'Split1x2,Triple1Plus2,Triple1x3,Grid2x2'
+        # 去重 + 非法值过滤 + Quad2x2 别名
+        $m = Resolve-WorkbenchLayoutPolicy -Config ([PSCustomObject]@{ EnabledLayouts = @('Quad2x2', 'bogus', 'Grid2x2', 'Split1x2') })
+        (@($m.EnabledLayouts) -join ',') | Should Be 'Grid2x2,Split1x2'
+        # 全部非法 -> 回落默认 4 种（不可清空）
+        $m2 = Resolve-WorkbenchLayoutPolicy -Config ([PSCustomObject]@{ EnabledLayouts = @('nope', '') })
+        (@($m2.EnabledLayouts).Count) | Should Be 4
+        # 当前 Mode 不在白名单 -> 自动切到第一个已启用布局
+        $m3 = Resolve-WorkbenchLayoutPolicy -Config ([PSCustomObject]@{ Mode = 'Grid2x2'; EnabledLayouts = @('Split1x2', 'Triple1Plus2') })
+        $m3.Mode | Should Be 'Split1x2'
+        # 白名单内则保持不变
+        (Resolve-WorkbenchLayoutPolicy -Config ([PSCustomObject]@{ Mode = 'Triple1x3'; EnabledLayouts = @('Triple1x3', 'Grid2x2') })).Mode | Should Be 'Triple1x3'
+        # 接线：顶栏循环只走白名单（每次点击实时读取 + 规范名归一化），绝不硬编码跳回 2×2
+        $ui = [System.IO.File]::ReadAllText((Join-Path $srcDir 'MasterTopBarUI.ps1'), [System.Text.Encoding]::UTF8)
+        $ui.Contains('Resolve-LayoutModeList -Layouts @($state.Config.EnabledLayouts)') | Should Be $true
+        $ui.Contains('Get-NextLayoutMode -Current $prevMode -Enabled $allow') | Should Be $true
+        ($ui -match "''Grid2x2''     \{ ''Focus1Plus2'' \}") | Should Be $false
+    }
+
+    It 'skips a disabled slot in launch plan and packs the remaining slots without holes' {
+        . (Join-Path $srcDir 'ConfigManager.ps1')
+        . (Join-Path $srcDir 'LayoutEngine.ps1')
+        . (Join-Path $srcDir 'WindowMatcher.ps1')
+        . (Join-Path $srcDir 'StartupGuard.ps1')
+        $cfg = New-DefaultWorkbenchConfig
+        $cfg.Tools.gemini.Enabled = $false
+        $cfg.Mode = 'Triple1Plus2'
+        # 启用 3 槽紧密填入 1+2 三格，不留空洞
+        $order = @(Get-ActiveSlotOrder -Config $cfg)
+        ($order -join ',') | Should Be 'antigravity,dsh,workbuddy'
+        # 停用槽位不产生任何启动计划
+        $plan = @(Get-LaunchPlan -Config $cfg -Windows @() -RunningProcessNames @())
+        (@($plan | Where-Object { [string]$_.ToolId -eq 'gemini' }).Count) | Should Be 0
+        ($plan.Count) | Should Be 3
+        # 护航判定：三格布局下只有第 4 位（索引 3）收起；停用的 gemini 不在顺序里，故不会被拉起/护航
+        (@(Get-ModeHiddenSlotIndexes -Mode 'Triple1Plus2') -join ',') | Should Be '3'
+        (@(Get-ModeHiddenSlotIndexes -Mode 'Triple1x3') -join ',') | Should Be '3'
+        (@(Get-ModeHiddenSlotIndexes -Mode 'Grid2x2').Count) | Should Be 0
+        (@(Get-ModeHiddenSlotIndexes -Mode 'Split1x2') -join ',') | Should Be '2,3'
+    }
+
+    It 'keeps legacy configs working (no EnabledLayouts / Enabled fields)' {
+        . (Join-Path $srcDir 'ConfigManager.ps1')
+        . (Join-Path $srcDir 'LayoutEngine.ps1')
+        . (Join-Path $srcDir 'WindowMatcher.ps1')
+        . (Join-Path $srcDir 'WindowController.ps1')
+        $legacy = [PSCustomObject]@{
+            Mode    = 'Grid2x2'
+            Layouts = [PSCustomObject]@{ Grid2x2 = @('antigravity', 'gemini', 'dsh', 'workbuddy') }
+            Tools   = [PSCustomObject]@{
+                antigravity = [PSCustomObject]@{ Id = 'antigravity'; DisplayName = 'Antigravity'; ProcessName = 'Antigravity'; ExePath = 'C:\x\Antigravity.exe'; Arguments = ''; UseProxyGate = $false }
+                gemini      = [PSCustomObject]@{ Id = 'gemini'; DisplayName = 'Gemini'; ProcessName = 'msedge'; ExePath = 'C:\x\msedge.exe'; Arguments = ''; UseProxyGate = $false }
+            }
+        }
+        $m = Merge-WorkbenchConfig -Raw $legacy
+        $m.Mode | Should Be 'Grid2x2'
+        (@($m.EnabledLayouts).Count) | Should Be 4
+        $m.Tools.antigravity.Enabled | Should Be $true      # 缺省即启用
+        $m.Tools.gemini.Enabled | Should Be $true
+        (@(Get-ActiveSlotOrder -Config $m).Count) | Should Be 4   # 缺省工具由默认配置补齐，顺序完整
+        # 旧工具对象无 Enabled 时，Get-LaunchPlan 不得因此跳过它
+        $plan = @(Get-LaunchPlan -Config $m -Windows @() -RunningProcessNames @())
+        (@($plan | Where-Object { [string]$_.ToolId -eq 'gemini' }).Count) | Should Be 1
+    }
+}
+
+Describe 'Settings toggles (布局启用 / 槽位启停)' {
+    It 'persists EnabledLayouts from the settings page and refuses to clear the last layout' {
+        $body = @'
+param([string]$RootDir)
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Windows.Forms
+. (Join-Path $RootDir 'src\WindowController.ps1')
+. (Join-Path $RootDir 'src\MasterTopBarUI.ps1')
+Initialize-Win32Native
+function Pump([int]$ms) {
+    $frame = New-Object System.Windows.Threading.DispatcherFrame
+    $t = New-Object System.Windows.Threading.DispatcherTimer
+    $t.Interval = [TimeSpan]::FromMilliseconds($ms)
+    $t.Add_Tick({ param($s, $e) $s.Stop(); $frame.Continue = $false })
+    $t.Start()
+    [System.Windows.Threading.Dispatcher]::PushFrame($frame)
+}
+$tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("wb_layoutui_" + [Guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
+$ctx = $null; $sctx = $null
+try {
+    $cfgPath = Join-Path $tmpDir 'config.json'
+    $ctx = Build-MasterTopBarContext -ConfigPath $cfgPath -SkipInitialAlign -SkipProxyCheck
+    & $ctx.State.OpenSettings
+    Pump 260
+    $sctx = $ctx.State.SettingsCtx
+    if ($null -eq $sctx) { throw 'SettingsCtx null' }
+    if ($null -eq $sctx.LayoutChecks -or $sctx.LayoutChecks.Count -ne 4) { throw "layout checkboxes wrong: $($sctx.LayoutChecks.Count)" }
+    foreach ($m in @('Split1x2','Triple1Plus2','Triple1x3','Grid2x2')) {
+        if (-not $sctx.LayoutChecks.ContainsKey($m)) { throw "missing layout checkbox $m" }
+        if (-not [bool]$sctx.LayoutChecks[$m].IsChecked) { throw "layout $m should start checked" }
+    }
+    $ok = & $sctx.SetLayoutEnabled 'Grid2x2' $false
+    if (-not $ok) { throw 'disabling Grid2x2 should succeed' }
+    & $sctx.Persist
+    Pump 420
+    $disk = Read-WorkbenchConfig -Path $cfgPath
+    $got = (@($disk.EnabledLayouts) -join ',')
+    if ($got -ne 'Split1x2,Triple1Plus2,Triple1x3') { throw "EnabledLayouts not persisted: $got" }
+    [void](& $sctx.SetLayoutEnabled 'Triple1Plus2' $false)
+    & $sctx.Persist; Pump 420
+    [void](& $sctx.SetLayoutEnabled 'Triple1x3' $false)
+    & $sctx.Persist; Pump 420
+    $disk2 = Read-WorkbenchConfig -Path $cfgPath
+    if ((@($disk2.EnabledLayouts) -join ',') -ne 'Split1x2') { throw "should keep single layout: $(@($disk2.EnabledLayouts) -join ',')" }
+    $blocked = & $sctx.SetLayoutEnabled 'Split1x2' $false
+    if ($blocked) { throw 'clearing the last layout must be refused' }
+    if ([string]$sctx.LayoutHint.Text -ne '至少保留 1 个布局') { throw "hint wrong: [$($sctx.LayoutHint.Text)]" }
+    & $sctx.Persist; Pump 420
+    $disk3 = Read-WorkbenchConfig -Path $cfgPath
+    if ((@($disk3.EnabledLayouts) -join ',') -ne 'Split1x2') { throw 'refused toggle must not persist' }
+} finally {
+    if ($null -ne $sctx) { try { Close-SettingsWindow -Context $sctx } catch { } }
+    if ($null -ne $ctx -and $null -ne $ctx.Window) { try { $ctx.State.IsExiting = $true; $ctx.Window.Close() } catch { } }
+    Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+'@
+        $tmpChild = Join-Path ([System.IO.Path]::GetTempPath()) ("wb_pester_toggle_" + [Guid]::NewGuid().ToString('N') + '.ps1')
+        try {
+            [System.IO.File]::WriteAllText($tmpChild, $body, (New-Object System.Text.UTF8Encoding($true)))
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = 'powershell.exe'
+            $psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -STA -File `"$tmpChild`" -RootDir `"$root`""
+            $psi.UseShellExecute = $false
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            $psi.CreateNoWindow = $true
+            $p = [System.Diagnostics.Process]::Start($psi)
+            $outTask = $p.StandardOutput.ReadToEndAsync()
+            $errTask = $p.StandardError.ReadToEndAsync()
+            if (-not $p.WaitForExit(45000)) { try { $p.Kill() } catch { }; throw 'STA toggle test timed out (>45s)' }
+            if ($p.ExitCode -ne 0) { throw "STA toggle test failed ($($p.ExitCode)): $($errTask.Result) $($outTask.Result)" }
+        } finally {
+            Remove-Item -LiteralPath $tmpChild -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    It 'persists Tools.<id>.Enabled and keeps the focus-policy save working' {
+        $body = @'
+param([string]$RootDir)
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Windows.Forms
+. (Join-Path $RootDir 'src\WindowController.ps1')
+. (Join-Path $RootDir 'src\MasterTopBarUI.ps1')
+Initialize-Win32Native
+function Pump([int]$ms) {
+    $frame = New-Object System.Windows.Threading.DispatcherFrame
+    $t = New-Object System.Windows.Threading.DispatcherTimer
+    $t.Interval = [TimeSpan]::FromMilliseconds($ms)
+    $t.Add_Tick({ param($s, $e) $s.Stop(); $frame.Continue = $false })
+    $t.Start()
+    [System.Windows.Threading.Dispatcher]::PushFrame($frame)
+}
+$tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("wb_slotui_" + [Guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
+$ctx = $null; $sctx = $null
+try {
+    $cfgPath = Join-Path $tmpDir 'config.json'
+    $ctx = Build-MasterTopBarContext -ConfigPath $cfgPath -SkipInitialAlign -SkipProxyCheck
+    & $ctx.State.OpenSettings
+    Pump 260
+    $sctx = $ctx.State.SettingsCtx
+    if ($null -eq $sctx) { throw 'SettingsCtx null' }
+    if ($null -eq $sctx.SlotChecks -or $sctx.SlotChecks.Count -ne 4) { throw "slot checkboxes wrong: $($sctx.SlotChecks.Count)" }
+    $ok = & $sctx.SetSlotEnabled 'gemini' $false
+    if (-not $ok) { throw 'disabling gemini should succeed' }
+    & $sctx.Persist
+    Pump 420
+    $disk = Read-WorkbenchConfig -Path $cfgPath
+    if ([bool]$disk.Tools.gemini.Enabled) { throw 'Tools.gemini.Enabled not persisted false' }
+    if (-not [bool]$disk.Tools.antigravity.Enabled) { throw 'other slots must stay enabled' }
+    $order = @(Get-ActiveSlotOrder -Config $ctx.State.Config)
+    if ($order -contains 'gemini') { throw 'disabled slot still in active order' }
+    if ($order.Count -ne 3) { throw "active order should be 3, got $($order.Count)" }
+    foreach ($t in @('antigravity','dsh')) { [void](& $sctx.SetSlotEnabled $t $false) }
+    $blocked = & $sctx.SetSlotEnabled 'workbuddy' $false
+    if ($blocked) { throw 'clearing the last slot must be refused' }
+    if ([string]$sctx.SlotHint.Text -ne '至少保留 1 个启用的槽位') { throw "slot hint wrong: [$($sctx.SlotHint.Text)]" }
+    $sctx.Config.TaskNotifyFocusPolicy = 'Always'
+    & $sctx.Persist
+    Pump 420
+    $disk2 = Read-WorkbenchConfig -Path $cfgPath
+    if ([string]$disk2.TaskNotifyFocusPolicy -ne 'Always') { throw "focus policy not saved: $($disk2.TaskNotifyFocusPolicy)" }
+    if ([bool]$disk2.Tools.gemini.Enabled) { throw 'slot flag lost after policy save' }
+} finally {
+    if ($null -ne $sctx) { try { Close-SettingsWindow -Context $sctx } catch { } }
+    if ($null -ne $ctx -and $null -ne $ctx.Window) { try { $ctx.State.IsExiting = $true; $ctx.Window.Close() } catch { } }
+    Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+'@
+        $tmpChild = Join-Path ([System.IO.Path]::GetTempPath()) ("wb_pester_toggle_" + [Guid]::NewGuid().ToString('N') + '.ps1')
+        try {
+            [System.IO.File]::WriteAllText($tmpChild, $body, (New-Object System.Text.UTF8Encoding($true)))
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = 'powershell.exe'
+            $psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -STA -File `"$tmpChild`" -RootDir `"$root`""
+            $psi.UseShellExecute = $false
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            $psi.CreateNoWindow = $true
+            $p = [System.Diagnostics.Process]::Start($psi)
+            $outTask = $p.StandardOutput.ReadToEndAsync()
+            $errTask = $p.StandardError.ReadToEndAsync()
+            if (-not $p.WaitForExit(45000)) { try { $p.Kill() } catch { }; throw 'STA toggle test timed out (>45s)' }
+            if ($p.ExitCode -ne 0) { throw "STA toggle test failed ($($p.ExitCode)): $($errTask.Result) $($outTask.Result)" }
+        } finally {
+            Remove-Item -LiteralPath $tmpChild -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+Describe 'Phase2 (WebApp / capture / layout hot-refresh)' {
+    It 'switches Mode immediately when the active layout is disabled in settings' {
+        $body = @'
+param([string]$RootDir)
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Windows.Forms
+. (Join-Path $RootDir 'src\WindowController.ps1')
+. (Join-Path $RootDir 'src\MasterTopBarUI.ps1')
+Initialize-Win32Native
+function Pump([int]$ms) {
+    $frame = New-Object System.Windows.Threading.DispatcherFrame
+    $t = New-Object System.Windows.Threading.DispatcherTimer
+    $t.Interval = [TimeSpan]::FromMilliseconds($ms)
+    $t.Add_Tick({ param($s, $e) $s.Stop(); $frame.Continue = $false })
+    $t.Start()
+    [System.Windows.Threading.Dispatcher]::PushFrame($frame)
+}
+$tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("wb_hotlayout_" + [Guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
+$ctx = $null; $sctx = $null
+try {
+    $cfgPath = Join-Path $tmpDir 'config.json'
+    $ctx = Build-MasterTopBarContext -ConfigPath $cfgPath -SkipInitialAlign -SkipProxyCheck
+    & $ctx.State.OpenSettings
+    Pump 260
+    $sctx = $ctx.State.SettingsCtx
+    if ($null -eq $sctx) { throw 'SettingsCtx null' }
+    $before = [string]$ctx.State.Config.Mode
+    if ($before -ne 'Grid2x2') { throw "unexpected initial mode: $before" }
+    $ok = & $sctx.SetLayoutEnabled 'Grid2x2' $false
+    if (-not $ok) { throw 'disabling active layout failed' }
+    Pump 320
+    $after = [string]$ctx.State.Config.Mode
+    if ($after -eq 'Grid2x2') { throw 'Mode was not switched away from the disabled layout' }
+    if ([string]$sctx.Config.Mode -ne $after) { throw 'settings config and runtime config diverged' }
+} finally {
+    if ($null -ne $sctx) { try { Close-SettingsWindow -Context $sctx } catch { } }
+    if ($null -ne $ctx -and $null -ne $ctx.Window) { try { $ctx.State.IsExiting = $true; $ctx.Window.Close() } catch { } }
+    Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+'@
+        $tmpChild = Join-Path ([System.IO.Path]::GetTempPath()) ("wb_pester_p2a_" + [Guid]::NewGuid().ToString('N') + '.ps1')
+        try {
+            [System.IO.File]::WriteAllText($tmpChild, $body, (New-Object System.Text.UTF8Encoding($true)))
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = 'powershell.exe'
+            $psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -STA -File `"$tmpChild`" -RootDir `"$root`""
+            $psi.UseShellExecute = $false
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            $psi.CreateNoWindow = $true
+            $p = [System.Diagnostics.Process]::Start($psi)
+            $outTask = $p.StandardOutput.ReadToEndAsync()
+            $errTask = $p.StandardError.ReadToEndAsync()
+            if (-not $p.WaitForExit(45000)) { try { $p.Kill() } catch { }; throw 'hot-refresh test timed out' }
+            if ($p.ExitCode -ne 0) { throw "hot-refresh test failed ($($p.ExitCode)): $($errTask.Result) $($outTask.Result)" }
+        } finally {
+            Remove-Item -LiteralPath $tmpChild -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    It 'gives every WebApp slot its own isolated profile and never matches daily Edge' {
+        . (Join-Path $srcDir 'ConfigManager.ps1')
+        . (Join-Path $srcDir 'LayoutEngine.ps1')
+        . (Join-Path $srcDir 'WindowMatcher.ps1')
+        $local = [Environment]::GetFolderPath('LocalApplicationData')
+        $cfg = New-DefaultWorkbenchConfig
+        # gemini 红线：沿用既有目录
+        (Get-SlotIsolatedProfileDir -Config $cfg -ToolId 'gemini') | Should Be (Join-Path $local 'WorkbenchData\edge-gemini-profile')
+        (Test-SlotIsWebApp -Tool $cfg.Tools.gemini -ToolId 'gemini') | Should Be $true
+        (Test-SlotIsWebApp -Tool $cfg.Tools.dsh -ToolId 'dsh') | Should Be $false
+        # 新增 WebApp 槽位：自动分配 edge-slot-<id>-profile
+        $cfg.Tools.workbuddy.AppType = 'WebApp'
+        $cfg.Tools.workbuddy.Url = 'https://example.com/app'
+        $cfg.Tools.workbuddy.IsolatedProfileDir = ''
+        $dir = Get-SlotIsolatedProfileDir -Config $cfg -ToolId 'workbuddy'
+        ($dir -like '*WorkbenchData\edge-slot-workbuddy-profile') | Should Be $true
+        ($dir -ne (Get-SlotIsolatedProfileDir -Config $cfg -ToolId 'gemini')) | Should Be $true
+        # 启动参数：--app= + --user-data-dir= + --no-first-run + --new-window
+        $args1 = Resolve-ToolLaunchArguments -Config $cfg -ToolId 'workbuddy' -BaseArguments ''
+        ($args1 -match '--app="https://example\.com/app"') | Should Be $true
+        ($args1 -match '--user-data-dir=') | Should Be $true
+        ($args1 -match '--no-first-run') | Should Be $true
+        ($args1 -match '--new-window') | Should Be $true
+        # 归属判定：必须含该槽位专属目录；日常 Edge（无该参数）不匹配
+        $own = [PSCustomObject]@{ ProcessName = 'msedge'; CommandLine = ('"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe" --app="https://example.com/app" --user-data-dir="' + $dir + '"') }
+        $daily = [PSCustomObject]@{ ProcessName = 'msedge'; CommandLine = '"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe" --profile-directory=Default' }
+        (Test-SlotIsolatedWindow -Tool $cfg.Tools.workbuddy -Window $own -ToolId 'workbuddy') | Should Be $true
+        (Test-SlotIsolatedWindow -Tool $cfg.Tools.workbuddy -Window $daily -ToolId 'workbuddy') | Should Be $false
+        # 通用清理函数存在且按目录精确匹配（源码接线核查）
+        $wc = [System.IO.File]::ReadAllText((Join-Path $srcDir 'WindowController.ps1'), [System.Text.Encoding]::UTF8)
+        $wc.Contains('function Stop-IsolatedWebAppProcesses') | Should Be $true
+        $wc.Contains('Get-IsolatedGeminiProcessIds -ProcessTable $ProcessTable -ProfileMarker $dir') | Should Be $true
+    }
+
+    It 'converts a captured window into slot fields and flags browsers' {
+        . (Join-Path $srcDir 'ConfigManager.ps1')
+        . (Join-Path $srcDir 'LayoutEngine.ps1')
+        . (Join-Path $srcDir 'WindowMatcher.ps1')
+        $desk = [PSCustomObject]@{
+            Hwnd = [IntPtr]1234; Title = '记事本 - 未命名'; ProcessName = 'notepad'
+            WindowClass = 'Notepad'; ExePath = 'C:\Windows\System32\notepad.exe'; WorkingDirectory = 'C:\Windows\System32'
+        }
+        $rec = Convert-CapturedWindowToSlotConfig -Window $desk
+        $rec.DisplayName | Should Be '记事本'
+        $rec.AppType | Should Be 'Desktop'
+        $rec.ProcessName | Should Be 'notepad'
+        $rec.WindowClass | Should Be 'Notepad'
+        $rec.ExePath | Should Be 'C:\Windows\System32\notepad.exe'
+        $rec.TitleKeywords | Should Be '记事本'
+        $rec.IsBrowserWindow | Should Be $false
+        # 浏览器防呆
+        $edge = [PSCustomObject]@{ Hwnd = [IntPtr]5678; Title = 'Some Page - Microsoft Edge'; ProcessName = 'msedge'; WindowClass = 'Chrome_WidgetWin_1'; ExePath = 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe' }
+        $rec2 = Convert-CapturedWindowToSlotConfig -Window $edge
+        $rec2.IsBrowserWindow | Should Be $true
+        $rec2.AppType | Should Be 'WebApp'
+        ([string]$rec2.Hint) | Should Match '独立网页应用'
+        # 过滤：自身窗口 / 无标题 / 托盘壳窗口 / 过小窗口
+        $wins = @(
+            [PSCustomObject]@{ Hwnd = [IntPtr]1; Title = 'Agent工作台'; ProcessName = 'powershell'; ClassName = 'HwndWrapper'; IsToolWindow = $false; WindowRect = [PSCustomObject]@{ Left = 0; Top = 0; Right = 800; Bottom = 600 }; ExePath = '' },
+            [PSCustomObject]@{ Hwnd = [IntPtr]2; Title = ''; ProcessName = 'x'; ClassName = 'X'; IsToolWindow = $false; WindowRect = [PSCustomObject]@{ Left = 0; Top = 0; Right = 800; Bottom = 600 }; ExePath = '' },
+            [PSCustomObject]@{ Hwnd = [IntPtr]3; Title = 'Program Manager'; ProcessName = 'explorer'; ClassName = 'Progman'; IsToolWindow = $false; WindowRect = [PSCustomObject]@{ Left = 0; Top = 0; Right = 800; Bottom = 600 }; ExePath = '' },
+            [PSCustomObject]@{ Hwnd = [IntPtr]4; Title = '小窗'; ProcessName = 'y'; ClassName = 'Y'; IsToolWindow = $false; WindowRect = [PSCustomObject]@{ Left = 0; Top = 0; Right = 60; Bottom = 40 }; ExePath = '' },
+            [PSCustomObject]@{ Hwnd = [IntPtr]5; Title = 'Visual Studio Code'; ProcessName = 'Code'; ClassName = 'Chrome_WidgetWin_1'; IsToolWindow = $false; WindowRect = [PSCustomObject]@{ Left = 0; Top = 0; Right = 1200; Bottom = 800 }; ExePath = 'C:\vscode\Code.exe' }
+        )
+        $cap = @(Get-CapturableWindows -Windows $wins -SelfHwnds ([IntPtr[]]@([IntPtr]1)))
+        $cap.Count | Should Be 1
+        $cap[0].ProcessName | Should Be 'Code'
+        ([string]$cap[0].ExePath) | Should Be 'C:\vscode\Code.exe'
+    }
+}
+
+Describe 'Slot software config card (真控件 / 抓取窗口 / 显式保存)' {
+    It 'exposes every real slot-editor control, fills it from a captured window, and saves through the top bar hot refresh' {
+        $body = @'
+param([string]$RootDir)
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Windows.Forms
+. (Join-Path $RootDir 'src\WindowController.ps1')
+. (Join-Path $RootDir 'src\MasterTopBarUI.ps1')
+Initialize-Win32Native
+
+function Pump([int]$ms) {
+    $frame = New-Object System.Windows.Threading.DispatcherFrame
+    $t = New-Object System.Windows.Threading.DispatcherTimer
+    $t.Interval = [TimeSpan]::FromMilliseconds($ms)
+    $t.Add_Tick({ param($s, $e) $s.Stop(); $frame.Continue = $false })
+    $t.Start()
+    [System.Windows.Threading.Dispatcher]::PushFrame($frame)
+}
+
+function Click-Btn($b) {
+    if ($null -eq $b) { throw 'button to click is null' }
+    $ev = New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.Button]::ClickEvent)
+    $b.RaiseEvent($ev)
+}
+
+$tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ('wb_slotcard_' + [Guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
+$ctx = $null
+$sctx = $null
+try {
+    $cfgPath = Join-Path $tmpDir 'config.json'
+    $ctx = Build-MasterTopBarContext -ConfigPath $cfgPath -SkipInitialAlign -SkipProxyCheck
+    & $ctx.State.OpenSettings
+    Pump 260
+    $sctx = $ctx.State.SettingsCtx
+    if ($null -eq $sctx) { throw 'SettingsCtx null after OpenSettings' }
+    & $sctx.SelectPage 0
+    Pump 120
+
+    # ── 控件存在性：必须是真控件、真挂到可视树（父子关系非空）
+    $must = @(
+        'EditSlotButtons', 'SlotAppTypeSeg', 'SlotNameBox', 'SlotExeBox', 'SlotWorkDirBox',
+        'SlotArgsBox', 'SlotProcBox', 'SlotClassBox', 'SlotKeywordsBox', 'SlotBrowseBtn',
+        'SlotCloseOnExitCheck', 'SlotShortcutCheck', 'SlotGhostCheck', 'SlotCaptureBtn',
+        'SlotCaptureList', 'WebNameBox', 'WebUrlBox', 'WebProfileDirText', 'SlotSaveBtn',
+        'DesktopPanel', 'WebPanel', 'SlotEditorHint', 'SlotEditorStatus'
+    )
+    foreach ($n in $must) {
+        if (-not $sctx.ContainsKey($n)) { throw "settings context key missing: $n" }
+        $el = $sctx[$n]
+        if ($null -eq $el) { throw "control was not built: $n" }
+        if ($el -is [System.Windows.FrameworkElement]) {
+            if ($null -eq $el.Parent) { throw "control is not attached to any panel: $n" }
+        } elseif ($el -is [hashtable]) {
+            if ($el.Count -lt 1) { throw "container $n is empty" }
+        } else {
+            throw "unexpected control container type for $n"
+        }
+    }
+    if ($sctx.EditSlotButtons.Count -ne 4) { throw "slot switch buttons must be 4, got $($sctx.EditSlotButtons.Count)" }
+    foreach ($k in @('antigravity', 'gemini', 'dsh', 'workbuddy')) {
+        if (-not $sctx.EditSlotButtons.ContainsKey($k)) { throw "slot switch button missing: $k" }
+        $sb = $sctx.EditSlotButtons[$k]
+        if ($null -eq $sb.Parent) { throw "slot switch button not attached: $k" }
+        if ($null -eq $sb.Style) { throw "slot switch button lost FlatBtn style: $k" }
+    }
+    if ($sctx.SlotAppTypeSeg.Items.Count -ne 2) { throw "app-type segment must expose 2 options, got $($sctx.SlotAppTypeSeg.Items.Count)" }
+    if ($null -eq $sctx.SlotAppTypeSeg.Panel.Parent) { throw 'app-type segment not attached' }
+    $typeTags = @($sctx.SlotAppTypeSeg.Items | ForEach-Object { [string]$_.Tag })
+    if (($typeTags -join ',') -ne 'Desktop,WebApp') { throw "app-type tags wrong: $($typeTags -join ',')" }
+    foreach ($b in @($sctx.SlotBrowseBtn, $sctx.SlotCaptureBtn, $sctx.SlotSaveBtn)) {
+        if ($null -eq $b.Style) { throw 'button style not resolved' }
+        if ([string]$b.Content -eq '') { throw 'button content missing' }
+    }
+    if (-not ($sctx.SlotCaptureList -is [System.Windows.Controls.ComboBox])) { throw 'capture list must be a real ComboBox' }
+    foreach ($tb in @($sctx.SlotNameBox, $sctx.SlotExeBox, $sctx.SlotWorkDirBox, $sctx.SlotArgsBox, $sctx.SlotProcBox, $sctx.SlotClassBox, $sctx.SlotKeywordsBox, $sctx.WebNameBox, $sctx.WebUrlBox)) {
+        if (-not ($tb -is [System.Windows.Controls.TextBox])) { throw 'slot input is not a real TextBox' }
+    }
+    foreach ($cb in @($sctx.SlotCloseOnExitCheck, $sctx.SlotShortcutCheck, $sctx.SlotGhostCheck)) {
+        if (-not ($cb -is [System.Windows.Controls.CheckBox])) { throw 'slot flag is not a real CheckBox' }
+    }
+
+    # ── 高亮：当前槽位按钮用主题强调色实心，其它不是
+    $accentHex = ([System.Windows.Media.ColorConverter]::ConvertFromString([string]$sctx.Theme.Accent)).ToString()
+    if ($sctx.EditSlotButtons['antigravity'].Background.Color.ToString() -ne $accentHex) { throw 'current slot button is not highlighted with the accent colour' }
+    if ($sctx.EditSlotButtons['gemini'].Background.Color.ToString() -eq $accentHex) { throw 'non-current slot button must not be highlighted' }
+
+    # ── 切换槽位：只回填、不落盘
+    $jsonBefore = if (Test-Path -LiteralPath $cfgPath) { [System.IO.File]::ReadAllText($cfgPath) } else { '' }
+    Click-Btn $sctx.EditSlotButtons['gemini']
+    Pump 100
+    if ([string]$sctx.EditSlotId -ne 'gemini') { throw "slot switch did not take effect: $($sctx.EditSlotId)" }
+    if ([string]$sctx.SlotNameBox.Text -ne [string]$ctx.State.Config.Tools.gemini.DisplayName) { throw "gemini name not refilled: [$($sctx.SlotNameBox.Text)]" }
+    if ([string]$sctx.SlotExeBox.Text -ne [string]$ctx.State.Config.Tools.gemini.ExePath) { throw "gemini exe not refilled: [$($sctx.SlotExeBox.Text)]" }
+    if ([string]$sctx.SlotProcBox.Text -ne 'msedge') { throw "gemini process not refilled: [$($sctx.SlotProcBox.Text)]" }
+    if ([string]$sctx.WebUrlBox.Text -ne [string]$ctx.State.Config.Tools.gemini.Url) { throw "gemini url not refilled: [$($sctx.WebUrlBox.Text)]" }
+    if ($sctx.WebPanel.Visibility -ne [System.Windows.Visibility]::Visible) { throw 'gemini is a WebApp, web panel must be visible' }
+    if ($sctx.DesktopPanel.Visibility -ne [System.Windows.Visibility]::Collapsed) { throw 'gemini is a WebApp, desktop panel must be collapsed' }
+    if ([string]$sctx.WebProfileDirText.Text -notmatch 'edge-gemini-profile') { throw "gemini isolated dir text wrong: [$($sctx.WebProfileDirText.Text)]" }
+
+    Click-Btn $sctx.EditSlotButtons['antigravity']
+    Pump 100
+    if ([string]$sctx.EditSlotId -ne 'antigravity') { throw 'slot switch back failed' }
+    if ([string]$sctx.SlotNameBox.Text -ne 'Antigravity') { throw "antigravity name not refilled: [$($sctx.SlotNameBox.Text)]" }
+    if ($sctx.DesktopPanel.Visibility -ne [System.Windows.Visibility]::Visible) { throw 'desktop slot must show the desktop panel' }
+    if ($sctx.WebPanel.Visibility -ne [System.Windows.Visibility]::Collapsed) { throw 'desktop slot must hide the web panel' }
+    if ([bool]$sctx.SlotCloseOnExitCheck.IsChecked -ne $true) { throw 'CloseOnExit default must be checked for antigravity' }
+    if ([bool]$sctx.SlotShortcutCheck.IsChecked -ne $false) { throw 'LaunchViaShortcut default must be unchecked for antigravity' }
+    if ([bool]$sctx.SlotGhostCheck.IsChecked -ne $false) { throw 'AllowGhostProcessCleanup default must be unchecked for antigravity' }
+    $jsonAfterSwitch = if (Test-Path -LiteralPath $cfgPath) { [System.IO.File]::ReadAllText($cfgPath) } else { '' }
+    if ($jsonAfterSwitch -ne $jsonBefore) { throw 'switching slots must never persist to config.json' }
+
+    # ── 一键抓取：注入窗口快照，按钮与下拉框仍是真控件
+    $sctx.CaptureWindowSource = {
+        @(
+            [PSCustomObject]@{ Hwnd = [IntPtr]0x51; Title = '记事本 - 未命名'; ProcessName = 'notepad'; ClassName = 'Notepad'; IsToolWindow = $false; WindowRect = [PSCustomObject]@{ Left = 0; Top = 0; Right = 900; Bottom = 700 }; ExePath = 'C:\Windows\System32\notepad.exe' },
+            [PSCustomObject]@{ Hwnd = [IntPtr]0x52; Title = 'Some Page - Microsoft Edge'; ProcessName = 'msedge'; ClassName = 'Chrome_WidgetWin_1'; IsToolWindow = $false; WindowRect = [PSCustomObject]@{ Left = 0; Top = 0; Right = 1200; Bottom = 800 }; ExePath = 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe' }
+        )
+    }
+    Click-Btn $sctx.SlotCaptureBtn
+    Pump 140
+    if ($sctx.SlotCaptureList.Items.Count -ne 2) { throw "capture list should carry 2 items, got $($sctx.SlotCaptureList.Items.Count)" }
+    $item0 = [string]$sctx.SlotCaptureList.Items[0]
+    $item1 = [string]$sctx.SlotCaptureList.Items[1]
+    if ($item0 -ne '记事本 - 未命名 [notepad]') { throw "capture item format wrong: [$item0]" }
+    if ($item1 -ne 'Some Page - Microsoft Edge [msedge]') { throw "capture item format wrong: [$item1]" }
+    if ([string]$sctx.SlotEditorHint.Text -notmatch '可抓取') { throw "capture hint not refreshed: [$($sctx.SlotEditorHint.Text)]" }
+
+    # 浏览器防呆分支：醒目行内提示、绝不把 msedge 套成桌面配置
+    $exeBeforeBrowserPick = [string]$sctx.SlotExeBox.Text
+    $sctx.SlotCaptureList.SelectedIndex = 1
+    Pump 100
+    if ([string]$sctx.SlotEditorStatus.Text -notmatch '浏览器窗口') { throw "browser hint missing: [$($sctx.SlotEditorStatus.Text)]" }
+    if ([string]$sctx.SlotEditorStatus.Text -notmatch '独立网页应用') { throw "browser hint must point at WebApp: [$($sctx.SlotEditorStatus.Text)]" }
+    if ([string]$sctx.SlotExeBox.Text -ne $exeBeforeBrowserPick) { throw 'browser capture must not overwrite the desktop exe path' }
+    if ([string]$sctx.SlotProcBox.Text -ne 'Antigravity') { throw 'browser capture must not overwrite the desktop process name' }
+
+    # 普通桌面窗：真实输入框全部回填
+    $sctx.SlotCaptureList.SelectedIndex = 0
+    Pump 100
+    if ([string]$sctx.SlotNameBox.Text -ne '记事本') { throw "desktop capture name wrong: [$($sctx.SlotNameBox.Text)]" }
+    if ([string]$sctx.SlotExeBox.Text -ne 'C:\Windows\System32\notepad.exe') { throw "desktop capture exe wrong: [$($sctx.SlotExeBox.Text)]" }
+    if ([string]$sctx.SlotWorkDirBox.Text -ne 'C:\Windows\System32') { throw "desktop capture workdir wrong: [$($sctx.SlotWorkDirBox.Text)]" }
+    if ([string]$sctx.SlotProcBox.Text -ne 'notepad') { throw "desktop capture process wrong: [$($sctx.SlotProcBox.Text)]" }
+    if ([string]$sctx.SlotClassBox.Text -ne 'Notepad') { throw "desktop capture class wrong: [$($sctx.SlotClassBox.Text)]" }
+    if ([string]$sctx.SlotKeywordsBox.Text -ne '记事本') { throw "desktop capture keywords wrong: [$($sctx.SlotKeywordsBox.Text)]" }
+
+    # ── 真控件改字段 + 点保存 → 落盘 + 顶栏胶囊热刷新
+    $sctx.SlotNameBox.Text = '记事本 Pro'
+    Click-Btn $sctx.SlotSaveBtn
+    Pump 800
+    if ([string]$sctx.SlotEditorStatus.Text -notmatch '已保存') { throw "save feedback missing: [$($sctx.SlotEditorStatus.Text)]" }
+    $disk = Read-WorkbenchConfig -Path $cfgPath
+    if ([string]$disk.Tools.antigravity.DisplayName -ne '记事本 Pro') { throw "DisplayName not persisted: [$($disk.Tools.antigravity.DisplayName)]" }
+    if ([string]$disk.Tools.antigravity.ExePath -ne 'C:\Windows\System32\notepad.exe') { throw 'ExePath not persisted' }
+    if ([string]$disk.Tools.antigravity.ProcessName -ne 'notepad') { throw 'ProcessName not persisted' }
+    if ([string]$disk.Tools.antigravity.WorkingDirectory -ne 'C:\Windows\System32') { throw 'WorkingDirectory not persisted' }
+    if ([bool]$disk.Tools.antigravity.CloseOnExit -ne $true) { throw 'CloseOnExit not persisted' }
+    $order = @(Get-ActiveSlotOrder -Config $ctx.State.Config)
+    $slotIdx = [array]::IndexOf($order, 'antigravity')
+    if ($slotIdx -lt 0) { throw 'antigravity missing from active slot order' }
+    $capsule = [string]$ctx.State.SlotButtons[$slotIdx].Content
+    if ($capsule -notmatch '记事本 Pro') { throw "top bar capsule did not hot refresh: [$capsule]" }
+    $tip = [string]$ctx.State.SlotButtons[$slotIdx].ToolTip
+    if ($tip -notmatch '记事本 Pro') { throw "capsule tooltip did not hot refresh: [$tip]" }
+
+    # ── 同轮回归：两条既有 STA 用例（前台防打扰 / 任务时长）零回归
+    & $sctx.SelectPage 4
+    Pump 140
+    if (-not $sctx.Segs.ContainsKey('TaskFocusPolicy')) { throw 'TaskFocusPolicy segment disappeared' }
+    if (-not $sctx.Segs.ContainsKey('TaskBusyDuration')) { throw 'TaskBusyDuration segment disappeared' }
+    $focusSeg = $sctx.Segs['TaskFocusPolicy']
+    $busySeg = $sctx.Segs['TaskBusyDuration']
+    if ((@($focusSeg.Items | ForEach-Object { [string]$_.Tag }) -join ',') -ne 'SmartAfk,Always,MuteFocused') { throw 'focus-policy segment tags regressed' }
+    if ((@($busySeg.Items | ForEach-Object { [string]$_.Tag }) -join ',') -ne '10,15,30,60') { throw 'busy-duration segment tags regressed' }
+    $focusAlways = @($focusSeg.Items | Where-Object { [string]$_.Tag -eq 'Always' })[0]
+    $focusAlways.IsChecked = $true
+    Pump 460
+    if ([string]$ctx.State.Config.TaskNotifyFocusPolicy -ne 'Always') { throw 'focus policy no longer applies at runtime' }
+    if ([string]$sctx.FocusPolicyHint.Text -notmatch '总是提醒') { throw 'focus policy hint no longer refreshes' }
+    if ((Read-WorkbenchConfig -Path $cfgPath).TaskNotifyFocusPolicy -ne 'Always') { throw 'focus policy no longer persists' }
+    $busy30 = @($busySeg.Items | Where-Object { [string]$_.Tag -eq '30' })[0]
+    $busy30.IsChecked = $true
+    Pump 460
+    if ([int]$ctx.State.Config.TaskBusyMinSeconds -ne 30) { throw 'busy duration no longer applies at runtime' }
+    if ([int](Read-WorkbenchConfig -Path $cfgPath).TaskBusyMinSeconds -ne 30) { throw 'busy duration no longer persists' }
+    if ([string](Read-WorkbenchConfig -Path $cfgPath).Tools.antigravity.DisplayName -ne '记事本 Pro') { throw 'slot edit lost after later saves' }
+} finally {
+    if ($null -ne $sctx) { try { Close-SettingsWindow -Context $sctx } catch { } }
+    if ($null -ne $ctx -and $null -ne $ctx.Window) { try { $ctx.State.IsExiting = $true; $ctx.Window.Close() } catch { } }
+    Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+'@
+        $tmpChild = Join-Path ([System.IO.Path]::GetTempPath()) ('wb_pester_slotcard_' + [Guid]::NewGuid().ToString('N') + '.ps1')
+        try {
+            [System.IO.File]::WriteAllText($tmpChild, $body, (New-Object System.Text.UTF8Encoding($true)))
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = 'powershell.exe'
+            $psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -STA -File `"$tmpChild`" -RootDir `"$root`""
+            $psi.UseShellExecute = $false
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            $psi.CreateNoWindow = $true
+            $p = [System.Diagnostics.Process]::Start($psi)
+            $outTask = $p.StandardOutput.ReadToEndAsync()
+            $errTask = $p.StandardError.ReadToEndAsync()
+            if (-not $p.WaitForExit(60000)) { try { $p.Kill() } catch { }; throw 'STA slot-card test timed out (>60s)' }
+            if ($p.ExitCode -ne 0) { throw "STA slot-card test failed ($($p.ExitCode)): $($errTask.Result) $($outTask.Result)" }
+        } finally {
+            Remove-Item -LiteralPath $tmpChild -Force -ErrorAction SilentlyContinue
+        }
+
+        # 源码接线：卡片保留在通用分页、抓取走既有纯函数、保存不新增旁路
+        $sw = [System.IO.File]::ReadAllText((Join-Path $srcDir 'SettingsWindow.ps1'), [System.Text.Encoding]::UTF8)
+        $sw.Contains("Title '槽位软件配置'") | Should Be $true
+        $sw.Contains('Get-CapturableWindows -Windows') | Should Be $true
+        $sw.Contains('Convert-CapturedWindowToSlotConfig -Window') | Should Be $true
+        $sw.Contains('Microsoft.Win32.OpenFileDialog') | Should Be $true
+        $sw.Contains('*.exe;*.lnk') | Should Be $true
+    }
+
+    It 'validates the WebApp URL inline and persists AppType / Url / IsolatedProfileDir without touching the gemini profile' {
+        $body = @'
+param([string]$RootDir)
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Windows.Forms
+. (Join-Path $RootDir 'src\WindowController.ps1')
+. (Join-Path $RootDir 'src\MasterTopBarUI.ps1')
+Initialize-Win32Native
+
+function Pump([int]$ms) {
+    $frame = New-Object System.Windows.Threading.DispatcherFrame
+    $t = New-Object System.Windows.Threading.DispatcherTimer
+    $t.Interval = [TimeSpan]::FromMilliseconds($ms)
+    $t.Add_Tick({ param($s, $e) $s.Stop(); $frame.Continue = $false })
+    $t.Start()
+    [System.Windows.Threading.Dispatcher]::PushFrame($frame)
+}
+
+function Click-Btn($b) {
+    if ($null -eq $b) { throw 'button to click is null' }
+    $ev = New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.Button]::ClickEvent)
+    $b.RaiseEvent($ev)
+}
+
+$tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ('wb_slotweb_' + [Guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
+$ctx = $null
+$sctx = $null
+try {
+    $cfgPath = Join-Path $tmpDir 'config.json'
+    $ctx = Build-MasterTopBarContext -ConfigPath $cfgPath -SkipInitialAlign -SkipProxyCheck
+    & $ctx.State.OpenSettings
+    Pump 260
+    $sctx = $ctx.State.SettingsCtx
+    if ($null -eq $sctx) { throw 'SettingsCtx null after OpenSettings' }
+    & $sctx.SelectPage 0
+    Pump 120
+
+    Click-Btn $sctx.EditSlotButtons['workbuddy']
+    Pump 120
+    if ([string]$sctx.EditSlotId -ne 'workbuddy') { throw "slot switch failed: [$($sctx.EditSlotId)]" }
+    if ($sctx.DesktopPanel.Visibility -ne [System.Windows.Visibility]::Visible) { throw 'workbuddy starts as a desktop app' }
+
+    # 切到独立网页应用：面板立即互换
+    $seg = $sctx.Segs['SlotAppType']
+    $rbWeb = @($seg.Items | Where-Object { [string]$_.Tag -eq 'WebApp' })[0]
+    if ($null -eq $rbWeb) { throw 'WebApp option missing from the segment' }
+    $rbWeb.IsChecked = $true
+    Pump 140
+    if ($sctx.WebPanel.Visibility -ne [System.Windows.Visibility]::Visible) { throw 'web panel must show after switching to WebApp' }
+    if ($sctx.DesktopPanel.Visibility -ne [System.Windows.Visibility]::Collapsed) { throw 'desktop panel must collapse after switching to WebApp' }
+    if ([string]$sctx.WebProfileDirText.Text -notmatch 'edge-slot-workbuddy-profile') { throw "isolated dir preview wrong: [$($sctx.WebProfileDirText.Text)]" }
+
+    # 非法网址：行内红字拦下，绝不落盘
+    $jsonBefore = if (Test-Path -LiteralPath $cfgPath) { [System.IO.File]::ReadAllText($cfgPath) } else { '' }
+    $sctx.WebNameBox.Text = '我的网页应用'
+    $sctx.WebUrlBox.Text = 'gemini.google.com/app'
+    Click-Btn $sctx.SlotSaveBtn
+    Pump 620
+    $errText = [string]$sctx.SlotEditorStatus.Text
+    if ($errText -notmatch 'http') { throw "invalid url must be rejected inline: [$errText]" }
+    $errHex = $sctx.SlotEditorStatus.Foreground.Color.ToString()
+    $redHex = ([System.Windows.Media.ColorConverter]::ConvertFromString('#F87171')).ToString()
+    if ($errHex -ne $redHex) { throw "inline validation error must be red: [$errHex]" }
+    $jsonAfterBad = if (Test-Path -LiteralPath $cfgPath) { [System.IO.File]::ReadAllText($cfgPath) } else { '' }
+    if ($jsonAfterBad -ne $jsonBefore) { throw 'a rejected WebApp form must not touch config.json' }
+    $diskBad = Read-WorkbenchConfig -Path $cfgPath
+    if ([string]$diskBad.Tools.workbuddy.AppType -ne 'Desktop') { throw "AppType must stay Desktop after rejection: [$($diskBad.Tools.workbuddy.AppType)]" }
+    if (-not [string]::IsNullOrWhiteSpace([string]$diskBad.Tools.workbuddy.Url)) { throw "Url must stay empty after rejection: [$($diskBad.Tools.workbuddy.Url)]" }
+
+    # 合法网址：AppType / Url / IsolatedProfileDir 正确写入
+    $sctx.WebUrlBox.Text = 'https://example.com/app'
+    Click-Btn $sctx.SlotSaveBtn
+    Pump 820
+    $okText = [string]$sctx.SlotEditorStatus.Text
+    if ($okText -notmatch '已保存') { throw "valid url must save: [$okText]" }
+    $disk = Read-WorkbenchConfig -Path $cfgPath
+    if ([string]$disk.Tools.workbuddy.AppType -ne 'WebApp') { throw "AppType not persisted: [$($disk.Tools.workbuddy.AppType)]" }
+    if ([string]$disk.Tools.workbuddy.Url -ne 'https://example.com/app') { throw "Url not persisted: [$($disk.Tools.workbuddy.Url)]" }
+    if ([string]$disk.Tools.workbuddy.DisplayName -ne '我的网页应用') { throw "DisplayName not persisted: [$($disk.Tools.workbuddy.DisplayName)]" }
+    if ([string]$disk.Tools.workbuddy.IsolatedProfileDir -notlike '*WorkbenchData\edge-slot-workbuddy-profile') { throw "IsolatedProfileDir not assigned: [$($disk.Tools.workbuddy.IsolatedProfileDir)]" }
+    if ([string]$disk.Tools.gemini.IsolatedProfileDir -notlike '*WorkbenchData\edge-gemini-profile') { throw "gemini profile dir was disturbed: [$($disk.Tools.gemini.IsolatedProfileDir)]" }
+    if ([string]$disk.Tools.gemini.AppType -ne 'WebApp') { throw "gemini AppType was disturbed: [$($disk.Tools.gemini.AppType)]" }
+    $launchArgs = Resolve-ToolLaunchArguments -Config $disk -ToolId 'workbuddy' -BaseArguments ''
+    if ($launchArgs -notmatch '--app="https://example\.com/app"') { throw "WebApp launch args wrong: [$launchArgs]" }
+    if ($launchArgs -notmatch '--user-data-dir=') { throw "WebApp launch args must carry the isolated profile: [$launchArgs]" }
+} finally {
+    if ($null -ne $sctx) { try { Close-SettingsWindow -Context $sctx } catch { } }
+    if ($null -ne $ctx -and $null -ne $ctx.Window) { try { $ctx.State.IsExiting = $true; $ctx.Window.Close() } catch { } }
+    Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+'@
+        $tmpChild = Join-Path ([System.IO.Path]::GetTempPath()) ('wb_pester_slotweb_' + [Guid]::NewGuid().ToString('N') + '.ps1')
+        try {
+            [System.IO.File]::WriteAllText($tmpChild, $body, (New-Object System.Text.UTF8Encoding($true)))
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = 'powershell.exe'
+            $psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -STA -File `"$tmpChild`" -RootDir `"$root`""
+            $psi.UseShellExecute = $false
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            $psi.CreateNoWindow = $true
+            $p = [System.Diagnostics.Process]::Start($psi)
+            $outTask = $p.StandardOutput.ReadToEndAsync()
+            $errTask = $p.StandardError.ReadToEndAsync()
+            if (-not $p.WaitForExit(60000)) { try { $p.Kill() } catch { }; throw 'STA WebApp slot test timed out (>60s)' }
+            if ($p.ExitCode -ne 0) { throw "STA WebApp slot test failed ($($p.ExitCode)): $($errTask.Result) $($outTask.Result)" }
+        } finally {
+            Remove-Item -LiteralPath $tmpChild -Force -ErrorAction SilentlyContinue
+        }
+
+        # 源码接线：网页面板的行内校验必须是「先校验后落盘」
+        $sw = [System.IO.File]::ReadAllText((Join-Path $srcDir 'SettingsWindow.ps1'), [System.Text.Encoding]::UTF8)
+        $sw.Contains('https?://') | Should Be $true
+        $sw.Contains('Get-SlotIsolatedProfileDir -Config $ctx.Config -ToolId $tid') | Should Be $true
+        $sw.Contains("GroupName 'SlotAppType'") | Should Be $true
+    }
+}
+
+Describe 'Top bar capsules for disabled slots (停用槽位后胶囊收敛 / 勾选框对齐)' {
+    It 'hides and blanks out-of-range capsules in real machine order (stop DSH, then WorkBuddy) and keeps the slot checkboxes in the right-hand column' {
+        $body = @'
+param([string]$RootDir)
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Windows.Forms
+. (Join-Path $RootDir 'src\WindowController.ps1')
+. (Join-Path $RootDir 'src\MasterTopBarUI.ps1')
+Initialize-Win32Native
+
+function Pump([int]$ms) {
+    $frame = New-Object System.Windows.Threading.DispatcherFrame
+    $t = New-Object System.Windows.Threading.DispatcherTimer
+    $t.Interval = [TimeSpan]::FromMilliseconds($ms)
+    $t.Add_Tick({ param($s, $e) $s.Stop(); $frame.Continue = $false })
+    $t.Start()
+    [System.Windows.Threading.Dispatcher]::PushFrame($frame)
+}
+
+function Click-Check($cb) {
+    if ($null -eq $cb) { throw 'checkbox to click is null' }
+    $ev = New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.Primitives.ButtonBase]::ClickEvent)
+    $cb.RaiseEvent($ev)
+}
+
+function Get-VisibleCapsules($state) {
+    return @($state.SlotButtons | Where-Object { $_.Visibility -eq [System.Windows.Visibility]::Visible })
+}
+
+
+$tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ('wb_capsules_' + [Guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
+$ctx = $null
+$sctx = $null
+try {
+    $cfgPath = Join-Path $tmpDir 'config.json'
+    $ctx = Build-MasterTopBarContext -ConfigPath $cfgPath -SkipInitialAlign -SkipProxyCheck
+    & $ctx.State.OpenSettings
+    Pump 300
+    $sctx = $ctx.State.SettingsCtx
+    if ($null -eq $sctx) { throw 'SettingsCtx null after OpenSettings' }
+    & $sctx.SelectPage 0
+    Pump 200
+    $sctx.Window.UpdateLayout()
+
+    # ── 0) 设置页勾选框：必须挂在右侧控件列（右对齐），绝不与左侧换行提示同列
+    $slotCard = @($sctx.SearchCards | Where-Object { [string]$_.Keywords -match '槽位 启用 停用' })[0]
+    if ($null -eq $slotCard) { throw '槽位启停 card missing' }
+    $slotCardW = [double]$slotCard.Border.ActualWidth
+    if ($slotCardW -le 0) { throw '槽位启停 card has no width' }
+    foreach ($tidUi in @('antigravity', 'gemini', 'dsh', 'workbuddy')) {
+        $cbUi = $sctx.SlotChecks[$tidUi]
+        if ($null -eq $cbUi) { throw "slot checkbox missing: $tidUi" }
+        if ($null -eq $cbUi.Template) { throw "slot checkbox $tidUi has no SettingCheck template" }
+        $hostPanel = $cbUi.Parent
+        if ($null -eq $hostPanel) { throw "slot checkbox $tidUi is not attached" }
+        if ([string]$hostPanel.HorizontalAlignment -ne 'Right') { throw "slot checkbox $tidUi host must be right aligned, got $($hostPanel.HorizontalAlignment)" }
+        $rowPanel = $hostPanel.Parent
+        if ($null -eq $rowPanel) { throw "slot checkbox row missing: $tidUi" }
+        $leftStack = $rowPanel.Children[0]
+        if (@($leftStack.Children) -contains $cbUi) { throw "slot checkbox $tidUi still sits in the wrapped hint column" }
+        $pos = $cbUi.TransformToAncestor($slotCard.Border).Transform((New-Object System.Windows.Point(0, 0)))
+        if ($pos.X -lt ($slotCardW * 0.6)) { throw "slot checkbox $tidUi not in right column: x=$([math]::Round($pos.X,1)) of $([math]::Round($slotCardW,1))" }
+        if (($pos.X + [double]$cbUi.ActualWidth) -lt ($slotCardW - 30)) { throw "slot checkbox $tidUi is not flush to the right edge: right=$([math]::Round($pos.X + [double]$cbUi.ActualWidth,1)) card=$([math]::Round($slotCardW,1))" }
+    }
+    # 布局启用开关：同一套右列规则
+    $layoutCard = @($sctx.SearchCards | Where-Object { [string]$_.Keywords -match '布局 启用 1x2' })[0]
+    if ($null -eq $layoutCard) { throw '布局启用开关 card missing' }
+    $layoutCardW = [double]$layoutCard.Border.ActualWidth
+    foreach ($m in @('Split1x2', 'Triple1Plus2', 'Triple1x3', 'Grid2x2')) {
+        $cbL = $sctx.LayoutChecks[$m]
+        if ($null -eq $cbL) { throw "layout checkbox missing: $m" }
+        if ([string]$cbL.Parent.HorizontalAlignment -ne 'Right') { throw "layout checkbox $m host must be right aligned" }
+        $posL = $cbL.TransformToAncestor($layoutCard.Border).Transform((New-Object System.Windows.Point(0, 0)))
+        if ($posL.X -lt ($layoutCardW * 0.6)) { throw "layout checkbox $m not in right column: x=$([math]::Round($posL.X,1))" }
+    }
+
+    # ── 1) 勾选态对比度：勾选=主题色实心+亮对勾；未勾选=深底+清晰描边+无对勾
+    $accentHex = $sctx.Window.Resources['SettingAccentBrush'].Color.ToString()
+    $faceHex = $sctx.Window.Resources['SettingCheckFaceBrush'].Color.ToString()
+    $borderHex = $sctx.Window.Resources['SettingCheckBorderBrush'].Color.ToString()
+    $cbDshProbe = $sctx.SlotChecks['dsh']
+    $cbDshProbe.ApplyTemplate() | Out-Null
+    $boxProbe = $cbDshProbe.Template.FindName('box', $cbDshProbe)
+    $tickProbe = $cbDshProbe.Template.FindName('tick', $cbDshProbe)
+    if ($null -eq $boxProbe -or $null -eq $tickProbe) { throw 'SettingCheck template parts missing' }
+    if (-not [bool]$cbDshProbe.IsChecked) { throw 'dsh should start enabled' }
+    if ($boxProbe.Background.Color.ToString() -ne $accentHex) { throw "checked box must use the accent fill, got $($boxProbe.Background.Color)" }
+    if ([string]$tickProbe.Visibility -ne 'Visible') { throw 'checked box must show the tick' }
+    if ($faceHex -eq '#FFFFFFFF') { throw 'unchecked face must never be a solid white square' }
+
+    # ── 2) 4 槽全开基线：4 个胶囊全部可见且文案唯一
+    $base = @(Get-VisibleCapsules $ctx.State)
+    if ($base.Count -ne 4) { throw "baseline should show 4 capsules, got $($base.Count)" }
+    $baseTexts = @($base | ForEach-Object { [string]$_.Content })
+    if (@($baseTexts | Select-Object -Unique).Count -ne 4) { throw "baseline capsule texts duplicate: $($baseTexts -join ' | ')" }
+    for ($i = 0; $i -lt 4; $i++) {
+        if ([string]$ctx.State.SlotButtons[$i].Tag -ne [string]$i) { throw "baseline capsule $i not bound to slot $i" }
+    }
+
+    # ── 3) 停用槽位 3（DSH）：真点勾选框 → 顶栏只剩 3 个胶囊，第 4 个强制收起并清空
+    $cbDsh = $sctx.SlotChecks['dsh']
+    $cbDsh.IsChecked = $false
+    Click-Check $cbDsh
+    Pump 900
+    if ([bool](Read-WorkbenchConfig -Path $cfgPath).Tools.dsh.Enabled) { throw 'Tools.dsh.Enabled not persisted false' }
+    $vis3 = @(Get-VisibleCapsules $ctx.State)
+    if ($vis3.Count -ne 3) { throw "after disabling slot 3 the bar must show 3 capsules, got $($vis3.Count)" }
+    $b3 = $ctx.State.SlotButtons[3]
+    if ($b3.Visibility -ne [System.Windows.Visibility]::Collapsed) { throw "capsule 3 must be Collapsed, got $($b3.Visibility)" }
+    if (-not [string]::IsNullOrWhiteSpace([string]$b3.Content)) { throw "capsule 3 content not cleared: [$($b3.Content)]" }
+    if (-not [string]::IsNullOrWhiteSpace([string]$b3.ToolTip)) { throw "capsule 3 tooltip not cleared: [$($b3.ToolTip)]" }
+    if (-not [string]::IsNullOrWhiteSpace([string]$b3.Tag)) { throw "capsule 3 tag not cleared: [$($b3.Tag)]" }
+    $texts3 = @($vis3 | ForEach-Object { [string]$_.Content })
+    if (@($texts3 | Select-Object -Unique).Count -ne 3) { throw "duplicate capsule text after disabling slot 3: $($texts3 -join ' | ')" }
+    if ((@($texts3) -join '|') -match 'DSH') { throw "disabled DSH still shown in the bar: $($texts3 -join ' | ')" }
+    # 未勾选态：深底 + 描边 + 无对勾
+    $cbDsh.ApplyTemplate() | Out-Null
+    $boxOff = $cbDsh.Template.FindName('box', $cbDsh)
+    $tickOff = $cbDsh.Template.FindName('tick', $cbDsh)
+    if ($boxOff.Background.Color.ToString() -ne $faceHex) { throw "unchecked box must use the dark face, got $($boxOff.Background.Color)" }
+    if ($boxOff.BorderBrush.Color.ToString() -ne $borderHex) { throw "unchecked box must keep a clear border, got $($boxOff.BorderBrush.Color)" }
+    if ([string]$tickOff.Visibility -ne 'Collapsed') { throw 'unchecked box must hide the tick' }
+
+    # ── 4) 再停用槽位 4（WorkBuddy）：只剩 2 个胶囊，第 3、第 4 全部收起并清空旧文案
+    $cbWb = $sctx.SlotChecks['workbuddy']
+    $cbWb.IsChecked = $false
+    Click-Check $cbWb
+    Pump 900
+    $disk = Read-WorkbenchConfig -Path $cfgPath
+    if ([bool]$disk.Tools.workbuddy.Enabled) { throw 'Tools.workbuddy.Enabled not persisted false' }
+    if ([bool]$disk.Tools.dsh.Enabled) { throw 'Tools.dsh.Enabled flag lost' }
+    $vis2 = @(Get-VisibleCapsules $ctx.State)
+    if ($vis2.Count -ne 2) { throw "after disabling slot 4 the bar must show 2 capsules, got $($vis2.Count)" }
+    foreach ($hid in @(2, 3)) {
+        $bh = $ctx.State.SlotButtons[$hid]
+        if ($bh.Visibility -ne [System.Windows.Visibility]::Collapsed) { throw "capsule $hid must be Collapsed, got $($bh.Visibility)" }
+        if (-not [string]::IsNullOrWhiteSpace([string]$bh.Content)) { throw "capsule $hid content not cleared: [$($bh.Content)]" }
+        if (-not [string]::IsNullOrWhiteSpace([string]$bh.ToolTip)) { throw "capsule $hid tooltip not cleared: [$($bh.ToolTip)]" }
+        if (-not [string]::IsNullOrWhiteSpace([string]$bh.Tag)) { throw "capsule $hid tag not cleared: [$($bh.Tag)]" }
+    }
+    $texts2 = @($vis2 | ForEach-Object { [string]$_.Content })
+    if (@($texts2 | Select-Object -Unique).Count -ne 2) { throw "duplicate capsule text after disabling slot 4: $($texts2 -join ' | ')" }
+    if ((@($texts2) -join '|') -match 'WorkBuddy|DSH') { throw "disabled slots still shown: $($texts2 -join ' | ')" }
+
+    # ── 5) 再切到 5:5（真机里出现「藏:WorkBuddy」重复的那一步）：可见胶囊仍是 2 个且不含旧文案
+    & $sctx.SetMode 'Split1x2'
+    Pump 700
+    $visSplit = @(Get-VisibleCapsules $ctx.State)
+    if ($visSplit.Count -ne 2) { throw "5:5 must show 2 capsules, got $($visSplit.Count)" }
+    $textsSplit = @($visSplit | ForEach-Object { [string]$_.Content })
+    if (@($textsSplit | Select-Object -Unique).Count -ne 2) { throw "5:5 capsule texts duplicate: $($textsSplit -join ' | ')" }
+    if ((@($textsSplit) -join '|') -match 'WorkBuddy|DSH') { throw "5:5 still carries stale slot text: $($textsSplit -join ' | ')" }
+    if ([string]$ctx.State.SlotButtons[0].Content -notmatch '左') { throw "5:5 capsule 0 should be tagged 左: [$($ctx.State.SlotButtons[0].Content)]" }
+    if ([string]$ctx.State.SlotButtons[1].Content -notmatch '右') { throw "5:5 capsule 1 should be tagged 右: [$($ctx.State.SlotButtons[1].Content)]" }
+    foreach ($hid2 in @(2, 3)) {
+        if ($ctx.State.SlotButtons[$hid2].Visibility -ne [System.Windows.Visibility]::Collapsed) { throw "5:5 capsule $hid2 must stay Collapsed" }
+        if (-not [string]::IsNullOrWhiteSpace([string]$ctx.State.SlotButtons[$hid2].Content)) { throw "5:5 capsule $hid2 leaked content" }
+    }
+
+    # ── 6) 隐藏/停用索引的点击、双击、Alt+N 必须严格静默（不越界、不误触发旧槽位）
+    $selBefore = [int]$ctx.State.SelectedSlot
+    $zoomBefore = [int]$ctx.State.ZoomedSlot
+    foreach ($hid3 in @(2, 3)) {
+        $evClick = New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.Primitives.ButtonBase]::ClickEvent)
+        $ctx.State.SlotButtons[$hid3].RaiseEvent($evClick)
+    }
+    Pump 200
+    if ([int]$ctx.State.SelectedSlot -ne $selBefore) { throw 'clicking a hidden capsule must not change the selection' }
+    if ([int]$ctx.State.ZoomedSlot -ne $zoomBefore) { throw 'clicking a hidden capsule must not zoom anything' }
+    & $ctx.State.FocusSlotByIndex 2
+    & $ctx.State.FocusSlotByIndex 3
+    & $ctx.State.FocusSlotByIndex 9
+    & $ctx.State.ToggleSlotZoom 3
+    Pump 120
+    if ([int]$ctx.State.ZoomedSlot -ne $zoomBefore) { throw 'Alt+4 on a disabled slot must be ignored' }
+    Write-Output 'CAPSULE-ASSERTIONS-OK'
+} finally {
+    if ($null -ne $sctx) { try { Close-SettingsWindow -Context $sctx } catch { } }
+    if ($null -ne $ctx -and $null -ne $ctx.Window) { try { $ctx.State.IsExiting = $true; $ctx.Window.Close() } catch { } }
+    Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+'@
+        $tmpChild = Join-Path ([System.IO.Path]::GetTempPath()) ('wb_pester_capsules_' + [Guid]::NewGuid().ToString('N') + '.ps1')
+        try {
+            [System.IO.File]::WriteAllText($tmpChild, $body, (New-Object System.Text.UTF8Encoding($true)))
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = 'powershell.exe'
+            $psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -STA -File `"$tmpChild`" -RootDir `"$root`""
+            $psi.UseShellExecute = $false
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            $psi.CreateNoWindow = $true
+            $p = [System.Diagnostics.Process]::Start($psi)
+            $outTask = $p.StandardOutput.ReadToEndAsync()
+            $errTask = $p.StandardError.ReadToEndAsync()
+            if (-not $p.WaitForExit(60000)) { try { $p.Kill() } catch { }; throw 'STA capsule-hiding test timed out (>60s)' }
+            if ($p.ExitCode -ne 0) { throw "STA capsule-hiding test failed ($($p.ExitCode)): $($errTask.Result) $($outTask.Result)" }
+        } finally {
+            Remove-Item -LiteralPath $tmpChild -Force -ErrorAction SilentlyContinue
+        }
+
+        # 源码接线：胶囊刷新必须全量遍历 + 右列勾选框模板
+        $bar = [System.IO.File]::ReadAllText((Join-Path $srcDir 'MasterTopBarUI.ps1'), [System.Text.Encoding]::UTF8)
+        $bar.Contains('for ($i = 0; $i -lt $slotButtons.Count; $i++)') | Should Be $true
+        $bar.Contains('$btn.Visibility = [System.Windows.Visibility]::Collapsed') | Should Be $true
+        $bar.Contains("`$btn.ToolTip = `$null") | Should Be $true
+        $bar.Contains("`$btn.Tag = '") | Should Be $true
+        $sw = [System.IO.File]::ReadAllText((Join-Path $srcDir 'SettingsWindow.ps1'), [System.Text.Encoding]::UTF8)
+        $sw.Contains('x:Key="SettingCheck"') | Should Be $true
+        $sw.Contains("`$rowS.Host.HorizontalAlignment = [System.Windows.HorizontalAlignment]::Right") | Should Be $true
+        $sw.Contains("`$rowL.Host.HorizontalAlignment = [System.Windows.HorizontalAlignment]::Right") | Should Be $true
+    }
+}
+
+Describe 'Multi WebApp isolation (跨槽位认领红线 / 隔离实例判活 / 单槽清理)' {
+    It 'never claims another slot''s Edge window for a WebApp slot and still plans an isolated Launch' {
+        . (Join-Path $srcDir 'ConfigManager.ps1')
+        . (Join-Path $srcDir 'LayoutEngine.ps1')
+        . (Join-Path $srcDir 'WindowController.ps1')
+        . (Join-Path $srcDir 'StartupGuard.ps1')
+
+        $local = [Environment]::GetFolderPath('LocalApplicationData')
+        $wbDir = Join-Path $local 'WorkbenchData\edge-slot-workbuddy-profile'
+        $gemDir = Join-Path $local 'WorkbenchData\edge-gemini-profile'
+        $edgeExe = 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe'
+
+        $cfg = New-DefaultWorkbenchConfig
+        $cfg.Mode = 'Grid2x2'
+        $cfg.Tools.workbuddy.AppType = 'WebApp'
+        $cfg.Tools.workbuddy.DisplayName = '测试网页'
+        $cfg.Tools.workbuddy.Url = 'https://example.com'
+        $cfg.Tools.workbuddy.ProcessName = 'msedge'
+        $cfg.Tools.workbuddy.ExePath = $edgeExe
+        $cfg.Tools.workbuddy.IsolatedProfileDir = $wbDir
+        $cfg.Tools.gemini.IsolatedProfileDir = $gemDir
+
+        $rect = @{ Left = 0; Top = 40; Right = 1280; Bottom = 780 }
+        $dailyCmd = '"' + $edgeExe + '" --profile-directory=Default'
+        $gemCmd = '"' + $edgeExe + '" --app="https://gemini.google.com" --user-data-dir="' + $gemDir + '"'
+        $wbCmd = '"' + $edgeExe + '" --app="https://example.com" --user-data-dir="' + $wbDir + '"'
+
+        $dailyWin = [PSCustomObject]@{ Hwnd = [IntPtr]9001; Pid = 7001; ProcessName = 'msedge'; Title = 'Google 账号 和另外 9 个页面 - 个人 - Microsoft Edge'; ClassName = 'Chrome_WidgetWin_1'; ExePath = $edgeExe; CommandLine = $dailyCmd; WindowRect = [PSCustomObject]$rect; DwmFrameRect = [PSCustomObject]$rect }
+        $gemWin = [PSCustomObject]@{ Hwnd = [IntPtr]9002; Pid = 6001; ProcessName = 'msedge'; Title = '工作台维护 - Google Gemini'; ClassName = 'Chrome_WidgetWin_1'; ExePath = $edgeExe; CommandLine = $gemCmd; WindowRect = [PSCustomObject]$rect; DwmFrameRect = [PSCustomObject]$rect }
+        $wbWin = [PSCustomObject]@{ Hwnd = [IntPtr]9003; Pid = 5001; ProcessName = 'msedge'; Title = 'Example Domain'; ClassName = 'Chrome_WidgetWin_1'; ExePath = $edgeExe; CommandLine = $wbCmd; WindowRect = [PSCustomObject]$rect; DwmFrameRect = [PSCustomObject]$rect }
+
+        # 1) 只有日常 Edge + Gemini：新 WebApp 槽位必须 $null（绝不跨隔离目录回落）
+        (Select-ToolWindow -ToolId 'workbuddy' -ToolConfig $cfg.Tools.workbuddy -Windows @($dailyWin, $gemWin)) | Should BeNullOrEmpty
+        # 反向也不能串：Gemini 槽位不会认领 workbuddy 的窗口
+        (Select-ToolWindow -ToolId 'gemini' -ToolConfig $cfg.Tools.gemini -Windows @($wbWin, $dailyWin)) | Should BeNullOrEmpty
+        # 2) 带本槽位专属目录的窗口才认领
+        (Select-ToolWindow -ToolId 'workbuddy' -ToolConfig $cfg.Tools.workbuddy -Windows @($dailyWin, $gemWin, $wbWin)).Hwnd | Should Be ([IntPtr]9003)
+
+        # 3) 启动计划：日常 Edge / Gemini 常驻不得让新槽位误判 ReuseOnly
+        $procNames = @('Antigravity', 'DeepSeek Harness', 'WorkBuddy', 'msedge')
+        $tableOther = @(
+            [PSCustomObject]@{ Pid = 7001; ParentPid = 1; Name = 'msedge'; CommandLine = $dailyCmd },
+            [PSCustomObject]@{ Pid = 6001; ParentPid = 1; Name = 'msedge'; CommandLine = $gemCmd }
+        )
+        $plan = @(Get-LaunchPlan -Config $cfg -Windows @($dailyWin, $gemWin) -RunningProcessNames $procNames -ProcessTable $tableOther)
+        $wbStep = @($plan | Where-Object { [string]$_.ToolId -eq 'workbuddy' })[0]
+        ([string]$wbStep.Action) | Should Be 'Launch'
+        ([string]$wbStep.Arguments) | Should Match '--app="https://example\.com"'
+        ([string]$wbStep.Arguments) | Should Match ([regex]::Escape('--user-data-dir="' + $wbDir + '"'))
+        ([string]$wbStep.Arguments) | Should Match '--no-first-run'
+        ([string]$wbStep.FilePath) | Should Be $edgeExe
+        # Gemini 既有语义零回归：它的窗口在 -> ReuseOnly
+        (@($plan | Where-Object { [string]$_.ToolId -eq 'gemini' })[0].Action) | Should Be 'ReuseOnly'
+
+        # 4) 本槽位隔离实例已在跑 -> ReuseOnly（而不是再拉一个）
+        $tableOwn = $tableOther + @([PSCustomObject]@{ Pid = 5001; ParentPid = 1; Name = 'msedge'; CommandLine = $wbCmd })
+        $plan2 = @(Get-LaunchPlan -Config $cfg -Windows @($dailyWin, $gemWin, $wbWin) -RunningProcessNames $procNames -ProcessTable $tableOwn)
+        (@($plan2 | Where-Object { [string]$_.ToolId -eq 'workbuddy' })[0].Action) | Should Be 'ReuseOnly'
+
+        # 5) 启动护航补拉同样按隔离实例判活
+        $tidWs = @{ ToolId = 'workbuddy'; SlotIndex = 3; SlotOffline = $true; ProcessExists = $true; BootAgeMs = 9000 }
+        ([string](Get-StartupRelaunchDecision @tidWs -IsWebApp $true -IsolatedInstanceRunning $false).Action) | Should Be 'Relaunch'
+        ([string](Get-StartupRelaunchDecision @tidWs -IsWebApp $true -IsolatedInstanceRunning $true).Action) | Should Be 'Wake'
+        ([string](Get-StartupRelaunchDecision @tidWs -IsWebApp $true -IsolatedInstanceRunning $true).Reason) | Should Be 'isolated-instance-without-window'
+        # 非 WebApp 语义不变
+        ([bool](Get-StartupRelaunchDecision -ToolId 'workbuddy' -SlotIndex 3 -SlotOffline $true -ProcessExists $true -BootAgeMs 6500 -AllowGhostProcessCleanup $true).KillFirst) | Should Be $true
+        ([string](Get-StartupRelaunchDecision -ToolId 'gemini' -SlotIndex 1 -SlotOffline $true -ProcessExists $true -BootAgeMs 9000).Reason) | Should Be 'shared-browser-protected'
+
+        # 6) 补拉用的启动步骤必须自带隔离参数
+        $step = New-ToolLaunchStep -Config $cfg -ToolId 'workbuddy'
+        ([string]$step.Arguments) | Should Match '--app="https://example\.com"'
+        ([string]$step.Arguments) | Should Match ([regex]::Escape('--user-data-dir="' + $wbDir + '"'))
+        # 桌面槽位不受影响
+        ([string](New-ToolLaunchStep -Config $cfg -ToolId 'dsh').Arguments) | Should Be ([string]$cfg.Tools.dsh.Arguments)
+    }
+
+    It 'scopes Stop-IsolatedWebAppProcesses to one slot and exempts Gemini plus daily Edge' {
+        . (Join-Path $srcDir 'ConfigManager.ps1')
+        . (Join-Path $srcDir 'LayoutEngine.ps1')
+        . (Join-Path $srcDir 'WindowController.ps1')
+
+        $local = [Environment]::GetFolderPath('LocalApplicationData')
+        $wbDir = Join-Path $local 'WorkbenchData\edge-slot-workbuddy-profile'
+        $gemDir = Join-Path $local 'WorkbenchData\edge-gemini-profile'
+        $edgeExe = 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe'
+
+        $cfg = New-DefaultWorkbenchConfig
+        $cfg.Tools.workbuddy.AppType = 'WebApp'
+        $cfg.Tools.workbuddy.DisplayName = '测试网页'
+        $cfg.Tools.workbuddy.Url = 'https://example.com'
+        $cfg.Tools.workbuddy.ProcessName = 'msedge'
+        $cfg.Tools.workbuddy.ExePath = $edgeExe
+        $cfg.Tools.workbuddy.IsolatedProfileDir = $wbDir
+        $cfg.Tools.gemini.IsolatedProfileDir = $gemDir
+
+        $table = @(
+            [PSCustomObject]@{ Pid = 5001; ParentPid = 1; Name = 'msedge'; CommandLine = ('"' + $edgeExe + '" --app="https://example.com" --user-data-dir="' + $wbDir + '"') },
+            [PSCustomObject]@{ Pid = 5002; ParentPid = 5001; Name = 'msedge'; CommandLine = ('"' + $edgeExe + '" --type=renderer --user-data-dir="' + $wbDir + '"') },
+            [PSCustomObject]@{ Pid = 6001; ParentPid = 1; Name = 'msedge'; CommandLine = ('"' + $edgeExe + '" --app="https://gemini.google.com" --user-data-dir="' + $gemDir + '"') },
+            [PSCustomObject]@{ Pid = 6002; ParentPid = 6001; Name = 'msedge'; CommandLine = ('"' + $edgeExe + '" --type=renderer --user-data-dir="' + $gemDir + '"') },
+            [PSCustomObject]@{ Pid = 7001; ParentPid = 1; Name = 'msedge'; CommandLine = ('"' + $edgeExe + '" --profile-directory=Default') }
+        )
+
+        # 1) 单槽：只结束 edge-slot-workbuddy-profile 的进程树（含子进程）
+        $hit1 = New-Object System.Collections.ArrayList
+        $kill1 = { param($procId, $tid) [void]$hit1.Add([string]$tid + ':' + [int]$procId); return $true }
+        $res1 = Stop-IsolatedWebAppProcesses -Config $cfg -ToolId 'workbuddy' -ProcessTable $table -KillAction $kill1
+        ([int]$res1.Killed) | Should Be 2
+        ((@($hit1) | Sort-Object) -join ',') | Should Be 'workbuddy:5001,workbuddy:5002'
+        ((@($res1.Scope) | Sort-Object) -join ',') | Should Be 'workbuddy'
+        ((@($res1.Pids) | Sort-Object) -join ',') | Should Be '5001,5002'
+        (@($hit1 | Where-Object { $_ -match '^gemini:' -or $_ -match ':7001$' }).Count) | Should Be 0
+
+        # 2) 整组：workbuddy + gemini 各自按专属目录清理，日常 Edge 100% 豁免
+        $hit2 = New-Object System.Collections.ArrayList
+        $kill2 = { param($procId, $tid) [void]$hit2.Add([string]$tid + ':' + [int]$procId); return $true }
+        $res2 = Stop-IsolatedWebAppProcesses -Config $cfg -ProcessTable $table -KillAction $kill2
+        ([int]$res2.Killed) | Should Be 4
+        ((@($hit2) | Sort-Object) -join ',') | Should Be 'gemini:6001,gemini:6002,workbuddy:5001,workbuddy:5002'
+        (@($hit2 | Where-Object { $_ -match ':7001$' }).Count) | Should Be 0
+
+        # 3) 整组退出尊重 CloseOnExit=false：Gemini 显式不跟随关闭时保留
+        $cfg.Tools.gemini.CloseOnExit = $false
+        $hit3 = New-Object System.Collections.ArrayList
+        $kill3 = { param($procId, $tid) [void]$hit3.Add([string]$tid + ':' + [int]$procId); return $true }
+        $res3 = Stop-IsolatedWebAppProcesses -Config $cfg -ProcessTable $table -KillAction $kill3
+        ((@($hit3) | Sort-Object) -join ',') | Should Be 'workbuddy:5001,workbuddy:5002'
+        ((@($res3.Scope) | Sort-Object) -join ',') | Should Be 'workbuddy'
+
+        # 4) 单槽主动关闭不受 CloseOnExit 影响（用户就是要点这个槽位的「关闭此应用」）
+        $hit4 = New-Object System.Collections.ArrayList
+        $kill4 = { param($procId, $tid) [void]$hit4.Add([string]$tid + ':' + [int]$procId); return $true }
+        $res4 = Stop-IsolatedWebAppProcesses -Config $cfg -ToolId 'gemini' -ProcessTable $table -KillAction $kill4
+        ((@($hit4) | Sort-Object) -join ',') | Should Be 'gemini:6001,gemini:6002'
+        ([int]$res4.Killed) | Should Be 2
+        (@($hit4 | Where-Object { $_ -match '^workbuddy:' -or $_ -match ':7001$' }).Count) | Should Be 0
+    }
+}
+
+Describe 'Layout mode button (真按钮点击轮换)' {
+    It 'cycles through every enabled layout on real Click events and never gets stuck on 2×2' {
+        $body = @'
+param([string]$RootDir)
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Windows.Forms
+. (Join-Path $RootDir 'src\WindowController.ps1')
+. (Join-Path $RootDir 'src\MasterTopBarUI.ps1')
+Initialize-Win32Native
+
+function Pump([int]$ms) {
+    $frame = New-Object System.Windows.Threading.DispatcherFrame
+    $t = New-Object System.Windows.Threading.DispatcherTimer
+    $t.Interval = [TimeSpan]::FromMilliseconds($ms)
+    $t.Add_Tick({ param($s, $e) $s.Stop(); $frame.Continue = $false })
+    $t.Start()
+    [System.Windows.Threading.Dispatcher]::PushFrame($frame)
+}
+function Click-Btn($b) {
+    if ($null -eq $b) { throw 'button is null' }
+    $ev = New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.Button]::ClickEvent)
+    $b.RaiseEvent($ev)
+}
+
+$tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ('wb_modebtn_' + [Guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
+$ctx = $null
+try {
+    $cfgPath = Join-Path $tmpDir 'config.json'
+    $ctx = Build-MasterTopBarContext -ConfigPath $cfgPath -SkipInitialAlign -SkipProxyCheck
+    Pump 200
+
+    $btn = $ctx.State.Controls['BtnMode']
+    if ($null -eq $btn) { throw 'BtnMode button missing from the top bar' }
+    if ([string]$btn.Visibility -ne 'Visible') { throw "BtnMode not visible: $($btn.Visibility)" }
+
+    # 默认配置：Mode=Grid2x2，EnabledLayouts=[Split1x2, Triple1Plus2, Triple1x3, Grid2x2]
+    $enabled = @(Resolve-LayoutModeList -Layouts @($ctx.State.Config.EnabledLayouts))
+    if (($enabled -join ',') -ne 'Split1x2,Triple1Plus2,Triple1x3,Grid2x2') { throw "unexpected enabled list: $($enabled -join ',')" }
+    if ((Get-LayoutModeCanonical -Mode ([string]$ctx.State.Config.Mode)) -ne 'Grid2x2') { throw "unexpected initial mode: $($ctx.State.Config.Mode)" }
+    if ([string]$btn.Content -ne '布局: 2×2') { throw "initial label wrong: [$($btn.Content)]" }
+
+    $expectModes = @('Split1x2', 'Triple1Plus2', 'Triple1x3', 'Grid2x2')
+    $expectLabels = @('5:5', '1+2', '1×3', '2×2')
+    $seen = @()
+    for ($i = 0; $i -lt 4; $i++) {
+        $prev = [string]$ctx.State.Config.Mode
+        Click-Btn $btn
+        Pump 320
+        $mode = [string]$ctx.State.Config.Mode
+        $label = [string]$btn.Content
+        $seen += $mode
+        if ($mode -eq $prev) { throw "click $($i + 1) did not change the mode (stuck at $mode)" }
+        if ($mode -ne [string]$expectModes[$i]) { throw "click $($i + 1) mode=$mode expect $($expectModes[$i])" }
+        if ($label -ne ('布局: ' + [string]$expectLabels[$i])) { throw "click $($i + 1) label=[$label] expect [布局: $($expectLabels[$i])]" }
+        # 落盘必须同步（Save→Merge 不得把 Triple 布局回退成 Grid2x2）
+        $disk = Read-WorkbenchConfig -Path $cfgPath
+        if ([string]$disk.Mode -ne [string]$expectModes[$i]) { throw "click $($i + 1) persisted mode=$($disk.Mode) expect $($expectModes[$i])" }
+        # 运行时订单也要跟着配置走
+        $orderNow = @(Get-ActiveSlotOrder -Config $ctx.State.Config)
+        if ($orderNow.Count -lt 2) { throw "click $($i + 1) produced an empty slot order" }
+    }
+    if ((@($seen) -join ',') -ne ($expectModes -join ',')) { throw "full cycle wrong: $($seen -join ',')" }
+    if (@($seen | Select-Object -Unique).Count -ne 4) { throw "did not rotate through all 4 layouts: $($seen -join ',')" }
+
+    # ToolTip 写明轮换顺序
+    $tip = [string]$btn.ToolTip
+    if ($tip -notmatch '5:5') { throw "tooltip missing cycle order: [$tip]" }
+    if ($tip -notmatch '1\+2') { throw "tooltip missing 1+2: [$tip]" }
+
+    # 仅启用 1 个布局：不再空转，ToolTip 明确提示去设置里多勾选
+    $ctx.State.Config.EnabledLayouts = @('Grid2x2')
+    & $ctx.State.RefreshBarUI
+    Pump 120
+    $beforeOne = [string]$ctx.State.Config.Mode
+    Click-Btn $btn
+    Pump 200
+    if ([string]$ctx.State.Config.Mode -ne $beforeOne) { throw 'click with a single enabled layout must not change the mode' }
+    if ([string]$btn.ToolTip -notmatch '仅启用 1 个布局') { throw "single-layout tooltip missing: [$($btn.ToolTip)]" }
+    $statusText = [string]$ctx.State.Controls['TxtStatus'].Text
+    if ($statusText -notmatch '仅启用 1 个布局') { throw "single-layout status hint missing: [$statusText]" }
+
+    Write-Output 'MODE-BUTTON-OK'
+} finally {
+    if ($null -ne $ctx -and $null -ne $ctx.Window) {
+        try { $ctx.State.IsExiting = $true; $ctx.Window.Close() } catch { }
+    }
+    Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+'@
+        $tmpChild = Join-Path ([System.IO.Path]::GetTempPath()) ('wb_pester_modebtn_' + [Guid]::NewGuid().ToString('N') + '.ps1')
+        try {
+            [System.IO.File]::WriteAllText($tmpChild, $body, (New-Object System.Text.UTF8Encoding($true)))
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = 'powershell.exe'
+            $psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -STA -File `"$tmpChild`" -RootDir `"$root`""
+            $psi.UseShellExecute = $false
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            $psi.CreateNoWindow = $true
+            $p = [System.Diagnostics.Process]::Start($psi)
+            $outTask = $p.StandardOutput.ReadToEndAsync()
+            $errTask = $p.StandardError.ReadToEndAsync()
+            if (-not $p.WaitForExit(60000)) { try { $p.Kill() } catch { }; throw 'STA layout-mode button test timed out (>60s)' }
+            if ($p.ExitCode -ne 0) { throw "STA layout-mode button test failed ($($p.ExitCode)): $($errTask.Result) $($outTask.Result)" }
+        } finally {
+            Remove-Item -LiteralPath $tmpChild -Force -ErrorAction SilentlyContinue
+        }
+
+        # 源码接线：Merge 必须接受 Triple 布局；按钮每次点击实时读白名单
+        $cm = [System.IO.File]::ReadAllText((Join-Path $srcDir 'ConfigManager.ps1'), [System.Text.Encoding]::UTF8)
+        $cm.Contains("'^(?i)triple1plus2$' { `$canonMode = 'Triple1Plus2' }") | Should Be $true
+        $cm.Contains("'^(?i)triple1x3$' { `$canonMode = 'Triple1x3' }") | Should Be $true
+        $bar = [System.IO.File]::ReadAllText((Join-Path $srcDir 'MasterTopBarUI.ps1'), [System.Text.Encoding]::UTF8)
+        $bar.Contains('Resolve-LayoutModeList -Layouts @($state.Config.EnabledLayouts)') | Should Be $true
+        $bar.Contains('Get-NextLayoutMode -Current $prevMode -Enabled $allow') | Should Be $true
+    }
+}

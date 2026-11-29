@@ -1,0 +1,44 @@
+# Runtime logs and transient state
+*.log
+logs/
+exstyle_backup.json
+
+# Temporary and backup files
+*.tmp
+*.bak
+*.swp
+*~
+
+# IDE and OS generated files
+.vs/
+.vscode/
+*.user
+*.suo
+Thumbs.db
+desktop.ini
+
+# Build / test artifacts
+TestResults/
+__pycache__/
+
+# Local machine state (keep the repo portable & free of local usernames/paths)
+# config.json holds absolute exe paths / proxy script path of THIS machine.
+# Tracked template instead: config.example.json
+config.json
+
+# User-supplied avatar images (only the doc stub is tracked)
+assets/avatars/*
+!assets/avatars/README.txt
+
+# Build output is NOT tracked: build locally via src/Build-Assets.ps1
+# (assets/workbench.ico stays tracked so the exe can be rebuilt/re-signed reproducibly)
+Workbench.exe
+*.bak*
+*.orig
+
+# Local debug notes / work journal (kept in the working tree, never published)
+WORKLOG.md
+
+
+# 原生编译缓存（Win32Native 哈希 dll）
+cache/

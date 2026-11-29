@@ -1,0 +1,178 @@
+{
+    "AppDisplayName":  "Agent工作台",
+    "Mode":  "Grid2x2",
+    "EnabledLayouts":  [
+                           "Split1x2",
+                           "Triple1Plus2",
+                           "Triple1x3",
+                           "Grid2x2"
+                       ],
+    "PrimaryRatio":  0.58,
+    "GridSplitX":  0.5,
+    "GridSplitY":  0.5,
+    "Hotkey":  "Ctrl+Alt+Space",
+    "AltTabToggleHotkey":  "Alt+Oem3",
+    "ZoomHotkey":  "Alt+Q",
+    "SlotHotkeys":  [
+                        "Alt+1",
+                        "Alt+2",
+                        "Alt+3",
+                        "Alt+4"
+                    ],
+    "LinkGroupEnabled":  true,
+    "SingleAltTabMode":  true,
+    "AutoLaunchOnStart":  false,
+    "ThemeName":  "DeepCharcoal",
+    "WindowCornerMode":  "Round",
+    "DragLockPolicy":  "Focus1Plus2Only",
+    "ActiveBorderGlow":  true,
+    "IpPrivacyMode":  "Masked",
+    "TopBarDeclutter":  true,
+    "CloseAction":  "ExitAndRestore",
+    "ExitCloseApps":  false,
+    "EnableNativeDllCache":  true,
+    "AutoAlignOnWake":  true,
+    "EnableLogRotation":  true,
+    "LogMaxSizeMB":  2,
+    "StartupSettleMs":  45000,
+    "EnableTaskWatcher":  true,
+    "TaskNotifyBadge":  true,
+    "TaskNotifySound":  false,
+    "TaskNotifyToast":  false,
+    "TaskNotifyWebhook":  false,
+    "WebhookProvider":  "WeCom",
+    "WebhookUrl":  "",
+    "TaskNotifyFocusPolicy":  "SmartAfk",
+    "TaskBusyMinSeconds":  15,
+    "TaskIdleConfirmSeconds":  4,
+    "GeminiIsolatedProfile":  true,
+    "EnableSlotPasteHotkeys":  true,
+    "SlotPasteHotkeys":  [
+                             "Alt+Shift+1",
+                             "Alt+Shift+2",
+                             "Alt+Shift+3",
+                             "Alt+Shift+4"
+                         ],
+    "AutoHideNoiseWindowTitles":  [
+                                      "dsh-market-index"
+                                  ],
+    "TopBarHeightDip":  26,
+    "PaneGapPx":  8,
+    "StagePaddingPx":  6,
+    "BackdropEnabled":  true,
+    "BackdropColor":  "#0D1017",
+    "ProxyGate":  {
+                      "ScriptPath":  "C:\\Path\\To\\ProxyGate\\ProxyGate.ps1",
+                      "ProxyPort":  7890,
+                      "AllowTun":  false,
+                      "App":  "antigravity"
+                  },
+    "Layouts":  {
+                    "Grid2x2":  [
+                                    "antigravity",
+                                    "gemini",
+                                    "dsh",
+                                    "workbuddy"
+                                ],
+                    "Focus1Plus2":  [
+                                        "antigravity",
+                                        "gemini",
+                                        "dsh",
+                                        "workbuddy"
+                                    ],
+                    "Split1x2":  [
+                                     "antigravity",
+                                     "gemini",
+                                     "dsh",
+                                     "workbuddy"
+                                 ],
+                    "Triple1Plus2":  [
+                                         "antigravity",
+                                         "gemini",
+                                         "dsh",
+                                         "workbuddy"
+                                     ],
+                    "Triple1x3":  [
+                                      "antigravity",
+                                      "gemini",
+                                      "dsh",
+                                      "workbuddy"
+                                  ]
+                },
+    "Tools":  {
+                  "antigravity":  {
+                                      "Id":  "antigravity",
+                                      "Enabled":  true,
+                                      "DisplayName":  "Antigravity",
+                                      "AccentColor":  "#3B82F6",
+                                      "ProcessName":  "Antigravity",
+                                      "ExePath":  "C:\\Path\\To\\Antigravity.exe",
+                                      "WorkingDirectory":  "C:\\Path\\To",
+                                      "LaunchViaShortcut":  false,
+                                      "Arguments":  "--force-device-scale-factor=1.25",
+                                      "UseProxyGate":  false,
+                                      "AllowGhostProcessCleanup":  false,
+                                      "AppType":  "Desktop",
+                                      "IsolatedProfileDir":  "",
+                                      "Url":  "",
+                                      "WindowClass":  "",
+                                      "TitleKeywords":  "",
+                                      "CloseOnExit":  true
+                                  },
+                  "gemini":  {
+                                 "Id":  "gemini",
+                                 "Enabled":  true,
+                                 "DisplayName":  "Gemini 网页版",
+                                 "AccentColor":  "#8B5CF6",
+                                 "ProcessName":  "msedge",
+                                 "ExePath":  "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
+                                 "WorkingDirectory":  "",
+                                 "LaunchViaShortcut":  false,
+                                 "Arguments":  "--app=https://gemini.google.com",
+                                 "UseProxyGate":  false,
+                                 "AllowGhostProcessCleanup":  false,
+                                 "AppType":  "WebApp",
+                                 "Url":  "https://gemini.google.com",
+                                 "IsolatedProfileDir":  "",
+                                 "CloseOnExit":  true
+                             },
+                  "dsh":  {
+                              "Id":  "dsh",
+                              "Enabled":  true,
+                              "DisplayName":  "DSH",
+                              "AccentColor":  "#06B6D4",
+                              "ProcessName":  "DeepSeek Harness",
+                              "ExePath":  "C:\\Path\\To\\DeepSeekHarness.exe",
+                              "WorkingDirectory":  "C:\\Path\\To",
+                              "LaunchViaShortcut":  false,
+                              "Arguments":  "--force-device-scale-factor=1.0",
+                              "UseProxyGate":  false,
+                              "AllowGhostProcessCleanup":  true,
+                              "AppType":  "Desktop",
+                              "IsolatedProfileDir":  "",
+                              "Url":  "",
+                              "WindowClass":  "",
+                              "TitleKeywords":  "",
+                              "CloseOnExit":  true
+                          },
+                  "workbuddy":  {
+                                    "Id":  "workbuddy",
+                                    "Enabled":  true,
+                                    "DisplayName":  "示例网页应用",
+                                    "AccentColor":  "#10B981",
+                                    "ProcessName":  "msedge",
+                                    "ExePath":  "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
+                                    "WorkingDirectory":  "",
+                                    "LaunchViaShortcut":  true,
+                                    "Arguments":  "",
+                                    "UseProxyGate":  false,
+                                    "AllowGhostProcessCleanup":  true,
+                                    "AppType":  "WebApp",
+                                    "IsolatedProfileDir":  "",
+                                    "Url":  "https://example.com",
+                                    "WindowClass":  "",
+                                    "TitleKeywords":  "",
+                                    "CloseOnExit":  true
+                                }
+              }
+}

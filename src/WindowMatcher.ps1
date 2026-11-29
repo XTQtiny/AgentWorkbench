@@ -1,0 +1,554 @@
+﻿#requires -Version 5.1
+Set-StrictMode -Version Latest
+
+function Get-WindowArea {
+    param($Win)
+    if ($null -eq $Win) { return 0 }
+    $r = $null
+    if ($Win.PSObject.Properties['DwmFrameRect'] -and $null -ne $Win.DwmFrameRect) {
+        $r = $Win.DwmFrameRect
+    } elseif ($Win.PSObject.Properties['WindowRect'] -and $null -ne $Win.WindowRect) {
+        $r = $Win.WindowRect
+    }
+    if ($null -eq $r) { return 1 }
+    $w = [Math]::Max(0, [int]$r.Right - [int]$r.Left)
+    $h = [Math]::Max(0, [int]$r.Bottom - [int]$r.Top)
+    return ($w * $h)
+}
+
+function Test-IsTinyNonMinimizedPopup {
+    param($Win)
+    if ($null -eq $Win) { return $false }
+    $r = if ($Win.PSObject.Properties['DwmFrameRect'] -and $null -ne $Win.DwmFrameRect) {
+        $Win.DwmFrameRect
+    } elseif ($Win.PSObject.Properties['WindowRect'] -and $null -ne $Win.WindowRect) {
+        $Win.WindowRect
+    } else {
+        $null
+    }
+    if ($null -eq $r) { return $false }
+    $ww = [int]$r.Right - [int]$r.Left
+    $wh = [int]$r.Bottom - [int]$r.Top
+    $isMin = ($Win.PSObject.Properties['IsMinimized'] -and [bool]$Win.IsMinimized)
+    return (-not $isMin -and ($ww -lt 360 -or $wh -lt 260))
+}
+
+function Test-IsConsoleClassWindow {
+    <# 控制台类窗口（含后台黑框 dsh-market-index）：任何槽位都不得认领，也不得被还原。 #>
+    param([AllowNull()] $Win = $null)
+    if ($null -eq $Win) { return $false }
+    $cls = ''
+    if ($Win.PSObject.Properties['ClassName']) { $cls = [string]$Win.ClassName }
+    if ([string]::IsNullOrWhiteSpace($cls)) { return $false }
+    return ($cls -in @('ConsoleWindowClass', 'CASCADIA_HOSTING_WINDOW_CLASS', 'PseudoConsoleWindow'))
+}
+
+function Test-GeminiIsolatedWindow {
+    <#
+      该窗口是否属于「独立隔离 profile」的 Edge 实例（命令行含 edge-gemini-profile）。
+      隔离实例是工作台用 --user-data-dir 拉起的专属浏览器，进对话后标题会变成
+      「对话名 - Google Gemini」，因此不能再按普通标签页的标题形状排除它。
+    #>
+    param(
+        [AllowNull()] $Win = $null,
+        [string]$ProfileMarker = 'edge-gemini-profile'
+    )
+    if ($null -eq $Win) { return $false }
+    if (-not $Win.PSObject.Properties['CommandLine']) { return $false }
+    $cmd = [string]$Win.CommandLine
+    if ([string]::IsNullOrWhiteSpace($cmd)) { return $false }
+    if ([string]::IsNullOrWhiteSpace($ProfileMarker)) { return $false }
+    try { return ($cmd -match [regex]::Escape($ProfileMarker)) } catch { return $false }
+}
+
+function Select-GeminiAppWindow {
+    param(
+        [AllowEmptyCollection()]
+        [array]$Windows = @()
+    )
+
+    $candidates = @()
+    foreach ($w in $Windows) {
+        if ($null -eq $w) { continue }
+        $proc = ([string]$w.ProcessName).ToLowerInvariant()
+        if ($proc -ne 'msedge') { continue }
+        # 控制台窗口（后台黑框）不归任何槽位
+        if (Test-IsConsoleClassWindow -Win $w) { continue }
+
+        # First hard gate: reject any Edge window that hosts browser tabs (UIAutomation TabItem)
+        if ($w.PSObject.Properties['HasBrowserTabBar'] -and [bool]$w.HasBrowserTabBar) {
+            continue
+        }
+
+        if (Test-IsTinyNonMinimizedPopup -Win $w) {
+            continue
+        }
+
+        $title = [string]$w.Title
+        if ([string]::IsNullOrWhiteSpace($title)) { continue }
+
+        # Strip invisible directional / zero-width chars Edge sometimes inserts before "Microsoft Edge"
+        $normalizedTitle = ($title -replace '[\u200B-\u200F\uFEFF]', '').Trim()
+
+        # 隔离 profile 的专属实例：标题里带对话名（「工作台维护 - Google Gemini」）也必须认领，
+        # 否则一进对话就被判离线（解绑 / 退出也关不掉）。判据是进程命令行里的独立目录，标题只要求含 gemini。
+        if (Test-GeminiIsolatedWindow -Win $w) {
+            if ($normalizedTitle -match '(?i)gemini') { $candidates += $w }
+            continue
+        }
+
+        # Reject standard multi-tab Edge browser windows strictly
+        if ($normalizedTitle -match 'Microsoft\s*Edge$') { continue }
+        if ($normalizedTitle -match 'Microsoft\s*Edge') { continue }
+        if ($normalizedTitle -match '和另外\s*\d+\s*个页面') { continue }
+        if ($normalizedTitle -match '\band\s+\d+\s+more\s+pages?\b') { continue }
+
+        # 浏览标签页的标题形如「<页面标题> - Google Gemini」；PWA 应用窗口标题就是站点名本身（Google Gemini）。
+        # 真机实证：普通标签页「工作台维护 - Google Gemini」被误认成 Gemini 应用窗口后，
+        # TaskWatcher 会把整个共享 Edge 的 CPU 算进 Gemini 槽位 —— 人根本没用 Gemini 也会推「任务完成」。
+        if ($normalizedTitle -match '(?i)^(.+?)\s*[-\u2013\u2014]\s*google\s*gemini\s*$') { continue }
+
+        if ($normalizedTitle -match '(?i)gemini') {
+            $candidates += $w
+        }
+    }
+
+    if ($candidates.Count -eq 0) { return $null }
+    return ($candidates | Sort-Object {
+        $score = 0
+        $t = ([string]$_.Title -replace '[\u200B-\u200F\uFEFF]', '').Trim()
+        if ($t -eq 'Google Gemini' -or $t -eq 'Gemini') { $score += 10000000 }
+        $score += [Math]::Min(5000000, (Get-WindowArea -Win $_))
+        $score
+    } -Descending | Select-Object -First 1)
+}
+
+function Select-ToolWindow {
+    param(
+        [Parameter(Mandatory = $true)] [string]$ToolId,
+        [Parameter(Mandatory = $true)] $ToolConfig,
+        [AllowEmptyCollection()]
+        [array]$Windows = @()
+    )
+
+    if ($ToolId -eq 'gemini') {
+        return Select-GeminiAppWindow -Windows $Windows
+    }
+
+    # WebApp 槽位（独立隔离 Edge）：候选窗口的命令行必须包含该槽位专属 --user-data-dir，
+    # 绝不跨隔离目录认领其它 WebApp 槽位（如 edge-gemini-profile），也绝不回落日常 Edge 窗口。
+    $isWebSlot = Test-SlotIsWebApp -Tool $ToolConfig -ToolId $ToolId
+
+    $targetProc = ([string]$ToolConfig.ProcessName).ToLowerInvariant()
+    $targetExe = ([string]$ToolConfig.ExePath).ToLowerInvariant()
+    # 规范化进程名（去掉空格/连字符/下划线/点）：兼容 "DeepSeek Harness" / "DeepSeekHarness" / "deepseek-harness"
+    $targetProcKey = ''
+    if (-not [string]::IsNullOrWhiteSpace($targetProc)) { $targetProcKey = ($targetProc -replace '[\s\-_\.]', '') }
+
+    $matchedList = New-Object System.Collections.ArrayList
+    foreach ($w in $Windows) {
+        if ($null -eq $w) { continue }
+        # 控制台窗口（后台黑框 dsh-market-index 等）不归任何槽位，避免被认领/对齐/还原
+        if (Test-IsConsoleClassWindow -Win $w) { continue }
+        # 隔离红线：WebApp 槽位只认带本槽位专属 --user-data-dir 的窗口，无命中则整体返回 $null
+        if ($isWebSlot -and -not (Test-SlotIsolatedWindow -Tool $ToolConfig -Window $w -ToolId $ToolId)) { continue }
+        $p = ([string]$w.ProcessName).ToLowerInvariant()
+        $e = if ($w.PSObject.Properties['ExePath']) { ([string]$w.ExePath).ToLowerInvariant() } else { '' }
+        $t = [string]$w.Title
+        $procKey = ''
+        if (-not [string]::IsNullOrWhiteSpace($p)) { $procKey = ($p -replace '[\s\-_\.]', '') }
+
+        $procHit = ($p -eq $targetProc) -or (-not [string]::IsNullOrWhiteSpace($targetProcKey) -and $procKey -eq $targetProcKey)
+        $titleOk = -not [string]::IsNullOrWhiteSpace($t)
+        if (-not $titleOk) {
+            # Electron 主窗口在启动/恢复初期可能暂无标题：进程名精确命中 + 尺寸够大 + 未最小化时仍认领，
+            # 否则「DSH 明明开着却一直离线」会复现。
+            $rr = $w.WindowRect
+            if ($null -ne $rr) {
+                $ww = [int]$rr.Right - [int]$rr.Left
+                $hh = [int]$rr.Bottom - [int]$rr.Top
+                $titleOk = ($procHit -and $ww -ge 400 -and $hh -ge 300 -and -not [bool]$w.IsMinimized)
+            }
+        }
+        if (-not $titleOk) { continue }
+        if ($procHit -or (-not [string]::IsNullOrWhiteSpace($targetExe) -and $e -eq $targetExe)) {
+            if ($ToolId -eq 'antigravity' -and $t -match 'ProxyGate') { continue }
+            if (Test-IsTinyNonMinimizedPopup -Win $w) { continue }
+
+            # Filter out WorkBuddy / DSH floating pets, mini widgets, notification bubbles, or tiny tray helper windows
+            if ($ToolId -in @('workbuddy', 'dsh')) {
+                if ($t -match '(?i)(悬浮|宠物|气泡|挂件|提醒|Overlay|Pet|Widget|Tray|Splash|Popup)') { continue }
+            }
+            [void]$matchedList.Add($w)
+        }
+    }
+
+    if ($matchedList.Count -eq 0) { return $null }
+    return ($matchedList | Sort-Object {
+        $score = [Math]::Min(5000000, (Get-WindowArea -Win $_))
+        if ([string]$_.ClassName -like 'Chrome_WidgetWin*') { $score += 2000000 }
+        $score
+    } -Descending | Select-Object -First 1)
+}
+
+function Get-ToolLaunchWorkingDirectory {
+    <#
+      工具启动工作目录：优先用配置里的 WorkingDirectory；缺省回退到 exe 所在目录。
+      实测依据：WorkBuddy 必须以「安装目录」作为 cwd 启动才能建窗（桌面/开始菜单快捷方式里的 WorkingDirectory 即该值）。
+    #>
+    param([Parameter(Mandatory = $true)] $ToolConfig)
+    if ($null -eq $ToolConfig) { return '' }
+    $wd = ''
+    if ($ToolConfig.PSObject.Properties['WorkingDirectory']) { $wd = [string]$ToolConfig.WorkingDirectory }
+    if (-not [string]::IsNullOrWhiteSpace($wd)) {
+        try { $wd = [System.Environment]::ExpandEnvironmentVariables($wd) } catch { }
+        if (Test-Path -LiteralPath $wd) { return $wd }
+    }
+    $exe = ''
+    if ($ToolConfig.PSObject.Properties['ExePath']) { $exe = [string]$ToolConfig.ExePath }
+    if (-not [string]::IsNullOrWhiteSpace($exe)) {
+        try {
+            $dir = Split-Path -Parent $exe
+            if (-not [string]::IsNullOrWhiteSpace($dir) -and (Test-Path -LiteralPath $dir)) { return $dir }
+        } catch { }
+    }
+    return ''
+}
+
+function Get-GeminiIsolatedUserDataDir {
+    <#
+      Gemini 独立浏览器隔离：返回独立 Edge user-data-dir（未开启隔离时返回 ''）。
+      放在 %LOCALAPPDATA%\WorkbenchData\edge-gemini-profile，与日常浏览的默认 profile 完全分家，
+      这样 Gemini 槽位的 Edge 进程树才真正独占（TaskWatcher 也才能按进程树精准采样）。
+    #>
+    param([AllowNull()] $Config = $null)
+    if ($null -eq $Config) { return '' }
+    $enabled = $false
+    try {
+        if ($Config.PSObject.Properties['GeminiIsolatedProfile']) { $enabled = [bool]$Config.GeminiIsolatedProfile }
+    } catch { $enabled = $false }
+    if (-not $enabled) { return '' }
+
+    $base = $env:LOCALAPPDATA
+    if ([string]::IsNullOrWhiteSpace($base)) {
+        try { $base = [Environment]::GetFolderPath('LocalApplicationData') } catch { $base = '' }
+    }
+    if ([string]::IsNullOrWhiteSpace($base)) {
+        try { $base = [System.IO.Path]::GetTempPath() } catch { $base = '' }
+    }
+    if ([string]::IsNullOrWhiteSpace($base)) { return '' }
+    return (Join-Path $base 'WorkbenchData\edge-gemini-profile')
+}
+
+function Test-SlotIsWebApp {
+    <# 槽位是否为「独立网页应用」：AppType='WebApp'；旧配置缺字段时 gemini 视作 WebApp。 #>
+    param([AllowNull()] $Tool = $null, [AllowNull()][string]$ToolId = '')
+    if ($null -eq $Tool) { return ($ToolId -eq 'gemini') }
+    if ($Tool.PSObject.Properties['AppType'] -and -not [string]::IsNullOrWhiteSpace([string]$Tool.AppType)) {
+        return ([string]$Tool.AppType -eq 'WebApp')
+    }
+    return ([string]$ToolId -eq 'gemini')
+}
+
+function Get-SlotIsolatedProfileDir {
+    <#
+      取槽位专属浏览器数据目录：
+        - gemini 红线：始终沿用 %LOCALAPPDATA%\WorkbenchData\edge-gemini-profile（保住登录态）；
+        - 其它 WebApp：%LOCALAPPDATA%\WorkbenchData\edge-slot-<id>-profile（可用 IsolatedProfileDir 覆盖）。
+    #>
+    param([AllowNull()] $Config = $null, [AllowNull()][string]$ToolId = '')
+    $localAppData = [Environment]::GetFolderPath('LocalApplicationData')
+    $tool = $null
+    if ($null -ne $Config -and $Config.PSObject.Properties['Tools'] -and $Config.Tools.PSObject.Properties[$ToolId]) { $tool = $Config.Tools.$ToolId }
+    if ($null -ne $tool -and $tool.PSObject.Properties['IsolatedProfileDir'] -and -not [string]::IsNullOrWhiteSpace([string]$tool.IsolatedProfileDir)) {
+        return [string]$tool.IsolatedProfileDir
+    }
+    $dirName = if ($ToolId -eq 'gemini') { 'edge-gemini-profile' } else { 'edge-slot-' + $ToolId + '-profile' }
+    return (Join-Path $localAppData ('WorkbenchData\' + $dirName))
+}
+
+function Test-SlotIsolatedWindow {
+    <# 窗口是否属于该 WebApp 槽位：命令行必须含该槽位专属 --user-data-dir（日常 Edge 永不匹配）。 #>
+    param(
+        [AllowNull()] $Tool = $null,
+        [AllowNull()] $Window = $null,
+        [AllowNull()][string]$ToolId = ''
+    )
+    if ($null -eq $Window) { return $false }
+    $cmd = ''
+    if ($Window.PSObject.Properties['CommandLine']) { $cmd = [string]$Window.CommandLine }
+    if ([string]::IsNullOrWhiteSpace($cmd)) { return $false }
+    $dir = ''
+    if ($null -ne $Tool -and $Tool.PSObject.Properties['IsolatedProfileDir']) { $dir = [string]$Tool.IsolatedProfileDir }
+    if ([string]::IsNullOrWhiteSpace($dir)) { $dir = Get-SlotIsolatedProfileDir -Config $null -ToolId $(if ($ToolId) { $ToolId } else { 'gemini' }) }
+    if ([string]::IsNullOrWhiteSpace($dir)) { return $false }
+    return ($cmd.IndexOf($dir, [StringComparison]::OrdinalIgnoreCase) -ge 0)
+}
+
+function Get-CapturableWindows {
+    <#
+      枚举「可抓取」的当前可见顶层应用窗口（纯函数，输入来自 EnumVisibleWindows 快照）：
+        过滤：工作台自身窗口（顶栏/底板/设置中心，由 SelfHwnds 传入）／空标题／零尺寸／系统壳窗口。
+      返回 Hwnd/Title/ProcessName/WindowClass/ExePath/WorkingDirectory。
+    #>
+    param(
+        [AllowNull()][array]$Windows = @(),
+        [AllowNull()][IntPtr[]]$SelfHwnds = @(),
+        [AllowNull()][string[]]$ExcludeClasses = @()
+    )
+    $shellClasses = @('Progman', 'WorkerW', 'Shell_TrayWnd', 'Shell_SecondaryTrayWnd', 'NotifyIconOverflowWindow', 'Windows.UI.Core.CoreWindow')
+    if ($null -ne $ExcludeClasses) { foreach ($c in $ExcludeClasses) { if (-not [string]::IsNullOrWhiteSpace([string]$c)) { $shellClasses += [string]$c } } }
+    $selfSet = New-Object 'System.Collections.Generic.HashSet[Int64]'
+    foreach ($h in @($SelfHwnds)) { if ($null -ne $h) { [void]$selfSet.Add([int64]$h) } }
+    $out = @()
+    foreach ($w in @($Windows)) {
+        if ($null -eq $w) { continue }
+        if ($selfSet.Contains([int64]$w.Hwnd)) { continue }
+        $title = [string]$w.Title
+        if ([string]::IsNullOrWhiteSpace($title)) { continue }
+        $cls = [string]$w.ClassName
+        if ($shellClasses -contains $cls) { continue }
+        if ([bool]$w.IsToolWindow) { continue }
+        $r = $w.WindowRect
+        if ($null -eq $r) { continue }
+        $wd = [int]$r.Right - [int]$r.Left
+        $ht = [int]$r.Bottom - [int]$r.Top
+        if ($wd -lt 120 -or $ht -lt 120) { continue }
+        $exe = ''
+        if ($w.PSObject.Properties['ExePath']) { $exe = [string]$w.ExePath }
+        $workDir = ''
+        if (-not [string]::IsNullOrWhiteSpace($exe)) { try { $workDir = [System.IO.Path]::GetDirectoryName($exe) } catch { $workDir = '' } }
+        $out += [PSCustomObject]@{
+            Hwnd             = [IntPtr]$w.Hwnd
+            Title            = $title
+            ProcessName      = [string]$w.ProcessName
+            WindowClass      = $cls
+            ExePath          = $exe
+            WorkingDirectory = $workDir
+        }
+    }
+    return @($out)
+}
+
+function Convert-CapturedWindowToSlotConfig {
+    <#
+      把抓取到的窗口元数据转成推荐槽位字段；浏览器窗口不按普通 exe 绑定，返回防呆标记与提示。
+    #>
+    param([AllowNull()] $Window = $null)
+    $browsers = @('msedge', 'chrome', 'firefox', 'brave', 'opera', 'vivaldi', '360se', '360chrome', 'qqbrowser')
+    if ($null -eq $Window) { return $null }
+    $proc = ([string]$Window.ProcessName).Trim()
+    $isBrowser = ($browsers -contains $proc.ToLowerInvariant())
+    $title = [string]$Window.Title
+    $keywords = ''
+    if (-not [string]::IsNullOrWhiteSpace($title)) {
+        $cut = $title.Trim()
+        foreach ($sep in @(' - ', ' — ', ' | ', ' – ')) {
+            $idx = $cut.IndexOf($sep)
+            if ($idx -gt 0) { $cut = $cut.Substring(0, $idx); break }
+        }
+        if ($cut.Length -gt 24) { $cut = $cut.Substring(0, 24) }
+        $keywords = $cut
+    }
+    $display = if ([string]::IsNullOrWhiteSpace($keywords)) { $proc } else { $keywords }
+    return [PSCustomObject]@{
+        DisplayName      = $display
+        AppType          = $(if ($isBrowser) { 'WebApp' } else { 'Desktop' })
+        ExePath          = $(if ($Window.PSObject.Properties['ExePath']) { [string]$Window.ExePath } else { '' })
+        WorkingDirectory = $(if ($Window.PSObject.Properties['WorkingDirectory']) { [string]$Window.WorkingDirectory } else { '' })
+        ProcessName      = $proc
+        WindowClass      = $(if ($Window.PSObject.Properties['WindowClass']) { [string]$Window.WindowClass } else { '' })
+        TitleKeywords    = $keywords
+        IsBrowserWindow  = $isBrowser
+        Hint             = $(if ($isBrowser) { '检测到浏览器窗口，建议改选「独立网页应用」并填写网址，以免与日常浏览器冲突' } else { '' })
+    }
+}
+
+function Resolve-ToolLaunchArguments {
+    <#
+      统一拼装工具启动参数：开启 Gemini 独立隔离时，为 gemini 追加 --user-data-dir。
+      幂等：已有 --user-data-dir 就不再重复追加（用户手改 Arguments 也不会被覆盖）。
+    #>
+    param(
+        [AllowNull()] $Config = $null,
+        [AllowNull()][string]$ToolId = '',
+        [AllowNull()][AllowEmptyString()][string]$BaseArguments = ''
+    )
+    $resolved = if ($null -eq $BaseArguments) { '' } else { [string]$BaseArguments }
+    $toolObj = $null
+    if ($null -ne $Config -and $Config.PSObject.Properties['Tools'] -and $Config.Tools.PSObject.Properties[$ToolId]) { $toolObj = $Config.Tools.$ToolId }
+    if ((Test-SlotIsWebApp -Tool $toolObj -ToolId $ToolId) -and $null -ne $toolObj -and ([string]$resolved -notmatch '(?i)--app=')) {
+        $url = if ($toolObj.PSObject.Properties['Url']) { [string]$toolObj.Url } else { '' }
+        if ($url -match '^(?i)https?://') {
+            $dir = Get-SlotIsolatedProfileDir -Config $Config -ToolId $ToolId
+            $parts = @('--app="' + $url + '"')
+            if (-not [string]::IsNullOrWhiteSpace($dir)) { $parts += ('--user-data-dir="' + $dir + '"') }
+            $parts += '--no-first-run'
+            $parts += '--new-window'
+            $extra = [string]$resolved
+            if ($extra -match '(?i)--user-data-dir') { $parts = @($parts | Where-Object { $_ -notmatch '(?i)--user-data-dir' }) }
+            $tail = if ([string]::IsNullOrWhiteSpace($extra)) { '' } else { ' ' + $extra.Trim() }
+            return (($parts -join ' ') + $tail).Trim()
+        }
+    }
+    if ([string]$ToolId -eq 'gemini') {
+        $profileDir = Get-GeminiIsolatedUserDataDir -Config $Config
+        if (-not [string]::IsNullOrWhiteSpace($profileDir)) {
+            $hasUserDataDir = $false
+            try { $hasUserDataDir = ($resolved -match '(?i)--user-data-dir') } catch { $hasUserDataDir = $false }
+            if (-not $hasUserDataDir) {
+                $resolved = (([string]$resolved).Trim() + ' --user-data-dir="' + $profileDir + '"').Trim()
+            }
+        }
+    }
+    return $resolved
+}
+
+function Get-LaunchPlan {
+    param(
+        [Parameter(Mandatory = $true)] $Config,
+        [AllowEmptyCollection()]
+        [array]$Windows = @(),
+        [AllowEmptyCollection()]
+        [string[]]$RunningProcessNames = @(),
+        # 已有 ProxyGate 正在跑（它在做网络探测 / 已经拉起 Antigravity 但窗口还没出）：
+        # 视为「Antigravity 启动中」，绝不再发第二次 ProxyGate（否则第二次会弹 "already running" 确认框）。
+        [bool]$ProxyGateInFlight = $false,
+        # 进程表快照（@{Pid;ParentPid;Name;CommandLine}）；供进程内单测注入，真实路径传 $null 走实时枚举
+        [AllowNull()] $ProcessTable = $null
+    )
+
+    $procSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($pn in $RunningProcessNames) {
+        if (-not [string]::IsNullOrWhiteSpace($pn)) {
+            [void]$procSet.Add($pn)
+        }
+    }
+
+    # 只对「已启用 + 当前布局」的槽位生成计划：停用槽位不拉起、不报缺失
+    $order = @(Get-ActiveSlotOrder -Config $Config)
+
+    $plan = @()
+
+    foreach ($toolId in $order) {
+        $tool = $Config.Tools.$toolId
+        $matchedWindow = Select-ToolWindow -ToolId $toolId -ToolConfig $tool -Windows $Windows
+        $hasWindow = ($null -ne $matchedWindow)
+
+        if ($toolId -eq 'antigravity') {
+            # Red line: NEVER call ProxyGate if Antigravity process or window already exists
+            $agProcessRunning = $procSet.Contains($tool.ProcessName) -or $hasWindow -or $ProxyGateInFlight
+            if ($agProcessRunning) {
+                $reason = if ($ProxyGateInFlight -and -not ($procSet.Contains($tool.ProcessName) -or $hasWindow)) {
+                    'ProxyGate launch already in flight (network probe / window pending); duplicate gate strictly forbidden.'
+                } else {
+                    'Antigravity process or window already exists; ProxyGate invocation strictly forbidden.'
+                }
+                $plan += [PSCustomObject]@{
+                    ToolId       = $toolId
+                    Action       = 'ReuseOnly'
+                    FilePath     = ''
+                    Arguments    = ''
+                    Reason       = $reason
+                    MatchedWindow = $matchedWindow
+                }
+            } else {
+                $pgScript = [string]$Config.ProxyGate.ScriptPath
+                $pgApp = [string]$Config.ProxyGate.App
+                $pgPort = [int]$Config.ProxyGate.ProxyPort
+                $tunFlag = if ($Config.ProxyGate.AllowTun) { ' -AllowTun' } else { '' }
+                $exePath = [string]$tool.ExePath
+                $extraFlag = if (-not [string]::IsNullOrWhiteSpace([string]$tool.Arguments)) { " -ExtraArgs `"$($tool.Arguments)`"" } else { '' }
+                $args = "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -NonInteractive -File `"$pgScript`" -App $pgApp -ProxyPort $pgPort$tunFlag -ExePath `"$exePath`"$extraFlag"
+                $plan += [PSCustomObject]@{
+                    ToolId        = $toolId
+                    Action        = 'LaunchViaProxyGate'
+                    FilePath      = 'powershell.exe'
+                    Arguments     = $args
+                    Reason        = 'Antigravity not running; launching through ProxyGate.'
+                    MatchedWindow = $null
+                }
+            }
+            continue
+        }
+
+        if ($toolId -eq 'gemini') {
+            if ($hasWindow) {
+                $plan += [PSCustomObject]@{
+                    ToolId        = $toolId
+                    Action        = 'ReuseOnly'
+                    FilePath      = ''
+                    Arguments     = ''
+                    Reason        = 'Gemini independent app window already exists.'
+                    MatchedWindow = $matchedWindow
+                }
+            } else {
+                # Gemini 独立隔离：参数里追加 --user-data-dir，拥有独立进程树（TaskWatcher 才能精准采样）
+                $geminiArgs = Resolve-ToolLaunchArguments -Config $Config -ToolId $toolId -BaseArguments ([string]$tool.Arguments)
+                $plan += [PSCustomObject]@{
+                    ToolId        = $toolId
+                    Action        = 'Launch'
+                    FilePath      = [string]$tool.ExePath
+                    Arguments     = $geminiArgs
+                    Reason        = 'Gemini independent app window not found; launching Edge app mode.'
+                    MatchedWindow = $null
+                }
+            }
+            continue
+        }
+
+        # DSH and WorkBuddy（含用户新增的 WebApp 槽位）
+        # WebApp 槽位判活只看「本槽位专属隔离实例」：日常 Edge / Gemini 常驻的 msedge 绝不能算它在运行，
+        # 否则新网页槽位会被误判 ReuseOnly，永远拉不起来。
+        $isWebSlot = Test-SlotIsWebApp -Tool $tool -ToolId $toolId
+        $isoRunning = $false
+        if ($isWebSlot -and $toolId -ne 'gemini') {
+            $isoRunning = [bool](Test-SlotIsolatedInstanceRunning -Config $Config -ToolId $toolId -ProcessTable $ProcessTable)
+        }
+        $isRunning = if ($isWebSlot) { $hasWindow -or $isoRunning } else { $hasWindow -or $procSet.Contains($tool.ProcessName) }
+        if ($isRunning) {
+            $plan += [PSCustomObject]@{
+                ToolId        = $toolId
+                Action        = 'ReuseOnly'
+                FilePath      = ''
+                Arguments     = ''
+                Reason        = "$($tool.DisplayName) already running."
+                MatchedWindow = $matchedWindow
+            }
+        } else {
+            # WebApp：主路径就必须带上完整的 --app="<Url>" --user-data-dir="…"（不依赖 SmartSlotCall 的兜底分支）
+            $launchArgs = if ($isWebSlot) {
+                Resolve-ToolLaunchArguments -Config $Config -ToolId $toolId -BaseArguments ([string]$tool.Arguments)
+            } else {
+                [string]$tool.Arguments
+            }
+            $launchReason = if ($isWebSlot) { "$($tool.DisplayName) 隔离实例未运行；按专属 --user-data-dir 拉起。" } else { "$($tool.DisplayName) not running; launching executable." }
+            $plan += [PSCustomObject]@{
+                ToolId        = $toolId
+                Action        = 'Launch'
+                FilePath      = [string]$tool.ExePath
+                Arguments     = $launchArgs
+                Reason        = $launchReason
+                MatchedWindow = $null
+            }
+        }
+    }
+
+    # 为每个计划步骤补上工作目录（WorkBuddy 等 Electron 客户端缺 cwd 会直接退出不建窗）
+    foreach ($step in $plan) {
+        $wd = ''
+        $tid = [string]$step.ToolId
+        if (-not [string]::IsNullOrWhiteSpace($tid) -and $Config.Tools.PSObject.Properties[$tid]) {
+            $wd = Get-ToolLaunchWorkingDirectory -ToolConfig $Config.Tools.$tid
+        }
+        [void]($step | Add-Member -NotePropertyName WorkingDirectory -NotePropertyValue $wd -Force -PassThru)
+        $viaSc = $false
+        if (-not [string]::IsNullOrWhiteSpace($tid) -and $Config.Tools.PSObject.Properties[$tid]) {
+            $toolSc = $Config.Tools.$tid
+            if ($toolSc.PSObject.Properties['LaunchViaShortcut']) { $viaSc = [bool]$toolSc.LaunchViaShortcut }
+        }
+        [void]($step | Add-Member -NotePropertyName LaunchViaShortcut -NotePropertyValue $viaSc -Force -PassThru)
+    }
+
+    return $plan
+}

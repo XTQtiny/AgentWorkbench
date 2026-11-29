@@ -1,0 +1,25 @@
+# 统一换行/二进制规则：避免 Windows 下 CRLF 抖动与二进制被误判为文本
+* text=auto
+
+# 二进制资产：禁止任何文本转换（否则图标/可执行文件会被损坏）
+*.exe binary
+*.ico binary
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.webp binary
+*.gif binary
+
+# 源码与文档：统一按文本处理
+*.ps1  text eol=lf
+*.psm1 text eol=lf
+*.cs   text eol=lf
+*.md   text eol=lf
+*.json text eol=lf
+*.vbs  text eol=lf
+
+# 批处理在 cmd.exe 下按 CRLF 更稳妥
+*.bat text eol=crlf
+
+# 测试产物
+TestResults/ export-ignore
