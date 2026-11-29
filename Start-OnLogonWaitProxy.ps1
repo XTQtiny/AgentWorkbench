@@ -16,26 +16,41 @@ $logPath = Join-Path (Split-Path -Parent $ConfigPath) 'workbench.log'
 $exePath = Join-Path $PSScriptRoot 'Workbench.exe'
 $psEntry = Join-Path $PSScriptRoot 'Start-Workbench.ps1'
 
+# 开箱兜底：没有任何启用槽位开启 UseProxyGate 时，绝不白等 60 秒代理
+$needsProxy = $false
+try {
+    foreach ($tidGate in @(Get-ActiveSlotOrder -Config $cfg)) {
+        if (-not $cfg.Tools.PSObject.Properties[$tidGate]) { continue }
+        $toolGate = $cfg.Tools.$tidGate
+        if ($toolGate.PSObject.Properties['UseProxyGate'] -and [bool]$toolGate.UseProxyGate) { $needsProxy = $true; break }
+    }
+} catch { $needsProxy = $false }
+
 $pgReady = $false
 $lastResult = $null
+$skipped = $false
 $deadline = (Get-Date).AddSeconds([Math]::Max(0, $MaxWaitSeconds))
 $sleepMs = [Math]::Max(200, $PollIntervalSeconds * 1000)
 
-do {
-    try {
-        $lastResult = Invoke-ProxyGateCheck -Config $cfg
-        if ($null -ne $lastResult -and [bool]$lastResult.Success) {
-            $pgReady = $true
-            break
-        }
-    } catch { }
-    if ((Get-Date) -ge $deadline) { break }
-    [System.Threading.Thread]::Sleep($sleepMs)
-} while ((Get-Date) -lt $deadline)
+if (-not $needsProxy) {
+    $skipped = $true
+} else {
+    do {
+        try {
+            $lastResult = Invoke-ProxyGateCheck -Config $cfg
+            if ($null -ne $lastResult -and [bool]$lastResult.Success) {
+                $pgReady = $true
+                break
+            }
+        } catch { }
+        if ((Get-Date) -ge $deadline) { break }
+        [System.Threading.Thread]::Sleep($sleepMs)
+    } while ((Get-Date) -lt $deadline)
+}
 
 $pgExit = if ($null -ne $lastResult) { [string]$lastResult.ExitIp } else { '' }
 try {
-    $line = "$(Get-Date -Format 'o') [Start-OnLogonWaitProxy] ProxyReady=$pgReady ExitIp=$pgExit MaxWait=${MaxWaitSeconds}s"
+    $line = "$(Get-Date -Format 'o') [Start-OnLogonWaitProxy] ProxyReady=$pgReady ExitIp=$pgExit MaxWait=${MaxWaitSeconds}s SkippedNoProxy=$skipped"
     Add-Content -LiteralPath $logPath -Value $line -Encoding UTF8
 } catch { }
 
@@ -53,4 +68,6 @@ if (-not $DryRun) {
     ExitIp       = $pgExit
     LaunchTarget = $launchTarget
     DryRun       = [bool]$DryRun
+    Skipped      = [bool]$skipped
+    NeedsProxy   = [bool]$needsProxy
 }

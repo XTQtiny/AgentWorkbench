@@ -1056,12 +1056,13 @@ namespace Workbench.Native
                 bool isToolWindow = (exStyle & WS_EX_TOOLWINDOW) != 0;
 
                 int len = GetWindowTextLength(hWnd);
-                if (len <= 0) return true;
-
-                var sbTitle = new StringBuilder(len + 16);
-                GetWindowText(hWnd, sbTitle, sbTitle.Capacity);
-                string title = sbTitle.ToString().Trim();
-                if (string.IsNullOrEmpty(title)) return true;
+                string title = string.Empty;
+                if (len > 0)
+                {
+                    var sbTitle = new StringBuilder(len + 16);
+                    GetWindowText(hWnd, sbTitle, sbTitle.Capacity);
+                    title = sbTitle.ToString().Trim();
+                }
 
                 RECT wr;
                 if (!GetWindowRect(hWnd, out wr)) return true;
@@ -1070,6 +1071,15 @@ namespace Workbench.Native
                 if (w <= 0 || h <= 0) return true;
 
                 bool isMinimized = IsIconic(hWnd);
+
+                // 空标题不再一律丢弃：Chromium/Electron 主窗口在启动或恢复瞬间常常还没有标题。
+                // 仅当「正常大窗 + 非工具窗 + 无 owner + 未最小化」时才保留（Title 为空串），
+                // 让 WindowMatcher 已有的空标题认领逻辑真正可达；抓窗下拉仍会过滤空标题。
+                if (string.IsNullOrEmpty(title))
+                {
+                    bool ownerless = GetWindow(hWnd, GW_OWNER) == IntPtr.Zero;
+                    if (!(!isMinimized && !isToolWindow && ownerless && w >= 400 && h >= 300)) return true;
+                }
                 if (GetWindow(hWnd, GW_OWNER) != IntPtr.Zero && !isMinimized && (w < 360 || h < 260)) return true;
                 if (!isMinimized && (w < 120 || h < 120)) return true;
                 if (isToolWindow && !isMinimized && (w < 300 || h < 200)) return true;
@@ -1383,8 +1393,9 @@ namespace Workbench.Native
                 if (!GetLastInputInfo(ref lii)) return 0;
                 uint now = unchecked((uint)Environment.TickCount);
                 uint elapsed = unchecked(now - lii.dwTime);
-                // TickCount 约 49.7 天回绕；超过 30 天视为脏数据
-                if (elapsed > 30u * 24u * 3600u) return 0;
+                // ignored 是 32 位毫秒：旧写法 30u*24u*3600u = 2,592,000 毫秒（仅 43.2 分钟），
+                // 会把挂机 43 分钟以上误判成「刚有输入」。这里按真实 30 天毫秒上限（ulong）比较。
+                if ((ulong)elapsed > 30UL * 24UL * 3600UL * 1000UL) return 0;
                 return elapsed / 1000u;
             }
             catch

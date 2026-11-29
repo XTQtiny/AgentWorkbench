@@ -1,21 +1,27 @@
-### Added — 原生编译缓存 / 唤醒自动归位 / 日志轮转（3 项可开关性能优化）
-- **Win32Native 哈希缓存**（[WindowController.ps1](src/WindowController.ps1)）：新增 `Import-WorkbenchNativeApi`，按 `src/Win32Native.cs` 的 SHA-256 前 12 位缓存 `cache/Win32Native.<hash12>.dll`；命中直接 `Add-Type -Path` 跳过现场编译（实测冷启动 319ms → 命中 51ms），源码变更自动重建并清理旧哈希 dll，缓存损坏/被占用则回退内存编译（`[NativeCache] HIT/MISS/memory-fallback` 落日志）。`cache/` 已加入 `.gitignore`。
-- **唤醒/解锁/切屏自动归位**（[MasterTopBarUI.ps1](src/MasterTopBarUI.ps1)）：注册 `Microsoft.Win32.SystemEvents` 的 `PowerModeChanged(Resume)`、`SessionSwitch(SessionUnlock)`、`DisplaySettingsChanged`，回调经 `Dispatcher.BeginInvoke` 切回 UI 线程并重置 **1500ms 一次性防抖**；触发前校验 `AutoAlignOnWake`、非退出/收起态、未按住鼠标左键，执行静默 `ApplyAlignAndLink` 并写 `[AutoWakeAlign]` 日志；`✕` 退出与窗口 `Closed` 时注销全部静态事件。
-- **日志自动轮转**（[LogManager.ps1](src/LogManager.ps1)）：`Invoke-WorkbenchLogRotation` 在超过 `LogMaxSizeMB` 时把 `<name>.log` 轮转为 `<name>.1.log`（仅保留 1 份），`workbench.log` 每 20 次写入节流检查、`align_last.log` 每次写入前检查；全程 `try/catch`，占用即跳过。
-- **设置中心**（[SettingsWindow.ps1](src/SettingsWindow.ps1)）：诊断与维护页顶部新增「性能与自动维护」卡片，含 3 个开关（原生组件编译缓存 / 唤醒与切屏自动归位 / 日志自动轮转），切换即落盘并同步运行时 `$state.Config`。
-- **配置**（[ConfigManager.ps1](src/ConfigManager.ps1)）：新增 `EnableNativeDllCache`、`AutoAlignOnWake`、`EnableLogRotation`（默认 `true`）与 `LogMaxSizeMB`（默认 `2`，限制 `1..20`），旧配置缺字段平滑兼容。
-- **测试**：新增 4 条（配置默认/自定义/越界回落/旧配置兼容 + 设置接线、缓存 MISS→HIT→损坏回退→源码变更、日志轮转与开关、诊断页开关联动持久化），全量 `63/63`。
-### Fixed — 桌面快捷方式迁移到「真实桌面」（OneDrive/公共桌面兼容）
-- **真实桌面解析**（[ShortcutManager.ps1](src/ShortcutManager.ps1)）：新增 `Get-WorkbenchDesktopPaths`，以 `[Environment]::GetFolderPath('Desktop')` 为首选，并覆盖 `%USERPROFILE%\Desktop`、OneDrive 桌面（`Desktop`/`桌面`）、`Public\Desktop`，去重保序。
-- **旧 lnk 清理 + 新 lnk 确保**：`Update-WorkbenchDesktopShortcut` 重写为「先清理、后确保」——删除指向旧 `AiQuadWorkbench.exe` 或目标已失效的本项目 `.lnk`（用户桌面/OneDrive/公共桌面全覆盖），再在真实桌面确保 `<AppDisplayName>.lnk` 存在且 `TargetPath=Workbench.exe`、`WorkingDirectory=项目根`、`IconLocation=Workbench.exe,0`；返回 `DesktopPath/Shortcut/Exists/Created/Retargeted/Removed/Final` 供日志与测试断言。
-- **资源管理器缓存驱逐**：新增 `Invoke-ShellNotify`（`SHChangeNotify` 更新/删除条目 + `AssocChanged` + `ie4uinit.exe -show` + 向桌面 `SHELLDLL_DefView` 发 `0x7103` 刷新），修复「文件已重命名但桌面仍显示旧图标/旧名字」的幽灵条目。
-- **构建脚本联动**（[Build-Assets.ps1](src/Build-Assets.ps1)）：编译 `Workbench.exe` 后自动执行一次桌面快捷方式确保并打印结果。
-- **测试**：新增 2 条（真实桌面路径优先级/去重/含公共桌面；沙箱内旧 lnk 清理 + 新 lnk 的 Target/WorkingDir/Icon 断言），全量 `59/59` 通过。
 # Changelog
 
-All notable changes to **AiQuadWorkbench** are documented in this file following the [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) format.
+All notable changes to **AgentWorkbench** are documented in this file following the [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) format.
 
 ## [Unreleased]
+
+## [v1.0.1] — 2026-11-30 首个开源版缺陷修复批次
+
+### Fixed — 布局契约 / 槽位解耦 / 退出边界（第一批）
+- **三格布局返回值契约**（[LayoutEngine.ps1](src/LayoutEngine.ps1)）：`Resolve-ZeroOverlapLayoutRects` 的 `Triple1Plus2` / `Triple1x3` 不再返回裸数组，统一为 `@{ Rects; FeasibleZeroOverlap; ConflictMessage }`，按格如实上报最小尺寸冲突；`Get-ModeHiddenSlotIndexes` / `Test-SlotModeHidden` 上移到此成为唯一真相源。
+- **零配置开箱默认**（[ConfigManager.ps1](src/ConfigManager.ps1)）：`AutoLaunchOnStart=$false`、`GeminiIsolatedProfile=$true`、`ProxyGate.AllowTun=$false`、`Tools.antigravity.UseProxyGate=$false`；`Tools.gemini` 补齐 `WindowClass`/`TitleKeywords`。`Merge` 补齐 `Triple1Plus2`/`Triple1x3`、`UseProxyGate`，字段复制改 `Add-Member -Force` 并允许显式清空字符串字段。`Swap-WorkbenchSlots` 按规范名写回对应布局，停用槽位不再丢位。
+- **槽位解耦**（[WindowMatcher.ps1](src/WindowMatcher.ps1)）：`Select-ToolWindow` 仅在 gemini 仍是 WebApp 时走专属匹配，正式接通 `WindowClass` / `TitleKeywords`；`Get-LaunchPlan` 的 ProxyGate 分支以 `UseProxyGate` 为条件；`Resolve-ToolLaunchArguments` 会剔除历史 `--app=` / `--user-data-dir=` 并幂等重建。
+- **退出边界**（[WindowController.ps1](src/WindowController.ps1)）：`Stop-WorkbenchApps` 整组退出尊重 `Enabled` / `CloseOnExit` 并记录跳过原因；`Test-CanForceCloseTool` / `Test-CanCleanupGhostProcess` 改为「WebApp + 浏览器名单」判定；`Resolve-SlotHealth` 隐藏位复用 `Test-SlotModeHidden`。
+- **顶栏布局按钮点不动**：根因是 `Merge` 丢弃 Triple 布局导致切换被回退；现按规范名白名单落盘，`$cycleMode` 每次实时读 `EnabledLayouts`。
+
+### Fixed — 设置中心 / 顶栏 / 原生层 / 辅助脚本（第二批）
+- **设置页桌面转 WebApp**（[SettingsWindow.ps1](src/SettingsWindow.ps1)）：保存为 WebApp 时自动写入 `ProcessName='msedge'`、探测本机 Edge 路径、清空残留桌面 `Arguments`/`WorkingDirectory`/`WindowClass`/`TitleKeywords`（避免旧 `--app=` 或缩放参数干扰）；关窗先同步冲刷待保存的防抖改动再停全部计时器，并安全 `Dispose` 残留 webhook 测试任务；`SetMode` 支持 `Triple1Plus2`/`Triple1x3`，诊断页统一复用 `Get-ModeDisplayLabel` 与 `Test-SlotModeHidden`。
+- **顶栏开箱不报红**（[MasterTopBarUI.ps1](src/MasterTopBarUI.ps1)）：没有任何启用槽位开启 `UseProxyGate` 时不再自动探测，显示中性 `● PG:未启用`（点击仍可手动检测）；容量/隐藏位/简称全部改走 `Get-ModeCapacity` / `Test-SlotModeHidden` / `Get-ModeDisplayLabel`；托盘菜单简化为「切换布局」；`Add_Closing` 补停 `PresenceTimer`/`ScaleRepairTimer`/`SlotActionTimer`/`ExitWatchTimer` 并就地解除拖动锁定、恢复系统菜单。
+- **AFK 计时与空标题**（[Win32Native.cs](src/Win32Native.cs)）：`GetUserIdleSeconds` 的防回绕上限从「2,592,000 毫秒（实为 43.2 分钟）」修正为 30 天毫秒（`ulong` 比较），挂机不再被误判成刚有输入；`EnumVisibleWindows` 允许「正常大窗 + 非工具窗 + 无 owner + 未最小化」的空标题窗口进入列表，让 `WindowMatcher` 的空标题认领逻辑真正可达（抓窗下拉仍过滤空标题）。
+- **辅助脚本与文档**：`ShortcutManager` 的失效快捷方式清理收窄到本项目已知旧名或目标落在仓库内，不再误删 `MySQL Workbench.lnk` 之类无关快捷方式；`Verify-LiveWorkspace` 的 `Focus1Plus3` 更新为 `Focus1Plus2`；`Start-OnLogonWaitProxy` 在没有任何槽位开启 `UseProxyGate` 时跳过代理等待直接启动。
+
+### Tests
+- 全量 Pester **132/132**；新增覆盖三格契约、`Merge`/`Swap` 保真、ProxyGate 门控、槽位解耦与类名/关键词过滤、退出门控、设置页 WebApp 转换、AFK 常量边界、快捷方式不误删、开机脚本不白等。
+- 测试不再依赖未入库的 `Workbench.exe`：干净 `git archive` 导出的仓库可直接 `Invoke-Pester` 全绿。
 
 ## [v1.0.0] — 2026-11-29 首个开源版本
 
@@ -210,3 +216,20 @@ All notable changes to **AiQuadWorkbench** are documented in this file following
 
 ### Added
 - **「伪单窗联动」基础架构**：四个 AI 窗口保持原生独立顶级窗口，通过顶部总控条、`ForegroundLinkController`（`EVENT_SYSTEM_FOREGROUND` 钩子）、`AltTabStyleManager`（单窗任务栏聚合 + `exstyle_backup.json` 备份还原）、`Grid2x2` / `Focus1Plus3` 零重叠动态让位布局引擎及 `ProxyGate` 安全启动守护组成完整工作台。
+
+---
+
+# 历史归档（v1.0.0 之前的迭代记录，保留原文以备追溯）
+### Added — 原生编译缓存 / 唤醒自动归位 / 日志轮转（3 项可开关性能优化）
+- **Win32Native 哈希缓存**（[WindowController.ps1](src/WindowController.ps1)）：新增 `Import-WorkbenchNativeApi`，按 `src/Win32Native.cs` 的 SHA-256 前 12 位缓存 `cache/Win32Native.<hash12>.dll`；命中直接 `Add-Type -Path` 跳过现场编译（实测冷启动 319ms → 命中 51ms），源码变更自动重建并清理旧哈希 dll，缓存损坏/被占用则回退内存编译（`[NativeCache] HIT/MISS/memory-fallback` 落日志）。`cache/` 已加入 `.gitignore`。
+- **唤醒/解锁/切屏自动归位**（[MasterTopBarUI.ps1](src/MasterTopBarUI.ps1)）：注册 `Microsoft.Win32.SystemEvents` 的 `PowerModeChanged(Resume)`、`SessionSwitch(SessionUnlock)`、`DisplaySettingsChanged`，回调经 `Dispatcher.BeginInvoke` 切回 UI 线程并重置 **1500ms 一次性防抖**；触发前校验 `AutoAlignOnWake`、非退出/收起态、未按住鼠标左键，执行静默 `ApplyAlignAndLink` 并写 `[AutoWakeAlign]` 日志；`✕` 退出与窗口 `Closed` 时注销全部静态事件。
+- **日志自动轮转**（[LogManager.ps1](src/LogManager.ps1)）：`Invoke-WorkbenchLogRotation` 在超过 `LogMaxSizeMB` 时把 `<name>.log` 轮转为 `<name>.1.log`（仅保留 1 份），`workbench.log` 每 20 次写入节流检查、`align_last.log` 每次写入前检查；全程 `try/catch`，占用即跳过。
+- **设置中心**（[SettingsWindow.ps1](src/SettingsWindow.ps1)）：诊断与维护页顶部新增「性能与自动维护」卡片，含 3 个开关（原生组件编译缓存 / 唤醒与切屏自动归位 / 日志自动轮转），切换即落盘并同步运行时 `$state.Config`。
+- **配置**（[ConfigManager.ps1](src/ConfigManager.ps1)）：新增 `EnableNativeDllCache`、`AutoAlignOnWake`、`EnableLogRotation`（默认 `true`）与 `LogMaxSizeMB`（默认 `2`，限制 `1..20`），旧配置缺字段平滑兼容。
+- **测试**：新增 4 条（配置默认/自定义/越界回落/旧配置兼容 + 设置接线、缓存 MISS→HIT→损坏回退→源码变更、日志轮转与开关、诊断页开关联动持久化），全量 `63/63`。
+### Fixed — 桌面快捷方式迁移到「真实桌面」（OneDrive/公共桌面兼容）
+- **真实桌面解析**（[ShortcutManager.ps1](src/ShortcutManager.ps1)）：新增 `Get-WorkbenchDesktopPaths`，以 `[Environment]::GetFolderPath('Desktop')` 为首选，并覆盖 `%USERPROFILE%\Desktop`、OneDrive 桌面（`Desktop`/`桌面`）、`Public\Desktop`，去重保序。
+- **旧 lnk 清理 + 新 lnk 确保**：`Update-WorkbenchDesktopShortcut` 重写为「先清理、后确保」——删除指向旧 `AiQuadWorkbench.exe` 或目标已失效的本项目 `.lnk`（用户桌面/OneDrive/公共桌面全覆盖），再在真实桌面确保 `<AppDisplayName>.lnk` 存在且 `TargetPath=Workbench.exe`、`WorkingDirectory=项目根`、`IconLocation=Workbench.exe,0`；返回 `DesktopPath/Shortcut/Exists/Created/Retargeted/Removed/Final` 供日志与测试断言。
+- **资源管理器缓存驱逐**：新增 `Invoke-ShellNotify`（`SHChangeNotify` 更新/删除条目 + `AssocChanged` + `ie4uinit.exe -show` + 向桌面 `SHELLDLL_DefView` 发 `0x7103` 刷新），修复「文件已重命名但桌面仍显示旧图标/旧名字」的幽灵条目。
+- **构建脚本联动**（[Build-Assets.ps1](src/Build-Assets.ps1)）：编译 `Workbench.exe` 后自动执行一次桌面快捷方式确保并打印结果。
+- **测试**：新增 2 条（真实桌面路径优先级/去重/含公共桌面；沙箱内旧 lnk 清理 + 新 lnk 的 Target/WorkingDir/Icon 断言），全量 `59/59` 通过。

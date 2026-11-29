@@ -499,7 +499,8 @@ function Resolve-SlotHealth {
         $tid = [string]$order[$i]
         if (-not $Config.Tools.PSObject.Properties[$tid]) { continue }
         $tool = $Config.Tools.$tid
-        $isModeHiddenSlot = (($Config.Mode -eq 'Split1x2' -and $i -ge 2) -or ($Config.Mode -eq 'Focus1Plus2' -and $i -eq 3))
+        # 隐藏位统一走 Test-SlotModeHidden（补齐 Triple1Plus2 / Triple1x3 的第 4 槽隐藏语义）
+        $isModeHiddenSlot = [bool](Test-SlotModeHidden -Mode ([string]$Config.Mode) -SlotIndex $i)
         $isBlocked = ($blockedArr -contains $i)
         $h = [IntPtr]$hw[$i]
 
@@ -1212,7 +1213,9 @@ function Test-CanCleanupGhostProcess {
         [Parameter(Mandatory = $true)] [string]$ToolId,
         [Parameter(Mandatory = $true)] $ToolConfig
     )
-    if ($ToolId -in @('antigravity', 'gemini')) { return $false }
+    if ($null -eq $ToolConfig) { return $false }
+    # WebApp 槽位与共享浏览器一律不做「按进程名清理幽灵」
+    if (Test-SlotIsWebApp -Tool $ToolConfig -ToolId $ToolId) { return $false }
     $procName = ([string]$ToolConfig.ProcessName).Trim().ToLowerInvariant()
     if ([string]::IsNullOrWhiteSpace($procName)) { return $false }
     $blockedBrowsers = @('msedge', 'chrome', 'firefox', 'brave', 'opera', 'iexplore', 'arc', 'vivaldi', 'browser', 'antigravity')
@@ -1790,8 +1793,9 @@ function Test-CanForceCloseTool {
         [Parameter(Mandatory = $true)] [string]$ToolId,
         [Parameter(Mandatory = $true)] $ToolConfig
     )
-    if ($ToolId -eq 'gemini') { return $false }
     if ($null -eq $ToolConfig) { return $false }
+    # WebApp（独立隔离浏览器）槽位：一律不按进程名强杀，退出走 Stop-IsolatedWebAppProcesses
+    if (Test-SlotIsWebApp -Tool $ToolConfig -ToolId $ToolId) { return $false }
     $procName = ''
     if ($ToolConfig.PSObject.Properties['ProcessName']) {
         $procName = ([string]$ToolConfig.ProcessName).Trim().ToLowerInvariant()
@@ -1913,7 +1917,27 @@ function Stop-WorkbenchApps {
         return [PSCustomObject]@{ ClosedCount = 0; ForcedCount = 0; Skipped = @(); Details = @() }
     }
 
-    $toolIds = @(if (@($OnlyToolIds).Count -gt 0) { $OnlyToolIds } else { @('antigravity', 'gemini', 'dsh', 'workbuddy') })
+    $explicitScope = (@($OnlyToolIds).Count -gt 0)
+    $toolIds = @(if ($explicitScope) { $OnlyToolIds } else { @('antigravity', 'gemini', 'dsh', 'workbuddy') })
+    # 整组退出：停用槽位 / 显式关闭「退出跟随关闭」的槽位必须完全跳过
+    #（WM_CLOSE、独立进程强杀、隔离 WebApp 清理三者都不做），并把原因记进 Skipped。
+    $exitScope = @()
+    foreach ($tidScope in $toolIds) {
+        if (-not $Config.Tools.PSObject.Properties[$tidScope]) { continue }
+        $toolScope = $Config.Tools.$tidScope
+        if (-not $explicitScope) {
+            if ($toolScope.PSObject.Properties['Enabled'] -and -not [bool]$toolScope.Enabled) {
+                $skipped += ($tidScope + '(disabled)')
+                continue
+            }
+            if ($toolScope.PSObject.Properties['CloseOnExit'] -and -not [bool]$toolScope.CloseOnExit) {
+                $skipped += ($tidScope + '(close-on-exit-off)')
+                continue
+            }
+        }
+        $exitScope += $tidScope
+    }
+    $toolIds = @($exitScope)
     # 统一日志出口：隔离 Gemini 的清理过程也要留痕（[IsolatedGemini] …）
     $logFn = $null
     if (-not [string]::IsNullOrWhiteSpace($LogPath)) {

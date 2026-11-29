@@ -138,6 +138,24 @@ function Get-ModeDisplayLabel {
         default { return '2×2' }
     }
 }
+function Get-ModeHiddenSlotIndexes {
+    <# 当前布局模式下「应当收起来」的槽位索引（容量推导）：1×2 -> 2,3；1+2 / 1×3 / 1大2 -> 3；2×2 -> 无。 #>
+    param([AllowNull()][string]$Mode = 'Grid2x2')
+    $cap = Get-ModeCapacity -Mode $Mode
+    $hidden = @()
+    for ($i = $cap; $i -lt 4; $i++) { $hidden += $i }
+    return @($hidden)
+}
+
+function Test-SlotModeHidden {
+    <# 该槽位在当前布局下是否属于「收起/隐藏」位（含 Triple1Plus2 / Triple1x3 的第 4 槽）。 #>
+    param(
+        [AllowNull()][string]$Mode = 'Grid2x2',
+        [int]$SlotIndex = -1
+    )
+    if ($SlotIndex -lt 0 -or $SlotIndex -gt 3) { return $false }
+    return (@(Get-ModeHiddenSlotIndexes -Mode $Mode) -contains $SlotIndex)
+}
 function Get-ModeCapacity {
     <# 当前布局能显示几个槽位：1×2=2，1+2=3，1×3=3，2×2=4；Focus1Plus2=3，Focus1Plus3=4。 #>
     param([AllowNull()][string]$Mode = 'Grid2x2')
@@ -336,6 +354,7 @@ function Resolve-ZeroOverlapLayoutRects {
 
     if ($Mode -eq 'Triple1Plus2') {
         # 1+2 三格：左半屏全高主窗 + 右半屏上下两个副窗（沿用同一套边距/间隙/顶栏避让）
+        # 契约：与其它布局一致返回 @{ Rects; FeasibleZeroOverlap; ConflictMessage }，绝不返回裸数组。
         $availW = [Math]::Max(2, $totalW - $gap)
         $availH = [Math]::Max(2, $totalH - $gap)
         $leftW = [int][Math]::Floor($availW / 2.0)
@@ -344,28 +363,60 @@ function Resolve-ZeroOverlapLayoutRects {
         $xR = $xL + $gap
         $yT = $top + $topH
         $yB = $yT + $gap
-        return @(
+        $resolved13 = @(
             (New-LayoutRect -SlotIndex 0 -SlotLabel '主窗'   -Left $left -Top $top -Right $xL     -Bottom $bottom),
             (New-LayoutRect -SlotIndex 1 -SlotLabel '右上'   -Left $xR   -Top $top -Right $right  -Bottom $yT),
             (New-LayoutRect -SlotIndex 2 -SlotLabel '右下'   -Left $xR   -Top $yB  -Right $right  -Bottom $bottom),
             (New-LayoutRect -SlotIndex 3 -SlotLabel '隐藏'   -Left $left -Top $top -Right $left   -Bottom $top -IsHidden $true)
         )
+        # 严格保留对称基准矩形，只做「逐格是否放得下」的如实上报（不挪分割线、不压扁其它格）
+        $reason13 = @()
+        $cellsFeasible13 = $true
+        for ($ci = 0; $ci -lt 3; $ci++) {
+            $cw = [int]$resolved13[$ci].Width
+            $ch = [int]$resolved13[$ci].Height
+            if ($mw[$ci] -gt $cw -or $mh[$ci] -gt $ch) {
+                $cellsFeasible13 = $false
+                $reason13 += ("槽位{0} 最小尺寸 {1}x{2} 超出该格 {3}x{4}" -f $ci, $mw[$ci], $mh[$ci], $cw, $ch)
+            }
+        }
+        return [PSCustomObject]@{
+            Rects               = $resolved13
+            FeasibleZeroOverlap = $cellsFeasible13
+            ConflictMessage     = ($reason13 -join '；')
+        }
     }
 
     if ($Mode -eq 'Triple1x3') {
         # 1×3 三竖列：横向三等分，两处间隙（偶数像素余数并入末列，保证右边界贴齐工作区）
+        # 契约同上：返回对象而不是裸数组。
         $availW = [Math]::Max(3, $totalW - 2 * $gap)
         $colW = [int][Math]::Floor($availW / 3.0)
         $x1 = $left + $colW
         $x2 = $x1 + $gap
         $x3 = $x2 + $colW
         $x4 = $x3 + $gap
-        return @(
+        $resolvedCols = @(
             (New-LayoutRect -SlotIndex 0 -SlotLabel '左列' -Left $left -Top $top -Right $x1 -Bottom $bottom),
             (New-LayoutRect -SlotIndex 1 -SlotLabel '中列' -Left $x2   -Top $top -Right $x3 -Bottom $bottom),
             (New-LayoutRect -SlotIndex 2 -SlotLabel '右列' -Left $x4   -Top $top -Right $right -Bottom $bottom),
             (New-LayoutRect -SlotIndex 3 -SlotLabel '隐藏' -Left $left -Top $top -Right $left -Bottom $top -IsHidden $true)
         )
+        $reasonCols = @()
+        $cellsFeasibleCols = $true
+        for ($ci = 0; $ci -lt 3; $ci++) {
+            $cw = [int]$resolvedCols[$ci].Width
+            $ch = [int]$resolvedCols[$ci].Height
+            if ($mw[$ci] -gt $cw -or $mh[$ci] -gt $ch) {
+                $cellsFeasibleCols = $false
+                $reasonCols += ("槽位{0} 最小尺寸 {1}x{2} 超出该列 {3}x{4}" -f $ci, $mw[$ci], $mh[$ci], $cw, $ch)
+            }
+        }
+        return [PSCustomObject]@{
+            Rects               = $resolvedCols
+            FeasibleZeroOverlap = $cellsFeasibleCols
+            ConflictMessage     = ($reasonCols -join '；')
+        }
     }
 
     if ($Mode -eq 'Grid2x2' -or $Mode -eq 'Quad2x2') {

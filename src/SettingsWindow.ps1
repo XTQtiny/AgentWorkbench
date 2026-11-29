@@ -974,6 +974,47 @@ function New-SettingsWindowContext {
         $ctx.LiveTimer.Start()
     }.GetNewClosure()
 
+    # ── 关窗收口：先把还在跑的防抖写入同步刷盘，再停掉全部计时器 ──────
+    # 关窗时用户最后 220ms 内的输入（显示名 / Webhook URL / 其它防抖字段）不能丢。
+    $ctx.FlushAndStopTimers = {
+        $pending = $false
+        foreach ($tm in @($ctx.SaveTimer, $ctx.NameTimer, $ctx.HookUrlTimer)) {
+            if ($null -ne $tm -and [bool]$tm.IsEnabled) { $pending = $true }
+        }
+        if ($pending) {
+            $prevSuppress = [bool]$ctx.Suppress
+            $ctx.Suppress = $true
+            try {
+                if ($null -ne $ctx.NameBox -and -not [string]::IsNullOrWhiteSpace([string]$ctx.NameBox.Text)) {
+                    $ctx.Config.AppDisplayName = Resolve-AppDisplayName -Value ([string]$ctx.NameBox.Text)
+                }
+                if ($null -ne $ctx.WebhookBox) {
+                    $ctx.Config.WebhookUrl = ([string]$ctx.WebhookBox.Text).Trim()
+                }
+                if (-not [bool]$ctx.NoPersist) {
+                    $saved = Save-WorkbenchConfig -Config $ctx.Config -Path $ctx.ConfigPath
+                    $ctx.Config = $saved
+                    if ($null -ne $ctx.State) { $ctx.State.Config = $saved }
+                }
+            } catch { } finally {
+                $ctx.Suppress = $prevSuppress
+            }
+        }
+        foreach ($name in @('SaveTimer', 'NameTimer', 'HookUrlTimer', 'WebhookTestTimer', 'LiveTimer', 'DiagTimer')) {
+            $tm = $ctx[$name]
+            if ($null -ne $tm) { try { $tm.Stop() } catch { } }
+        }
+        # 残留的异步 webhook 测试任务安全收尾，避免关窗后后台线程悬空
+        if ($null -ne $ctx.WebhookTestJob) {
+            try {
+                $jb = $ctx.WebhookTestJob
+                try { if ([bool]$jb.Handle.IsCompleted) { [void]$jb.PowerShell.EndInvoke($jb.Handle) } } catch { }
+                try { $jb.PowerShell.Dispose() } catch { }
+            } catch { }
+            $ctx.WebhookTestJob = $null
+        }
+        return $pending
+    }.GetNewClosure()
     # ── 分段控件配色刷新 ─────────────────────────────────
     $ctx.RefreshSegState = {
         param([string]$GroupName)
@@ -1189,7 +1230,10 @@ function New-SettingsWindowContext {
     $ctx.SetMode = {
         param([string]$Mode)
         if ([string]::IsNullOrWhiteSpace($Mode)) { return }
-        if ($Mode -notin @('Grid2x2', 'Focus1Plus2', 'Split1x2')) { return }
+        # 统一规范名后白名单校验：三格布局（1+2 / 1×3）同样可从设置页切换
+        $canonMode = Get-LayoutModeCanonical -Mode $Mode
+        if ($canonMode -notin @('Grid2x2', 'Focus1Plus2', 'Split1x2', 'Triple1Plus2', 'Triple1x3')) { return }
+        $Mode = $canonMode
         if ($null -ne $ctx.State -and $null -ne $ctx.State.ModeHiddenHwnds -and @($ctx.State.ModeHiddenHwnds).Count -gt 0) {
             try { [Workbench.Native.Win32Api]::RestoreWindows([IntPtr[]]@($ctx.State.ModeHiddenHwnds)); $ctx.State.ModeHiddenHwnds = @() } catch { }
         }
@@ -1565,6 +1609,14 @@ function New-SettingsWindowContext {
                 return $false
             }
             $patch.Url = $url
+            # 从「桌面软件」转成 WebApp 时，必须把浏览器身份与隔离参数补齐，
+            # 否则上一次的 exe / --force-device-scale-factor / 旧 --app= 会继续干扰启动。
+            $patch.ProcessName = 'msedge'
+            $patch.ExePath = Resolve-EdgeExecutablePath -Fallback ([string]$ctx.Config.Tools.$tid.ExePath)
+            $patch.Arguments = ''
+            $patch.WorkingDirectory = ''
+            $patch.WindowClass = ''
+            $patch.TitleKeywords = ''
             $existingDir = Get-SlotFieldText -Tool $ctx.Config.Tools.$tid -Name 'IsolatedProfileDir'
             if ([string]::IsNullOrWhiteSpace($existingDir)) {
                 $patch.IsolatedProfileDir = Get-SlotIsolatedProfileDir -Config $ctx.Config -ToolId $tid
@@ -2864,7 +2916,8 @@ function New-SettingsWindowContext {
         if ($null -eq $ctx.State) { return }
         $st = $ctx.State
         $ctx.Diag.PidText.Text = 'Agent工作台脚本 PID：{0}（PowerShell 5.1 宿主进程）' -f $PID
-        $modeName = switch ([string]$ctx.Config.Mode) { 'Focus1Plus2' { '1大2' } 'Split1x2' { '双开 5:5' } default { '2×2 四宫格' } }
+        # 统一复用 Get-ModeDisplayLabel（含三格布局），不再各自硬编码 switch
+        $modeName = '布局: ' + (Get-ModeDisplayLabel -Mode ([string]$ctx.Config.Mode))
         $ctx.Diag.ModeText.Text = ('当前模式：{0}　|　联动：{1}　|　单AltTab：{2}' -f $modeName, $(if ([bool]$ctx.Config.LinkGroupEnabled) { '开' } else { '关' }), $(if ([bool]$ctx.Config.SingleAltTabMode) { '开' } else { '关' }))
         $order = @(Get-ActiveSlotOrder -Config $ctx.Config)
         $slotHwnds = @(if ($null -ne $st.SlotHwnds) { $st.SlotHwnds } else { @() })
@@ -2880,7 +2933,8 @@ function New-SettingsWindowContext {
             $rowRef.Name.Text = ('{0}. {1}' -f ($i + 1), $dName)
             $h = if ($i -lt $slotHwnds.Count) { [IntPtr]$slotHwnds[$i] } else { [IntPtr]::Zero }
             $offline = if ($i -lt $slotOffline.Count) { [bool]$slotOffline[$i] } else { $true }
-            $isStandby = (([string]$ctx.Config.Mode -eq 'Focus1Plus2' -and $i -eq 3) -or ([string]$ctx.Config.Mode -eq 'Split1x2' -and $i -ge 2))
+            # 隐藏位统一走 Test-SlotModeHidden（Triple1Plus2 / Triple1x3 的第 4 槽也算「替补/收起」）
+            $isStandby = [bool](Test-SlotModeHidden -Mode ([string]$ctx.Config.Mode) -SlotIndex $i)
             $isHiddenMode = ($h -ne [IntPtr]::Zero) -and ($hiddenHwnds -contains $h)
             if ($offline) {
                 $rowRef.State.Text = '● 离线'
@@ -2920,10 +2974,9 @@ function New-SettingsWindowContext {
 
     $win.Add_Closed({
         param($s, $e)
+        # 先冲刷待保存的防抖改动，再停全部计时器（顺序不能反，否则最后 220ms 的输入会丢）
+        try { [void](& $ctx.FlushAndStopTimers) } catch { }
         $ctx.IsClosed = $true
-        try { if ($null -ne $ctx.SaveTimer) { $ctx.SaveTimer.Stop() } } catch { }
-        try { if ($null -ne $ctx.LiveTimer) { $ctx.LiveTimer.Stop() } } catch { }
-        try { if ($null -ne $ctx.DiagTimer) { $ctx.DiagTimer.Stop() } } catch { }
         try { if ($null -ne $ctx.OnClosed) { & $ctx.OnClosed $ctx } } catch { }
     }.GetNewClosure())
 
@@ -2968,11 +3021,8 @@ function Show-SettingsWindow {
 function Close-SettingsWindow {
     param([Parameter(Mandatory = $true)] $Context)
     if ($null -eq $Context) { return }
-    try {
-        if ($null -ne $Context.DiagTimer) { $Context.DiagTimer.Stop() }
-        if ($null -ne $Context.SaveTimer) { $Context.SaveTimer.Stop() }
-        if ($null -ne $Context.LiveTimer) { $Context.LiveTimer.Stop() }
-    } catch { }
+    # 与 Add_Closed 同一套收口：先同步刷盘待保存改动，再停全部计时器
+    try { if ($null -ne $Context.FlushAndStopTimers) { [void](& $Context.FlushAndStopTimers) } } catch { }
     try {
         if ($null -ne $Context.Window) { $Context.Window.Close() }
     } catch { }

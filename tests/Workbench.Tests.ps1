@@ -259,7 +259,10 @@ Describe 'ConfigManager' {
         $cfg.AltTabToggleHotkey | Should Be 'Alt+Oem3'
         $cfg.ZoomHotkey | Should Be 'Alt+Q'
         ($cfg.SlotHotkeys -join ',') | Should Be 'Alt+1,Alt+2,Alt+3,Alt+4'
-        $cfg.AutoLaunchOnStart | Should Be $true
+        $cfg.AutoLaunchOnStart | Should Be $false          # 零配置开箱：陌生机器首启不自动拉起缺失程序
+        $cfg.GeminiIsolatedProfile | Should Be $true       # 默认就隔离 Gemini，避免日常浏览误报
+        $cfg.ProxyGate.AllowTun | Should Be $false         # 代理开关默认不接管 TUN
+        $cfg.Tools.antigravity.UseProxyGate | Should Be $false  # ProxyGate 默认关闭，需用户显式开启
         $cfg.LinkGroupEnabled | Should Be $true
         $cfg.SingleAltTabMode | Should Be $true
         ([int]$cfg.TopBarHeightDip) | Should Be 26
@@ -425,6 +428,9 @@ Describe 'WindowMatcher and ProxyGate Guardrails' {
             [PSCustomObject]@{ Hwnd = [IntPtr]204; ProcessName = 'WorkBuddy'; Title = 'WorkBuddy'; ClassName = 'Chrome_WidgetWin_1'; ExePath = $cfg.Tools.workbuddy.ExePath }
         )
 
+        # ProxyGate 默认关闭、AllowTun 默认 false；这里显式开启以验证 gate 路径与 TUN 参数本身
+        $cfg.Tools.antigravity.UseProxyGate = $true
+        $cfg.ProxyGate.AllowTun = $true
         $planReuse = Get-LaunchPlan -Config $cfg -Windows $windowsRunning -RunningProcessNames $runningProcs
         $agStep = $planReuse | Where-Object { $_.ToolId -eq 'antigravity' }
         $agStep.Action | Should Be 'ReuseOnly'
@@ -444,7 +450,7 @@ Describe 'WindowMatcher and ProxyGate Guardrails' {
 
         $geminiLaunch = $planLaunch | Where-Object { $_.ToolId -eq 'gemini' }
         $geminiLaunch.Action | Should Be 'Launch'
-        $geminiLaunch.Arguments | Should Match '--app=https://gemini\.google\.com'
+        $geminiLaunch.Arguments | Should Match '--app="?https://gemini\.google\.com"'
     }
 }
 
@@ -520,8 +526,11 @@ Describe 'MasterTopBarUI Native Integration' {
         $icoPath = Join-Path $root 'assets\workbench.ico'
         $exePath = Join-Path $root 'Workbench.exe'
         (Test-Path -LiteralPath $icoPath) | Should Be $true
-        (Test-Path -LiteralPath $exePath) | Should Be $true
-        ((Get-Item -LiteralPath $exePath).Length -gt 4096) | Should Be $true
+        # Workbench.exe 是构建产物（不入库）：干净 clone 里不存在属正常，
+        # 仅当它存在时才校验产物完整性，避免 Pester 硬依赖本地构建结果。
+        if (Test-Path -LiteralPath $exePath) {
+            ((Get-Item -LiteralPath $exePath).Length -gt 4096) | Should Be $true
+        }
 
         $bytes = [System.IO.File]::ReadAllBytes($icoPath)
         [BitConverter]::ToUInt16($bytes, 0) | Should Be 0
@@ -956,12 +965,14 @@ try {
             $c.State.Config.Tools.antigravity.ExePath = (Join-Path $tmpDir 'missing_ag.exe')
             $c.State.Config.Tools.antigravity.ProcessName = 'WorkbenchPesterIsolatedProbe'
             & $c.FocusSlotByIndex 0
+            # 取「同步写入」的状态：异步 SmartSlot 完成后会把状态改成对齐结果，不能等 DoEvents 再读
+            $statusRightAfterCall = [string]$c.State.Controls['TxtStatus'].Text
             [System.Windows.Forms.Application]::DoEvents()
             if ([Workbench.Native.Win32Api]::IsWindowPresentAndVisible($f.Handle)) {
                 throw 'Expected FocusSlotByIndex NOT to bare-ShowWindow a user-closed hidden handle'
             }
-            if ([string]$c.State.Controls['TxtStatus'].Text -notmatch '^正在呼叫 1:|^正在唤醒 1:') {
-                throw "Expected smart call status feedback on FocusSlotByIndex for offline slot, got '$($c.State.Controls['TxtStatus'].Text)'"
+            if ($statusRightAfterCall -notmatch '^正在呼叫 1:|^正在唤醒 1:') {
+                throw "Expected smart call status feedback on FocusSlotByIndex for offline slot, got '$statusRightAfterCall'"
             }
         } finally {
             $c.State.IsExiting = $true
@@ -2865,7 +2876,10 @@ try {
         $launcherCs.Contains('Local\\Workbench_WakeEvent') | Should Be $true
         $launcherCs.Contains('Start-Workbench.ps1') | Should Be $true
         $buildScript.Contains("'Workbench.exe'") | Should Be $true
-        (Test-Path -LiteralPath (Join-Path $root 'Workbench.exe')) | Should Be $true
+        # 构建脚本必须写出 Workbench.exe，但产物不入库；干净 clone 里不存在是预期
+        if (Test-Path -LiteralPath (Join-Path $root 'Workbench.exe')) {
+            ((Get-Item -LiteralPath (Join-Path $root 'Workbench.exe')).Length -gt 4096) | Should Be $true
+        }
 
         # 旧名不得再出现在这些入口文件里
         $startScript.Contains('AiQuadWorkbench') | Should Be $false
@@ -2905,7 +2919,9 @@ Describe 'Desktop shortcut migration (真实桌面 / 旧 lnk 清理)' {
             $keep = Join-Path $tmpDir 'Unrelated.lnk'
             $sc = $ws.CreateShortcut($keep); $sc.TargetPath = "$env:WINDIR\System32\notepad.exe"; $sc.Save()
 
-            $exe = Join-Path $root 'Workbench.exe'
+            # 用临时目录里的合法 stub 作为「本程序 exe」，干净 clone（无构建产物）同样可跑
+            $exe = Join-Path $tmpDir 'Workbench.exe'
+            if (-not (Test-Path -LiteralPath $exe)) { [System.IO.File]::WriteAllText($exe, 'stub-workbench-exe') }
             $res = @(Update-WorkbenchDesktopShortcut -DisplayName 'Agent工作台' -ExePath $exe -RootDir $root -DesktopPath $tmpDir -SearchPaths @($tmpDir) -OldExeName 'AiQuadWorkbench.exe')
             $r = $res[0]
             ($null -ne $r) | Should Be $true
@@ -4951,7 +4967,7 @@ Describe 'Gemini isolation & slot paste flow (独立进程隔离 / 聚焦粘贴)
         . (Join-Path $srcDir 'ConfigManager.ps1')
 
         $def = New-DefaultWorkbenchConfig
-        ([bool]$def.GeminiIsolatedProfile) | Should Be $false
+        ([bool]$def.GeminiIsolatedProfile) | Should Be $true
         ([bool]$def.EnableSlotPasteHotkeys) | Should Be $true
         (@($def.SlotPasteHotkeys).Count) | Should Be 4
         ([string]$def.SlotPasteHotkeys[0]) | Should Be 'Alt+Shift+1'
@@ -4967,9 +4983,9 @@ Describe 'Gemini isolation & slot paste flow (独立进程隔离 / 聚焦粘贴)
         ([string]$custom.SlotPasteHotkeys[0]) | Should Be 'Ctrl+Alt+F1'
         ([string]$custom.SlotPasteHotkeys[1]) | Should Be ''
 
-        # 旧配置（缺字段）平滑兼容：默认不隔离、粘贴热键默认开
+        # 旧配置（缺字段）平滑兼容：默认隔离 Gemini、粘贴热键默认开
         $legacy = Merge-WorkbenchConfig -Raw ([PSCustomObject]@{ Mode = 'Grid2x2' })
-        ([bool]$legacy.GeminiIsolatedProfile) | Should Be $false
+        ([bool]$legacy.GeminiIsolatedProfile) | Should Be $true
         ([bool]$legacy.EnableSlotPasteHotkeys) | Should Be $true
         (@($legacy.SlotPasteHotkeys).Count) | Should Be 4
 
@@ -4993,6 +5009,7 @@ Describe 'Gemini isolation & slot paste flow (独立进程隔离 / 聚焦粘贴)
         . (Join-Path $srcDir 'WindowMatcher.ps1')
 
         $off = New-DefaultWorkbenchConfig
+        $off.GeminiIsolatedProfile = $false      # 默认已改为 true，这里显式关闭以验证「关闭态」
         $on = New-DefaultWorkbenchConfig
         $on.GeminiIsolatedProfile = $true
         $baseArgs = '--app=https://gemini.google.com'
@@ -5008,14 +5025,21 @@ Describe 'Gemini isolation & slot paste flow (独立进程隔离 / 聚焦粘贴)
         $dir | Should Match 'edge-gemini-profile'
 
         $onArgs = Resolve-ToolLaunchArguments -Config $on -ToolId 'gemini' -BaseArguments $baseArgs
-        $onArgs.StartsWith($baseArgs) | Should Be $true
+        $onArgs | Should Match '--app="?https://gemini\.google\.com"?'
         $onArgs | Should Match '--user-data-dir="'
         $onArgs.Contains($dir) | Should Be $true
-
-        # 幂等：已有 --user-data-dir 不重复追加
-        $manual = '--app=x --user-data-dir="C:\custom\edge"'
-        (Resolve-ToolLaunchArguments -Config $on -ToolId 'gemini' -BaseArguments $manual) | Should Be $manual
         (([regex]::Matches($onArgs, '--user-data-dir')).Count) | Should Be 1
+
+        # 幂等：重复解析结果完全一致（不再叠加 --no-first-run/--new-window）
+        $again = Resolve-ToolLaunchArguments -Config $on -ToolId 'gemini' -BaseArguments $onArgs
+        $again | Should Be $onArgs
+
+        # 历史残留的旧网址 / 旧目录会被剔除并替换为本槽位最新值
+        $manual = '--app=https://old.example.com --user-data-dir="C:\custom\edge"'
+        $rebuilt = Resolve-ToolLaunchArguments -Config $on -ToolId 'gemini' -BaseArguments $manual
+        $rebuilt.Contains('old.example.com') | Should Be $false
+        $rebuilt.Contains('C:\custom\edge') | Should Be $false
+        $rebuilt.Contains($dir) | Should Be $true
 
         # 其它工具绝不受影响
         (Resolve-ToolLaunchArguments -Config $on -ToolId 'dsh' -BaseArguments '--force-device-scale-factor=1.0') | Should Be '--force-device-scale-factor=1.0'
@@ -5464,8 +5488,11 @@ Describe 'Isolated Gemini claim & noise-window hiding (隔离态认领 / 后台�
         # 共享浏览器策略不变：通用强制关闭仍把 gemini 视为「不可裸杀进程名」
         $cfg = New-DefaultWorkbenchConfig
         (Test-CanForceCloseTool -ToolId 'gemini' -ToolConfig $cfg.Tools.gemini) | Should Be $false
-        # 隔离开关解析
-        (Test-GeminiIsolatedEnabled -Config $cfg) | Should Be $false
+        # 隔离开关解析：默认开启（零配置开箱），显式 false 才关闭
+        (Test-GeminiIsolatedEnabled -Config $cfg) | Should Be $true
+        $cfgOff = New-DefaultWorkbenchConfig
+        $cfgOff.GeminiIsolatedProfile = $false
+        (Test-GeminiIsolatedEnabled -Config $cfgOff) | Should Be $false
         $cfgOn = New-DefaultWorkbenchConfig
         $cfgOn.GeminiIsolatedProfile = $true
         (Test-GeminiIsolatedEnabled -Config $cfgOn) | Should Be $true
@@ -5627,7 +5654,9 @@ Describe 'Launch orchestration (ProxyGate 去重 / DSH 优先并发)' {
         . (Join-Path $srcDir 'WindowMatcher.ps1')
         . (Join-Path $srcDir 'WindowController.ps1')
 
-        $cfg = New-DefaultWorkbenchConfig   # Antigravity.UseProxyGate = true, ProxyGate.App = antigravity
+        $cfg = New-DefaultWorkbenchConfig   # ProxyGate.App = antigravity
+        $cfg.Tools.antigravity.UseProxyGate = $true   # 默认关闭，本用例显式开启以验证去重逻辑
+        $cfg.ProxyGate.AllowTun = $true               # 默认 false，本用例显式开启以验证 -AllowTun 拼装
         $windows = @()
 
         # 1) Antigravity 进程已存活 -> ReuseOnly，绝不调 ProxyGate
@@ -7100,5 +7129,437 @@ try {
         $bar = [System.IO.File]::ReadAllText((Join-Path $srcDir 'MasterTopBarUI.ps1'), [System.Text.Encoding]::UTF8)
         $bar.Contains('Resolve-LayoutModeList -Layouts @($state.Config.EnabledLayouts)') | Should Be $true
         $bar.Contains('Get-NextLayoutMode -Current $prevMode -Enabled $allow') | Should Be $true
+    }
+}
+
+Describe 'v1.0.1 P0 batch (三格契约 / 零配置开箱 / 槽位解耦 / 退出边界)' {
+    It 'returns the documented object contract from Resolve-ZeroOverlapLayoutRects for triple layouts' {
+        . (Join-Path $srcDir 'ConfigManager.ps1')
+        . (Join-Path $srcDir 'LayoutEngine.ps1')
+        $wa = [PSCustomObject]@{ Left = 0; Top = 0; Right = 2560; Bottom = 1600 }
+        foreach ($mode in @('Triple1Plus2', 'Triple1x3')) {
+            $r = Resolve-ZeroOverlapLayoutRects -WorkArea $wa -Mode $mode -TopBarHeight 46 -PaneGapPx 8 -StagePaddingPx 6
+            ($r -is [PSCustomObject]) | Should Be $true
+            (@($r.PSObject.Properties.Name) -contains 'Rects') | Should Be $true
+            (@($r.PSObject.Properties.Name) -contains 'FeasibleZeroOverlap') | Should Be $true
+            (@($r.PSObject.Properties.Name) -contains 'ConflictMessage') | Should Be $true
+            @($r.Rects).Count | Should Be 4
+            ([bool]$r.FeasibleZeroOverlap) | Should Be $true
+            ([bool](@($r.Rects)[3].IsHidden)) | Should Be $true
+            # 严格保留基准矩形（不因 MinSizes 挪分割线）
+            $base = @(Get-WorkbenchLayoutRects -WorkArea $wa -Mode $mode -TopBarHeight 46 -PaneGapPx 8 -StagePaddingPx 6)
+            for ($i = 0; $i -lt 3; $i++) {
+                ([int]@($r.Rects)[$i].Left) | Should Be ([int]$base[$i].Left)
+                ([int]@($r.Rects)[$i].Right) | Should Be ([int]$base[$i].Right)
+                ([int]@($r.Rects)[$i].Top) | Should Be ([int]$base[$i].Top)
+                ([int]@($r.Rects)[$i].Bottom) | Should Be ([int]$base[$i].Bottom)
+            }
+        }
+        # 某格最小尺寸超出 -> 如实上报不可行 + 冲突描述（不改变矩形）
+        $mins = @(
+            [PSCustomObject]@{ MinWidth = 2000; MinHeight = 900 },
+            [PSCustomObject]@{ MinWidth = 900; MinHeight = 900 },
+            [PSCustomObject]@{ MinWidth = 900; MinHeight = 900 },
+            [PSCustomObject]@{ MinWidth = 100; MinHeight = 100 }
+        )
+        $bad = Resolve-ZeroOverlapLayoutRects -WorkArea $wa -Mode 'Triple1Plus2' -TopBarHeight 46 -MinSizes $mins
+        ([bool]$bad.FeasibleZeroOverlap) | Should Be $false
+        ([string]$bad.ConflictMessage) | Should Match '超出'
+        @($bad.Rects).Count | Should Be 4
+    }
+
+    It 'keeps triple layouts, clearable fields and disabled slots intact through Merge and Swap' {
+        . (Join-Path $srcDir 'ConfigManager.ps1')
+        . (Join-Path $srcDir 'LayoutEngine.ps1')
+
+        # Triple 布局合并保真
+        $raw = [PSCustomObject]@{
+            Layouts = [PSCustomObject]@{
+                Triple1Plus2 = @('dsh', 'antigravity', 'gemini', 'workbuddy')
+                Triple1x3    = @('workbuddy', 'dsh', 'antigravity', 'gemini')
+            }
+        }
+        $m = Merge-WorkbenchConfig -Raw $raw
+        (@($m.Layouts.Triple1Plus2) -join ',') | Should Be 'dsh,antigravity,gemini,workbuddy'
+        (@($m.Layouts.Triple1x3) -join ',') | Should Be 'workbuddy,dsh,antigravity,gemini'
+
+        # UseProxyGate 读回保留
+        $m2 = Merge-WorkbenchConfig -Raw ([PSCustomObject]@{ Tools = [PSCustomObject]@{ antigravity = [PSCustomObject]@{ UseProxyGate = $true } } })
+        ([bool]$m2.Tools.antigravity.UseProxyGate) | Should Be $true
+
+        # 可清空字符串字段允许显式写回空串
+        $m3 = Merge-WorkbenchConfig -Raw ([PSCustomObject]@{ Tools = [PSCustomObject]@{ workbuddy = [PSCustomObject]@{ ExePath = ''; Arguments = ''; TitleKeywords = '' } } })
+        ([string]$m3.Tools.workbuddy.ExePath) | Should Be ''
+        ([string]$m3.Tools.workbuddy.Arguments) | Should Be ''
+        ([string]$m3.Tools.workbuddy.TitleKeywords) | Should Be ''
+
+        # 缺属性的旧工具配置不得抛 PropertyNotFoundException（gemini 早期只有极简字段）
+        $m4 = Merge-WorkbenchConfig -Raw ([PSCustomObject]@{ Tools = [PSCustomObject]@{ gemini = [PSCustomObject]@{ DisplayName = 'G' } } })
+        ((@($m4.Tools.gemini.PSObject.Properties.Name) -contains 'WindowClass') -and (@($m4.Tools.gemini.PSObject.Properties.Name) -contains 'TitleKeywords')) | Should Be $true
+
+        # Triple 模式换位只写回对应布局，不污染 Grid2x2
+        $c = New-DefaultWorkbenchConfig
+        $c.Mode = 'Triple1Plus2'
+        $s = Swap-WorkbenchSlots -Config $c -IndexA 0 -IndexB 1
+        (@($s.Layouts.Triple1Plus2) -join ',') | Should Be 'gemini,antigravity,dsh,workbuddy'
+        (@($s.Layouts.Grid2x2) -join ',') | Should Be 'antigravity,gemini,dsh,workbuddy'
+
+        # 存在停用槽位时：按完整 4 元素数组映射交换，长度不缩水
+        $c2 = New-DefaultWorkbenchConfig
+        $c2.Tools.gemini.Enabled = $false
+        $c2.Mode = 'Grid2x2'
+        (@(Get-ActiveSlotOrder -Config $c2) -join ',') | Should Be 'antigravity,dsh,workbuddy'
+        $s2 = Swap-WorkbenchSlots -Config $c2 -IndexA 0 -IndexB 2
+        @($s2.Layouts.Grid2x2).Count | Should Be 4
+        (@($s2.Layouts.Grid2x2) -join ',') | Should Be 'workbuddy,gemini,dsh,antigravity'
+        (@(Get-ActiveSlotOrder -Config $s2) -join ',') | Should Be 'workbuddy,dsh,antigravity'
+    }
+
+    It 'never routes Antigravity through ProxyGate unless UseProxyGate is explicitly on and the slot stays desktop' {
+        . (Join-Path $srcDir 'ConfigManager.ps1')
+        . (Join-Path $srcDir 'LayoutEngine.ps1')
+        . (Join-Path $srcDir 'WindowMatcher.ps1')
+        # Get-LaunchPlan 的 WebApp 判活会用到进程枚举（Test-SlotIsolatedInstanceRunning），由 WindowController 提供
+        . (Join-Path $srcDir 'WindowController.ps1')
+
+        # 默认（UseProxyGate=false）：普通桌面启动，参数不含 ProxyGate
+        $cfg = New-DefaultWorkbenchConfig
+        ([bool]$cfg.Tools.antigravity.UseProxyGate) | Should Be $false
+        $plan = @(Get-LaunchPlan -Config $cfg -Windows @() -RunningProcessNames @('explorer'))
+        $ag = @($plan | Where-Object { [string]$_.ToolId -eq 'antigravity' })[0]
+        ([string]$ag.Action) | Should Be 'Launch'
+        ([string]$ag.FilePath) | Should Be ([string]$cfg.Tools.antigravity.ExePath)
+        ([string]$ag.Arguments) | Should Not Match 'ProxyGate'
+
+        # 显式开启才走 gate
+        $cfg.Tools.antigravity.UseProxyGate = $true
+        $planGate = @(Get-LaunchPlan -Config $cfg -Windows @() -RunningProcessNames @('explorer'))
+        $agGate = @($planGate | Where-Object { [string]$_.ToolId -eq 'antigravity' })[0]
+        ([string]$agGate.Action) | Should Be 'LaunchViaProxyGate'
+        ([string]$agGate.Arguments) | Should Match 'ProxyGate\.ps1'
+
+        # 改配成 WebApp：即使开关为 true 也按隔离网页应用启动，绝不走 gate
+        $cfg2 = New-DefaultWorkbenchConfig
+        $cfg2.Tools.antigravity.UseProxyGate = $true
+        $cfg2.Tools.antigravity.AppType = 'WebApp'
+        $cfg2.Tools.antigravity.Url = 'https://example.com'
+        $cfg2.Tools.antigravity.ProcessName = 'msedge'
+        $cfg2.Tools.antigravity.ExePath = 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe'
+        $plan2 = @(Get-LaunchPlan -Config $cfg2 -Windows @() -RunningProcessNames @('explorer'))
+        $ag2 = @($plan2 | Where-Object { [string]$_.ToolId -eq 'antigravity' })[0]
+        ([string]$ag2.Action) | Should Be 'Launch'
+        ([string]$ag2.Arguments) | Should Match '--app="https://example\.com"'
+        ([string]$ag2.Arguments) | Should Not Match 'ProxyGate'
+    }
+
+    It 'decouples slot 2 from the Gemini branch and honours WindowClass plus TitleKeywords filters' {
+        . (Join-Path $srcDir 'ConfigManager.ps1')
+        . (Join-Path $srcDir 'LayoutEngine.ps1')
+        . (Join-Path $srcDir 'WindowMatcher.ps1')
+
+        $cfg = New-DefaultWorkbenchConfig
+        $cfg.Tools.gemini.AppType = 'Desktop'
+        $cfg.Tools.gemini.ProcessName = 'notepad'
+        $cfg.Tools.gemini.ExePath = 'C:\Path\To\App.exe'
+        $cfg.Tools.gemini.Url = ''
+        $cfg.Tools.gemini.Arguments = '--force-device-scale-factor=1.0'
+        $cfg.Tools.gemini.WindowClass = 'Notepad'
+        $cfg.Tools.gemini.TitleKeywords = '笔记, Notes'
+
+        $rect = [PSCustomObject]@{ Left = 0; Top = 0; Right = 1280; Bottom = 800 }
+        $mk = {
+            param($proc, $title, $cls)
+            [PSCustomObject]@{
+                Hwnd = [IntPtr]321; ProcessName = $proc; Title = $title; ClassName = $cls
+                WindowRect = $rect; DwmFrameRect = $rect
+            }
+        }
+        # 旧的 Gemini Edge 窗口：2 号槽改 Desktop 后不再认领
+        (Select-ToolWindow -ToolId 'gemini' -ToolConfig $cfg.Tools.gemini -Windows @((& $mk 'msedge' '工作台维护 - Google Gemini' 'Chrome_WidgetWin_1'))) | Should BeNullOrEmpty
+        # 正常桌面窗口：进程名 + 类名 + 标题关键词全部命中
+        $ok = & $mk 'notepad' '我的笔记 - 记事本' 'Notepad'
+        (Select-ToolWindow -ToolId 'gemini' -ToolConfig $cfg.Tools.gemini -Windows @($ok)).Hwnd | Should Be ([IntPtr]321)
+        # 类名不命中
+        (Select-ToolWindow -ToolId 'gemini' -ToolConfig $cfg.Tools.gemini -Windows @((& $mk 'notepad' '我的笔记' 'OtherClass'))) | Should BeNullOrEmpty
+        # 标题关键词不命中
+        (Select-ToolWindow -ToolId 'gemini' -ToolConfig $cfg.Tools.gemini -Windows @((& $mk 'notepad' 'Calculator' 'Notepad'))) | Should BeNullOrEmpty
+        # 关键词支持英文大小写不敏感
+        (Select-ToolWindow -ToolId 'gemini' -ToolConfig $cfg.Tools.gemini -Windows @((& $mk 'notepad' 'team NOTES draft' 'notepad'))).Hwnd | Should Be ([IntPtr]321)
+
+        # 启动计划：Desktop 化后按普通桌面软件拉起（参数原样、不含 --app）
+        $plan = @(Get-LaunchPlan -Config $cfg -Windows @() -RunningProcessNames @('explorer'))
+        $slot2 = @($plan | Where-Object { [string]$_.ToolId -eq 'gemini' })[0]
+        ([string]$slot2.Action) | Should Be 'Launch'
+        ([string]$slot2.FilePath) | Should Be 'C:\Path\To\App.exe'
+        ([string]$slot2.Arguments) | Should Be '--force-device-scale-factor=1.0'
+    }
+
+    It 'respects Enabled and CloseOnExit when closing every app at exit, and rewrites stale WebApp --app args' {
+        . (Join-Path $srcDir 'ConfigManager.ps1')
+        . (Join-Path $srcDir 'LayoutEngine.ps1')
+        . (Join-Path $srcDir 'WindowController.ps1')
+
+        $cfg = New-DefaultWorkbenchConfig
+        foreach ($tid in @('antigravity', 'gemini', 'dsh', 'workbuddy')) {
+            $cfg.Tools.$tid.ProcessName = 'WbNoSuchProc_' + $tid
+            $cfg.Tools.$tid.ExePath = Join-Path ([System.IO.Path]::GetTempPath()) ($tid + '_missing.exe')
+            $cfg.Tools.$tid.AppType = 'Desktop'
+        }
+        $cfg.Tools.dsh.Enabled = $false
+        $cfg.Tools.workbuddy.CloseOnExit = $false
+
+        $res = Stop-WorkbenchApps -Config $cfg -GraceMs 0 -Force
+        ([int]$res.ClosedCount) | Should Be 0
+        ([int]$res.ForcedCount) | Should Be 0
+        (@($res.Details).Count) | Should Be 0
+        (@($res.Skipped) -contains 'dsh(disabled)') | Should Be $true
+        (@($res.Skipped) -contains 'workbuddy(close-on-exit-off)') | Should Be $true
+
+        # 显式指定 -OnlyToolIds 时（单槽主动关闭）不受 Enabled/CloseOnExit 门控
+        $res2 = Stop-WorkbenchApps -Config $cfg -OnlyToolIds @('dsh') -GraceMs 0 -Force
+        (@($res2.Skipped | Where-Object { $_ -like 'dsh*' }).Count) | Should Be 0
+
+        # 改了 WebApp 网址后：旧 --app 被剔除，换成最新 URL
+        $wb = New-DefaultWorkbenchConfig
+        $wb.Tools.workbuddy.AppType = 'WebApp'
+        $wb.Tools.workbuddy.ProcessName = 'msedge'
+        $wb.Tools.workbuddy.Url = 'https://new.example.com'
+        $wb.Tools.workbuddy.Arguments = '--app=https://old.example.com --force-device-scale-factor=1.0'
+        $args = Resolve-ToolLaunchArguments -Config $wb -ToolId 'workbuddy' -BaseArguments ([string]$wb.Tools.workbuddy.Arguments)
+        $args.Contains('old.example.com') | Should Be $false
+        $args | Should Match '--app="https://new\.example\.com"'
+        $args | Should Match 'edge-slot-workbuddy-profile'
+        $args | Should Match 'force-device-scale-factor=1\.0'
+    }
+}
+
+Describe 'v1.0.1 batch2 (设置页 WebApp 转换 / 生命周期 / 开箱中性态 / AFK / 辅助脚本)' {
+    It 'converts a desktop slot to WebApp with msedge identity and flushes pending debounce on close' {
+        $body = @'
+param([string]$RootDir)
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Windows.Forms
+. (Join-Path $RootDir 'src\WindowController.ps1')
+. (Join-Path $RootDir 'src\MasterTopBarUI.ps1')
+Initialize-Win32Native
+
+function Pump([int]$ms) {
+    $frame = New-Object System.Windows.Threading.DispatcherFrame
+    $t = New-Object System.Windows.Threading.DispatcherTimer
+    $t.Interval = [TimeSpan]::FromMilliseconds($ms)
+    $t.Add_Tick({ param($s, $e) $s.Stop(); $frame.Continue = $false })
+    $t.Start()
+    [System.Windows.Threading.Dispatcher]::PushFrame($frame)
+}
+function Click-Btn($b) {
+    if ($null -eq $b) { throw 'button is null' }
+    $ev = New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.Button]::ClickEvent)
+    $b.RaiseEvent($ev)
+}
+
+$tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ('wb_webconv_' + [Guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
+$ctx = $null; $sctx = $null
+try {
+    $cfgPath = Join-Path $tmpDir 'config.json'
+    $ctx = Build-MasterTopBarContext -ConfigPath $cfgPath -SkipInitialAlign -SkipProxyCheck
+    & $ctx.State.OpenSettings
+    Pump 300
+    $sctx = $ctx.State.SettingsCtx
+    if ($null -eq $sctx) { throw 'SettingsCtx null' }
+    & $sctx.SelectPage 0
+    Pump 150
+
+    # 4 号槽本来是桌面软件，且带旧的桌面参数
+    $sctx.Config.Tools.workbuddy.AppType = 'Desktop'
+    $sctx.Config.Tools.workbuddy.Arguments = '--force-device-scale-factor=1.0 --app=https://stale.example.com'
+    $sctx.Config.Tools.workbuddy.WorkingDirectory = 'C:\Path\To\App'
+    $sctx.Config.Tools.workbuddy.WindowClass = 'OldClass'
+    $sctx.Config.Tools.workbuddy.ExePath = 'C:\Path\To\App.exe'
+    [void](& $sctx.SelectEditSlot 'workbuddy')
+    Pump 120
+
+    # 切到 WebApp 并填网址
+    $rbWeb = @($sctx.Segs['SlotAppType'].Items | Where-Object { [string]$_.Tag -eq 'WebApp' })[0]
+    $rbWeb.IsChecked = $true
+    Pump 120
+    $sctx.WebUrlBox.Text = 'https://example.com'
+    $sctx.WebNameBox.Text = '测试网页'
+    Click-Btn $sctx.SlotSaveBtn
+    Pump 900
+
+    $disk = Read-WorkbenchConfig -Path $cfgPath
+    $tid = $disk.Tools.workbuddy
+    if ([string]$tid.AppType -ne 'WebApp') { throw "AppType not WebApp: $($tid.AppType)" }
+    if ([string]$tid.ProcessName -ne 'msedge') { throw "ProcessName must be msedge, got '$($tid.ProcessName)'" }
+    if ([string]$tid.ExePath -notmatch '(?i)msedge\.exe$') { throw "ExePath must point at msedge, got '$($tid.ExePath)'" }
+    if (-not [string]::IsNullOrWhiteSpace([string]$tid.Arguments)) { throw "stale Arguments kept: '$($tid.Arguments)'" }
+    if (-not [string]::IsNullOrWhiteSpace([string]$tid.WorkingDirectory)) { throw "stale WorkingDirectory kept: '$($tid.WorkingDirectory)'" }
+    if (-not [string]::IsNullOrWhiteSpace([string]$tid.WindowClass)) { throw "stale WindowClass kept: '$($tid.WindowClass)'" }
+    if ([string]$tid.Url -ne 'https://example.com') { throw "Url wrong: '$($tid.Url)'" }
+    if ([string]$tid.IsolatedProfileDir -notlike '*edge-slot-workbuddy-profile') { throw "isolated dir wrong: '$($tid.IsolatedProfileDir)'" }
+
+    # 关窗冲刷：改显示名（触发 220ms 防抖）后立刻关窗，改动不能丢
+    $sctx.NameBox.Text = '关窗也要保存'
+    Pump 30
+    Close-SettingsWindow -Context $sctx
+    Pump 200
+    $disk2 = Read-WorkbenchConfig -Path $cfgPath
+    if ([string]$disk2.AppDisplayName -ne '关窗也要保存') { throw "close-flush lost pending rename: '$($disk2.AppDisplayName)'" }
+    if ([int]$sctx.DiagTimer.IsEnabled -eq 1) { throw 'DiagTimer still running after close' }
+    Write-Output 'WEBCONV-OK'
+} finally {
+    if ($null -ne $sctx) { try { Close-SettingsWindow -Context $sctx } catch { } }
+    if ($null -ne $ctx -and $null -ne $ctx.Window) { try { $ctx.State.IsExiting = $true; $ctx.Window.Close() } catch { } }
+    Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+'@
+        $tmpChild = Join-Path ([System.IO.Path]::GetTempPath()) ('wb_pester_webconv_' + [Guid]::NewGuid().ToString('N') + '.ps1')
+        try {
+            [System.IO.File]::WriteAllText($tmpChild, $body, (New-Object System.Text.UTF8Encoding($true)))
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = 'powershell.exe'
+            $psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -STA -File `"$tmpChild`" -RootDir `"$root`""
+            $psi.UseShellExecute = $false
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            $psi.CreateNoWindow = $true
+            $p = [System.Diagnostics.Process]::Start($psi)
+            $outTask = $p.StandardOutput.ReadToEndAsync()
+            $errTask = $p.StandardError.ReadToEndAsync()
+            if (-not $p.WaitForExit(90000)) { try { $p.Kill() } catch { }; throw 'STA webapp-conversion test timed out (>90s)' }
+            if ($p.ExitCode -ne 0) { throw "STA webapp-conversion test failed ($($p.ExitCode)): $($errTask.Result) $($outTask.Result)" }
+        } finally {
+            Remove-Item -LiteralPath $tmpChild -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    It 'shows a neutral PG state at startup when no enabled slot uses ProxyGate' {
+        $body = @'
+param([string]$RootDir)
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Windows.Forms
+. (Join-Path $RootDir 'src\WindowController.ps1')
+. (Join-Path $RootDir 'src\MasterTopBarUI.ps1')
+Initialize-Win32Native
+
+function Pump([int]$ms) {
+    $frame = New-Object System.Windows.Threading.DispatcherFrame
+    $t = New-Object System.Windows.Threading.DispatcherTimer
+    $t.Interval = [TimeSpan]::FromMilliseconds($ms)
+    $t.Add_Tick({ param($s, $e) $s.Stop(); $frame.Continue = $false })
+    $t.Start()
+    [System.Windows.Threading.Dispatcher]::PushFrame($frame)
+}
+
+$tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ('wb_pgneutral_' + [Guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
+$ctx = $null
+try {
+    $cfgPath = Join-Path $tmpDir 'config.json'
+    # 不传 -SkipProxyCheck：验证真实启动路径的门控
+    $ctx = Build-MasterTopBarContext -ConfigPath $cfgPath -SkipInitialAlign
+    Pump 250
+    $btn = $ctx.State.Controls['BtnProxy']
+    if ($null -eq $btn) { throw 'BtnProxy missing' }
+    if ([string]$btn.Content -notmatch '未启用') { throw "expected neutral PG state, got '$($btn.Content)'" }
+    if ([string]$btn.Foreground.Color.ToString() -notmatch '9CA3AF') { throw "neutral colour wrong: $($btn.Foreground.Color)" }
+    if ([bool]$ctx.State.IsCheckingProxy) { throw 'must not auto-probe when no slot uses ProxyGate' }
+    Write-Output 'PGNEUTRAL-OK'
+} finally {
+    if ($null -ne $ctx -and $null -ne $ctx.Window) { try { $ctx.State.IsExiting = $true; $ctx.Window.Close() } catch { } }
+    Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+'@
+        $tmpChild = Join-Path ([System.IO.Path]::GetTempPath()) ('wb_pester_pgneutral_' + [Guid]::NewGuid().ToString('N') + '.ps1')
+        try {
+            [System.IO.File]::WriteAllText($tmpChild, $body, (New-Object System.Text.UTF8Encoding($true)))
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = 'powershell.exe'
+            $psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -STA -File `"$tmpChild`" -RootDir `"$root`""
+            $psi.UseShellExecute = $false
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            $psi.CreateNoWindow = $true
+            $p = [System.Diagnostics.Process]::Start($psi)
+            $outTask = $p.StandardOutput.ReadToEndAsync()
+            $errTask = $p.StandardError.ReadToEndAsync()
+            if (-not $p.WaitForExit(60000)) { try { $p.Kill() } catch { }; throw 'STA neutral-PG test timed out (>60s)' }
+            if ($p.ExitCode -ne 0) { throw "STA neutral-PG test failed ($($p.ExitCode)): $($errTask.Result) $($outTask.Result)" }
+        } finally {
+            Remove-Item -LiteralPath $tmpChild -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    It 'keeps the 30-day idle cap and returns a sane AFK value' {
+        . (Join-Path $srcDir 'WindowController.ps1')
+        Initialize-Win32Native
+        $src = [System.IO.File]::ReadAllText((Join-Path $srcDir 'Win32Native.cs'), [System.Text.Encoding]::UTF8)
+        $src.Contains('30UL * 24UL * 3600UL * 1000UL') | Should Be $true
+        $src.Contains('30u * 24u * 3600u') | Should Be $false
+        $idle = [int][Workbench.Native.Win32Api]::GetUserIdleSeconds()
+        ($idle -ge 0) | Should Be $true
+        ($idle -lt (30 * 24 * 3600)) | Should Be $true
+    }
+
+    It 'never deletes an unrelated shortcut that merely contains Workbench in its name' {
+        . (Join-Path $srcDir 'ShortcutManager.ps1')
+        $tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ('wb_lnk_safe_' + [Guid]::NewGuid().ToString('N'))
+        $repoDir = Join-Path $tmpDir 'repo'
+        New-Item -ItemType Directory -Path $repoDir -Force | Out-Null
+        try {
+            $ws = New-Object -ComObject WScript.Shell
+            # 失效目标放在仓库之外：用来区分「无关软件」与「本项目产物」
+            $deadTarget = Join-Path $tmpDir 'not-installed.exe'
+            # 无关软件的失效快捷方式：名字含 Workbench，但目标不在本仓库
+            $mysql = Join-Path $tmpDir 'MySQL Workbench.lnk'
+            $sc = $ws.CreateShortcut($mysql); $sc.TargetPath = $deadTarget; $sc.Save()
+            # 本项目已知旧名 -> 必须清掉
+            $ours = Join-Path $tmpDir 'AiQuadWorkbench AI四宫格.lnk'
+            $sc = $ws.CreateShortcut($ours); $sc.TargetPath = $deadTarget; $sc.Save()
+            # 目标落在仓库内且已失效的 lnk -> 也算本项目产物
+            $inRoot = Join-Path $tmpDir 'My Own Entry.lnk'
+            $sc = $ws.CreateShortcut($inRoot); $sc.TargetPath = (Join-Path $repoDir 'old-build.exe'); $sc.Save()
+
+            $exe = Join-Path $repoDir 'Workbench.exe'
+            [System.IO.File]::WriteAllText($exe, 'stub-workbench-exe')
+            $res = @(Update-WorkbenchDesktopShortcut -DisplayName 'Agent工作台' -ExePath $exe -RootDir $repoDir -DesktopPath $tmpDir -SearchPaths @($tmpDir) -OldExeName 'AiQuadWorkbench.exe')
+            ($null -ne $res[0]) | Should Be $true
+
+            (Test-Path -LiteralPath $mysql) | Should Be $true        # 无关软件：绝不误删
+            (Test-Path -LiteralPath $ours) | Should Be $false        # 本项目旧名：清掉
+            (Test-Path -LiteralPath $inRoot) | Should Be $false      # 目标在仓库内：清掉
+            (Test-Path -LiteralPath (Join-Path $tmpDir 'Agent工作台.lnk')) | Should Be $true
+        } finally {
+            Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    It 'skips the 60s proxy wait on logon when no slot enables ProxyGate' {
+        $root2 = Split-Path -Parent $srcDir
+        $script = Join-Path $root2 'Start-OnLogonWaitProxy.ps1'
+        (Test-Path -LiteralPath $script) | Should Be $true
+        $tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ('wb_logon_' + [Guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
+        try {
+            $cfgPath = Join-Path $tmpDir 'config.json'
+            # 默认配置：所有槽位 UseProxyGate=false
+            . (Join-Path $srcDir 'ConfigManager.ps1')
+            $cfg = New-DefaultWorkbenchConfig
+            $cfg.Tools.antigravity.UseProxyGate = $false
+            [void](Save-WorkbenchConfig -Config $cfg -Path $cfgPath)
+
+            $sw = [System.Diagnostics.Stopwatch]::StartNew()
+            $res = & $script -ConfigPath $cfgPath -MaxWaitSeconds 60 -DryRun | Select-Object -Last 1
+            $sw.Stop()
+            ([bool]$res.Skipped) | Should Be $true
+            ([bool]$res.NeedsProxy) | Should Be $false
+            ([bool]$res.DryRun) | Should Be $true
+            ($sw.Elapsed.TotalSeconds -lt 10) | Should Be $true
+        } finally {
+            Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
     }
 }

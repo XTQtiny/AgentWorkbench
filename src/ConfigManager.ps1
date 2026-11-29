@@ -41,7 +41,7 @@ function New-DefaultWorkbenchConfig {
         SlotHotkeys        = @('Alt+1', 'Alt+2', 'Alt+3', 'Alt+4')
         LinkGroupEnabled   = $true
         SingleAltTabMode   = $true
-        AutoLaunchOnStart  = $true
+        AutoLaunchOnStart  = $false
         ThemeName          = 'DeepCharcoal'
         WindowCornerMode   = 'Round'
         DragLockPolicy     = 'Focus1Plus2Only'
@@ -66,7 +66,7 @@ function New-DefaultWorkbenchConfig {
         TaskNotifyFocusPolicy = 'SmartAfk'
         TaskBusyMinSeconds = 15
         TaskIdleConfirmSeconds = 4
-        GeminiIsolatedProfile = $false
+        GeminiIsolatedProfile = $true
         EnableSlotPasteHotkeys = $true
         SlotPasteHotkeys   = @('Alt+Shift+1', 'Alt+Shift+2', 'Alt+Shift+3', 'Alt+Shift+4')
         # 后台黑框自动隐藏：标题命中且是控制台窗口 -> SW_HIDE（只隐藏，绝不结束进程）
@@ -79,7 +79,7 @@ function New-DefaultWorkbenchConfig {
         ProxyGate          = [PSCustomObject]@{
             ScriptPath = Join-Path $localAppData 'ProxyGate\ProxyGate.ps1'
             ProxyPort  = 7890
-            AllowTun   = $true
+            AllowTun   = $false
             App        = 'antigravity'
         }
         Layouts      = [PSCustomObject]@{
@@ -100,7 +100,7 @@ function New-DefaultWorkbenchConfig {
                 WorkingDirectory = (Join-Path $localAppData 'Programs\antigravity')
                 LaunchViaShortcut       = $false
                 Arguments               = '--force-device-scale-factor=1.25'
-                UseProxyGate            = $true
+                UseProxyGate            = $false
                 AllowGhostProcessCleanup = $false
                 AppType                 = 'Desktop'
                 IsolatedProfileDir                 = ''
@@ -124,6 +124,8 @@ function New-DefaultWorkbenchConfig {
                 AppType                 = 'WebApp'
                 Url                     = 'https://gemini.google.com'
                 IsolatedProfileDir      = (Join-Path $localAppData 'WorkbenchData\edge-gemini-profile')
+                WindowClass             = ''
+                TitleKeywords           = ''
                 CloseOnExit             = $true
             }
             dsh         = [PSCustomObject]@{
@@ -464,6 +466,13 @@ function Merge-WorkbenchConfig {
         if ($Raw.Layouts.PSObject.Properties['Split1x2']) {
             $def.Layouts.Split1x2 = Normalize-SlotArray -Candidate $Raw.Layouts.Split1x2 -Fallback $def.Layouts.Split1x2
         }
+        # 三格布局同样要保真合并，否则用户在 Triple 布局下的换位结果会被默认顺序覆盖
+        if ($Raw.Layouts.PSObject.Properties['Triple1Plus2']) {
+            $def.Layouts.Triple1Plus2 = Normalize-SlotArray -Candidate $Raw.Layouts.Triple1Plus2 -Fallback $def.Layouts.Triple1Plus2
+        }
+        if ($Raw.Layouts.PSObject.Properties['Triple1x3']) {
+            $def.Layouts.Triple1x3 = Normalize-SlotArray -Candidate $Raw.Layouts.Triple1x3 -Fallback $def.Layouts.Triple1x3
+        }
     }
 
     if ($Raw.PSObject.Properties['Tools'] -and $null -ne $Raw.Tools) {
@@ -481,6 +490,10 @@ function Merge-WorkbenchConfig {
                 }
                 if ($srcTool.PSObject.Properties['LaunchViaShortcut']) {
                     $dstTool.LaunchViaShortcut = [bool]$srcTool.LaunchViaShortcut
+                }
+                # UseProxyGate：槽位级代理启动开关必须读回并保留（否则关不掉 ProxyGate 强制路径）
+                if ($srcTool.PSObject.Properties['UseProxyGate']) {
+                    $dstTool | Add-Member -NotePropertyName UseProxyGate -NotePropertyValue ([bool]$srcTool.UseProxyGate) -Force
                 }
             }
         }
@@ -506,11 +519,22 @@ function Merge-WorkbenchConfig {
                 if ($null -ne $rt -and $rt.PSObject.Properties['Enabled']) { $def.Tools.$tid.Enabled = [bool]$rt.Enabled }
                 if ($null -eq $rt) { continue }
                 # 槽位字段原子保真复制（不在 Merge 内推导 Mode、不碰无关字段）
+                # 可主动清空的字符串字段：允许显式写回空串（用户清空 ExePath/Arguments 等必须生效）
+                $clearableFields = @('ExePath', 'WorkingDirectory', 'Arguments', 'Url', 'ProcessName', 'WindowClass', 'TitleKeywords')
                 foreach ($fld in @('DisplayName', 'AppType', 'ExePath', 'WorkingDirectory', 'Arguments', 'Url', 'ProcessName', 'WindowClass', 'TitleKeywords', 'CloseOnExit', 'LaunchViaShortcut', 'AllowGhostProcessCleanup', 'IsolatedProfileDir')) {
-                    if ($rt.PSObject.Properties[$fld]) {
-                        $vv = $rt.$fld
-                        if ($null -ne $vv -and -not ($vv -is [string] -and [string]::IsNullOrWhiteSpace($vv))) { $def.Tools.$tid.$fld = $vv }
+                    if (-not $rt.PSObject.Properties[$fld]) { continue }
+                    $vv = $rt.$fld
+                    if ($null -eq $vv) { continue }
+                    if ($vv -is [string]) {
+                        $sTxt = [string]$vv
+                        if ([string]::IsNullOrWhiteSpace($sTxt)) {
+                            # DisplayName 保留非空兜底；其它可清空字段允许写空串
+                            if ($fld -eq 'DisplayName') { continue }
+                            if (-not ($clearableFields -contains $fld)) { continue }
+                        } elseif ($fld -eq 'IsolatedProfileDir' -and [string]::IsNullOrWhiteSpace($sTxt)) { continue }
                     }
+                    # 属性不存在时用 Add-Member -Force，避免 PropertyNotFoundException 中断后续槽位合并
+                    $def.Tools.$tid | Add-Member -NotePropertyName $fld -NotePropertyValue $vv -Force
                 }
             }
         }
@@ -701,17 +725,37 @@ function Swap-WorkbenchSlots {
         throw "Slot index out of range [0..3]: ($IndexA, $IndexB)"
     }
     $clone = Merge-WorkbenchConfig -Raw $Config
-    $order = Get-ActiveSlotOrder -Config $clone
-    $tmp = $order[$IndexA]
-    $order[$IndexA] = $order[$IndexB]
-    $order[$IndexB] = $tmp
-    if ($clone.Mode -eq 'Focus1Plus2') {
-        $clone.Layouts.Focus1Plus2 = $order
-    } elseif ($clone.Mode -eq 'Split1x2') {
-        $clone.Layouts.Split1x2 = $order
-    } else {
-        $clone.Layouts.Grid2x2 = $order
+    $active = @(Get-ActiveSlotOrder -Config $clone)
+    if ($IndexA -ge $active.Count -or $IndexB -ge $active.Count) {
+        throw "Slot index out of range for active order [0..$($active.Count - 1)]: ($IndexA, $IndexB)"
     }
+    $idA = [string]$active[$IndexA]
+    $idB = [string]$active[$IndexB]
+
+    # 目标布局属性按规范名选择：Triple1Plus2 / Triple1x3 不再被错写进 Grid2x2
+    $modeProp = switch (Get-LayoutModeCanonical -Mode ([string]$clone.Mode)) {
+        'Split1x2' { 'Split1x2' }
+        'Triple1Plus2' { 'Triple1Plus2' }
+        'Triple1x3' { 'Triple1x3' }
+        'Focus1Plus2' { 'Focus1Plus2' }
+        default { 'Grid2x2' }
+    }
+    # 在「完整 4 元素」布局数组里按 id 定位再交换：
+    # 这样停用槽位不会被丢掉（Get-ActiveSlotOrder 会过滤停用槽位，长度可能不足 4）
+    $full = @($clone.Layouts.$modeProp)
+    if ($full.Count -lt 4) {
+        $fallback = @($clone.Layouts.Grid2x2)
+        $full = @(Normalize-SlotArray -Candidate $full -Fallback $fallback)
+    }
+    $fullIds = @([string[]]@($full | ForEach-Object { [string]$_ }))
+    $posA = [array]::IndexOf($fullIds, $idA)
+    $posB = [array]::IndexOf($fullIds, $idB)
+    if ($posA -ge 0 -and $posB -ge 0 -and $posA -ne $posB) {
+        $tmp = $full[$posA]
+        $full[$posA] = $full[$posB]
+        $full[$posB] = $tmp
+    }
+    $clone.Layouts | Add-Member -NotePropertyName $modeProp -NotePropertyValue @($full) -Force
     return $clone
 }
 

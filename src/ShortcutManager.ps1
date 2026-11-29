@@ -159,7 +159,11 @@ function Update-WorkbenchDesktopShortcut {
     try { $ws = New-Object -ComObject WScript.Shell } catch { return @() }
 
     # ── 1) 清理旧/失效快捷方式 ────────────────────────────
-    $stalePattern = '(?i)(四宫格|AiQuad|Workbench)'
+    # 收窄到「本项目已知旧名」，绝不用泛化的 Workbench 误删无关软件
+    # （例如 MySQL Workbench / Amazon WorkBench 的失效快捷方式必须保留）。
+    # 额外允许：目标路径落在本仓库目录内（$RootDir）的失效 .lnk —— 那一定是本项目的产物。
+    $stalePattern = '(?i)(四宫格|AiQuad|Agent工作台)'
+    $rootDirNorm = if ([string]::IsNullOrWhiteSpace($RootDir)) { '' } else { $RootDir.TrimEnd('\') }
     foreach ($dir in $search) {
         if ([string]::IsNullOrWhiteSpace($dir) -or -not (Test-Path -LiteralPath $dir)) { continue }
         foreach ($lnk in @(Get-ChildItem -LiteralPath $dir -Filter '*.lnk' -ErrorAction SilentlyContinue)) {
@@ -168,7 +172,12 @@ function Update-WorkbenchDesktopShortcut {
                 $target = [string]$sc.TargetPath
                 $base = if ([string]::IsNullOrWhiteSpace($target)) { '' } else { [System.IO.Path]::GetFileName($target) }
                 $isOld = (-not [string]::IsNullOrWhiteSpace($OldExeName)) -and ($base -eq $OldExeName)
-                $isDeadOurLnk = (-not [string]::IsNullOrWhiteSpace($target)) -and (-not (Test-Path -LiteralPath $target)) -and ($lnk.BaseName -match $stalePattern)
+                $deadTarget = (-not [string]::IsNullOrWhiteSpace($target)) -and (-not (Test-Path -LiteralPath $target))
+                $targetInRoot = $false
+                if ($deadTarget -and -not [string]::IsNullOrWhiteSpace($rootDirNorm) -and -not [string]::IsNullOrWhiteSpace($target)) {
+                    $targetInRoot = $target.StartsWith($rootDirNorm + '\', [StringComparison]::OrdinalIgnoreCase)
+                }
+                $isDeadOurLnk = $deadTarget -and (($lnk.BaseName -match $stalePattern) -or $targetInRoot)
                 $isSameTarget = ([string]$lnk.FullName -eq [string]$primaryLnk)
                 if (($isOld -or $isDeadOurLnk) -and -not $isSameTarget) {
                     Remove-Item -LiteralPath $lnk.FullName -Force -ErrorAction Stop

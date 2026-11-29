@@ -18,13 +18,16 @@ Set-StrictMode -Version Latest
 
   对外函数：
     Get-StartupSettleDurationMs / Get-StartupSettleIntervalMs / Get-HealthPollIntervalMs
-    Get-ModeHiddenSlotIndexes / Test-SlotModeHidden
+    Get-ModeHiddenSlotIndexes / Test-SlotModeHidden（实现已上移到 LayoutEngine.ps1，此处复用）
     Start-StartupSettle / Test-StartupSettleActive / Stop-StartupSettle
     Resolve-StartupSettlePlan / Invoke-StartupSettleApply
 #>
 
 if (-not (Get-Command Get-ActiveSlotOrder -ErrorAction SilentlyContinue)) {
     . (Join-Path $PSScriptRoot 'ConfigManager.ps1')
+}
+if (-not (Get-Command Get-WorkbenchLayoutRects -ErrorAction SilentlyContinue)) {
+    . (Join-Path $PSScriptRoot 'LayoutEngine.ps1')
 }
 if (-not (Get-Command Select-ToolWindow -ErrorAction SilentlyContinue)) {
     . (Join-Path $PSScriptRoot 'WindowMatcher.ps1')
@@ -52,34 +55,6 @@ function Get-StartupSettleIntervalMs {
 function Get-HealthPollIntervalMs {
     <# 常规巡检间隔：2500ms（护航期结束后恢复）。 #>
     return 2500
-}
-
-function Get-ModeHiddenSlotIndexes {
-    <# 当前布局模式下「应当收起来」的槽位索引：5:5 -> 2,3；1大2 -> 3；2×2 -> 空。 #>
-    param([AllowNull()][string]$Mode = 'Grid2x2')
-    $m = if ([string]::IsNullOrWhiteSpace($Mode)) { 'Grid2x2' } else { $Mode.Trim() }
-    if ($m -eq 'Quad2x2') { $m = 'Grid2x2' }
-    # 容量推导：超出当前布局容量的位置一律收起（1×2->2,3；1+2 / 1×3 / 1大2 -> 3；2×2 / 1大3 -> 无）
-    $cap = 4
-    switch ($m) {
-        'Split1x2' { $cap = 2 }
-        'Triple1Plus2' { $cap = 3 }
-        'Triple1x3' { $cap = 3 }
-        'Focus1Plus2' { $cap = 3 }
-        default { $cap = 4 }
-    }
-    $hidden = @()
-    for ($i = $cap; $i -lt 4; $i++) { $hidden += $i }
-    return @($hidden)
-}
-
-function Test-SlotModeHidden {
-    param(
-        [AllowNull()][string]$Mode = 'Grid2x2',
-        [int]$SlotIndex = -1
-    )
-    if ($SlotIndex -lt 0 -or $SlotIndex -gt 3) { return $false }
-    return (@(Get-ModeHiddenSlotIndexes -Mode $Mode) -contains $SlotIndex)
 }
 
 function Start-StartupSettle {

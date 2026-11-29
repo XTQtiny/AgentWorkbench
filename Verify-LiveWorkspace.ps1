@@ -49,7 +49,7 @@ if ($CaptureScreenshots) {
 
 Start-Sleep -Milliseconds 500
 Write-Host "`n=== 4. 应用 1大3小主力模式 ==="
-$cfg.Mode = 'Focus1Plus3'
+$cfg.Mode = 'Focus1Plus2'
 $res1p3 = Invoke-WorkbenchAlign -Config $cfg -LaunchMissing:$false -TopBarHeight $barPx
 $res1p3.Slots | ForEach-Object {
     $d = $_.ActualDwm

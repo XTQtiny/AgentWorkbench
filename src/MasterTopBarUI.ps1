@@ -897,13 +897,13 @@ function Build-MasterTopBarContext {
     $updateSlotStatus = {
         try {
             $orderS = @(Get-ActiveSlotOrder -Config $state.Config)
-            $targetS = if ($state.Config.Mode -eq 'Split1x2') { 2 } elseif ($state.Config.Mode -eq 'Focus1Plus2') { 3 } else { 4 }
+            $targetS = Get-ModeCapacity -Mode ([string]$state.Config.Mode)
             $onlineS = 0
             $offNamesS = @()
             for ($oi = 0; $oi -lt [Math]::Min($targetS, $orderS.Count); $oi++) {
                 if ([bool]$state.SlotOffline[$oi]) { $offNamesS += $state.Config.Tools.($orderS[$oi]).DisplayName } else { $onlineS++ }
             }
-            $shortS = switch ($state.Config.Mode) { 'Focus1Plus2' { '1大2' } 'Split1x2' { '5:5' } default { '2×2' } }
+            $shortS = Get-ModeDisplayLabel -Mode ([string]$state.Config.Mode)
             if ($offNamesS.Count -gt 0) {
                 & $setStatus "$onlineS/$targetS [$shortS] 离线:$($offNamesS -join '、')" '#FBBF24'
             } else {
@@ -1002,7 +1002,7 @@ function Build-MasterTopBarContext {
                 [void](Start-StartupSettle -State $state -DurationMs (Get-StartupSettleDurationMs -Config $state.Config) -IntervalMs (Get-StartupSettleIntervalMs) -Log $writeWorkbenchLog)
             }
 
-            $activeTargetCount = if ($state.Config.Mode -eq 'Split1x2') { 2 } elseif ($state.Config.Mode -eq 'Focus1Plus2') { 3 } else { 4 }
+            $activeTargetCount = Get-ModeCapacity -Mode ([string]$state.Config.Mode)
             $validHwnds = @($res.ManagedHwnds | Where-Object { $_ -ne [IntPtr]::Zero -and [Workbench.Native.Win32Api]::IsWindow($_) })
             if ($null -eq $CustomWindows -and $validHwnds.Count -lt $activeTargetCount) {
                 $freshHwnds = @(Get-ManagedWindowHandles -Config $state.Config | Where-Object { $_ -ne [IntPtr]::Zero -and [Workbench.Native.Win32Api]::IsWindow($_) })
@@ -1016,7 +1016,7 @@ function Build-MasterTopBarContext {
             for ($si = 0; $si -lt 4; $si++) {
                 $slotObj = $res.Slots[$si]
                 $sh = if ($null -ne $slotObj -and $slotObj.Hwnd -ne [IntPtr]::Zero -and [Workbench.Native.Win32Api]::IsWindow([IntPtr]$slotObj.Hwnd)) { [IntPtr]$slotObj.Hwnd } else { [IntPtr]::Zero }
-                $isModeHidden = (($state.Config.Mode -eq 'Split1x2' -and $si -ge 2) -or ($state.Config.Mode -eq 'Focus1Plus2' -and $si -eq 3)) -and $sh -ne [IntPtr]::Zero -and ($state.ModeHiddenHwnds -contains $sh)
+                $isModeHidden = (Test-SlotModeHidden -Mode ([string]$state.Config.Mode) -SlotIndex $si) -and $sh -ne [IntPtr]::Zero -and ($state.ModeHiddenHwnds -contains $sh)
                 $slotPresent = if ($sh -eq [IntPtr]::Zero) {
                     $false
                 } elseif ($isModeHidden) {
@@ -1095,7 +1095,7 @@ function Build-MasterTopBarContext {
             $missing = @($res.Slots | Where-Object { $_.Status -eq 'MissingWindow' } | ForEach-Object { $_.DisplayName })
             $clamped = @($res.Slots | Where-Object { $_.PSObject.Properties['HitMinSizeClamp'] -and $_.HitMinSizeClamp } | ForEach-Object { $_.DisplayName })
             $tipSuffix = if (-not [string]::IsNullOrWhiteSpace($state.HotkeySummary)) { "`n$($state.HotkeySummary)" } else { '' }
-            $shortMode = switch ($res.Mode) { 'Focus1Plus2' { '1大2' } 'Split1x2' { '5:5' } default { '2×2' } }
+            $shortMode = Get-ModeDisplayLabel -Mode ([string]$res.Mode)
 
             if ($missing.Count -gt 0) {
                 $msg = "已对齐 $aligned/$activeTargetCount；离线: $($missing -join '、')"
@@ -1311,7 +1311,7 @@ function Build-MasterTopBarContext {
                 $orderFb = @(Get-ActiveSlotOrder -Config $st.Config)
                 for ($fi = 0; $fi -lt [Math]::Min(4, $orderFb.Count); $fi++) {
                     if (-not [bool]$st.SlotOffline[$fi]) { continue }
-                    if (($st.Config.Mode -eq 'Split1x2' -and $fi -ge 2) -or ($st.Config.Mode -eq 'Focus1Plus2' -and $fi -eq 3)) { continue }
+                    if (Test-SlotModeHidden -Mode ([string]$st.Config.Mode) -SlotIndex $fi) { continue }
                     $tidFb = [string]$orderFb[$fi]
                     if ($info.TriedShortcut.ContainsKey($tidFb)) { continue }
                     if ($info.TriedShortcut.Count -ge 2) { break }
@@ -2527,7 +2527,7 @@ function Build-MasterTopBarContext {
     $ctx = New-Object System.Windows.Forms.ContextMenuStrip
     $miToggle = $ctx.Items.Add('同收同放（最小化/还原）')
     $miAlign  = $ctx.Items.Add('一键启动缺失并归位')
-    $miMode   = $ctx.Items.Add('切换布局 (2×2 / 1大3小 / 双开 5:5)')
+    $miMode   = $ctx.Items.Add('切换布局')
     $miLink   = New-Object System.Windows.Forms.ToolStripMenuItem('Z 轴联动置顶')
     $miLink.CheckOnClick = $true
     $miLink.Checked = [bool]$state.Config.LinkGroupEnabled
@@ -3021,13 +3021,13 @@ function Build-MasterTopBarContext {
                 & $st.RefreshBarUI
                 if ($null -ne $st.StageBackdrop) { Update-StageBackdropLayout -StageCtx $st.StageBackdrop }
                 $orderN = @(Get-ActiveSlotOrder -Config $st.Config)
-                $targetN = if ($st.Config.Mode -eq 'Split1x2') { 2 } elseif ($st.Config.Mode -eq 'Focus1Plus2') { 3 } else { 4 }
+                $targetN = Get-ModeCapacity -Mode ([string]$st.Config.Mode)
                 $onlineN = 0
                 $offNames = @()
                 for ($oi = 0; $oi -lt [Math]::Min($targetN, $orderN.Count); $oi++) {
                     if ([bool]$st.SlotOffline[$oi]) { $offNames += $st.Config.Tools.($orderN[$oi]).DisplayName } else { $onlineN++ }
                 }
-                $shortN = switch ($st.Config.Mode) { 'Focus1Plus2' { '1大2' } 'Split1x2' { '5:5' } default { '2×2' } }
+                $shortN = Get-ModeDisplayLabel -Mode ([string]$st.Config.Mode)
                 if ($offNames.Count -gt 0) {
                     & $st.SetStatus "$onlineN/$targetN [$shortN] 离线:$($offNames -join '、')" '#FBBF24'
                 } else {
@@ -3137,13 +3137,13 @@ function Build-MasterTopBarContext {
             & $st.ApplyWindowStyle
 
             $orderNow = @(Get-ActiveSlotOrder -Config $st.Config)
-            $targetCountNow = if ($st.Config.Mode -eq 'Split1x2') { 2 } elseif ($st.Config.Mode -eq 'Focus1Plus2') { 3 } else { 4 }
+            $targetCountNow = Get-ModeCapacity -Mode ([string]$st.Config.Mode)
             $onlineNow = 0
             $offlineNames = @()
             for ($oi = 0; $oi -lt [Math]::Min($targetCountNow, $orderNow.Count); $oi++) {
                 if ([bool]$st.SlotOffline[$oi]) { $offlineNames += $st.Config.Tools.($orderNow[$oi]).DisplayName } else { $onlineNow++ }
             }
-            $shortModeNow = switch ($st.Config.Mode) { 'Focus1Plus2' { '1大2' } 'Split1x2' { '5:5' } default { '2×2' } }
+            $shortModeNow = Get-ModeDisplayLabel -Mode ([string]$st.Config.Mode)
             if ($offlineNames.Count -gt 0) {
                 & $st.SetStatus "$onlineNow/$targetCountNow [$shortModeNow] 离线:$($offlineNames -join '、')" '#FBBF24'
             } else {
@@ -3163,7 +3163,7 @@ function Build-MasterTopBarContext {
             $sender.Stop()
             $st = $sender.Tag
             if ($null -eq $st -or $st.IsExiting) { return }
-            $activeCheckCount = if ($st.Config.Mode -eq 'Split1x2') { 2 } elseif ($st.Config.Mode -eq 'Focus1Plus2') { 3 } else { 4 }
+            $activeCheckCount = Get-ModeCapacity -Mode ([string]$st.Config.Mode)
             $hasMissing = $false
             for ($si = 0; $si -lt $activeCheckCount; $si++) {
                 if ([bool]$st.SlotOffline[$si]) { $hasMissing = $true; break }
@@ -3277,6 +3277,22 @@ function Build-MasterTopBarContext {
         try { if ($null -ne $st.CompactPs) { $st.CompactPs.Dispose() } } catch { }
         try { if ($null -ne $st.SlotLaunchTimer) { $st.SlotLaunchTimer.Stop() } } catch { }
         try { if ($null -ne $st.SlotLaunchPs) { $st.SlotLaunchPs.Dispose() } } catch { }
+        # 这些计时器在 add_Closing 里也必须停：退出看门狗强制收口时不会再走一遍正常退出路径
+        try { if ($null -ne $st.PresenceTimer) { $st.PresenceTimer.Stop() } } catch { }
+        try { if ($null -ne $st.ScaleRepairTimer) { $st.ScaleRepairTimer.Stop() } } catch { }
+        try { if ($null -ne $st.SlotActionTimer) { $st.SlotActionTimer.Stop() } } catch { }
+        try { if ($null -ne $st.ExitWatchTimer) { $st.ExitWatchTimer.Stop() } } catch { }
+        # 直接在这里解除拖动/改尺寸锁定并恢复系统菜单：不能只依赖 Start-MasterTopBarApp 的 finally
+        try {
+            $lockHwnds = @()
+            $lockHwnds += @(if ($null -ne $st.ManagedHwnds) { $st.ManagedHwnds } else { @() })
+            $lockHwnds += @(if ($null -ne $st.SlotHwnds) { $st.SlotHwnds } else { @() })
+            foreach ($chLk in $lockHwnds) {
+                if ($chLk -ne [IntPtr]::Zero -and [Workbench.Native.Win32Api]::IsWindow([IntPtr]$chLk)) {
+                    [void][Workbench.Native.Win32Api]::SetWindowMoveResizeLocked([IntPtr]$chLk, $false)
+                }
+            }
+        } catch { }
         try { if ($null -ne $st.WakeEvent) { $st.WakeEvent.Dispose() } } catch { }
         try {
             if ($null -ne $st.HwndSource) {
@@ -3488,8 +3504,26 @@ function Build-MasterTopBarContext {
     if (-not $SkipInitialAlign -and -not $autoStartOnBoot) {
         [void](& $applyAlignAndLink $false $null $null)
     }
+    # 开箱兜底：只有「存在启用槽位且 UseProxyGate=true」时才自动探测；
+    # 否则陌生电脑一启动就报红（PG 未配置）会非常吓人，这里只显示中性态，点击仍可手动检测。
     if (-not $SkipProxyCheck) {
-        & $runAsyncProxyCheck
+        $anyGateSlot = $false
+        foreach ($tidGateUi in @(Get-ActiveSlotOrder -Config $cfg)) {
+            if (-not $cfg.Tools.PSObject.Properties[$tidGateUi]) { continue }
+            $toolGateUi = $cfg.Tools.$tidGateUi
+            if ($toolGateUi.PSObject.Properties['UseProxyGate'] -and [bool]$toolGateUi.UseProxyGate) { $anyGateSlot = $true; break }
+        }
+        if ($anyGateSlot) {
+            & $runAsyncProxyCheck
+        } else {
+            try {
+                $neutralConv = New-Object System.Windows.Media.BrushConverter
+                $state.Controls['BtnProxy'].Content = '● PG:未启用'
+                $state.Controls['BtnProxy'].Foreground = $neutralConv.ConvertFromString('#9CA3AF')
+                $state.Controls['BtnProxy'].BorderBrush = $neutralConv.ConvertFromString('#4B5563')
+                $state.Controls['BtnProxy'].ToolTip = '当前没有启用槽位使用 ProxyGate（点击仍可手动检测代理出口）'
+            } catch { }
+        }
     }
 
     return [PSCustomObject]@{
