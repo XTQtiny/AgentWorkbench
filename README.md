@@ -120,7 +120,7 @@ AgentWorkbench/
 │  ├─ StartupGuard.ps1        # 启动护航与补拉决策
 │  ├─ Win32Native.cs          # 原生调用（首次运行编译缓存）
 │  └─ Build-Assets.ps1        # 生成 Workbench.exe / 图标
-├─ tests/Workbench.Tests.ps1  # Pester 回归（132 条）
+├─ tests/Workbench.Tests.ps1  # Pester 回归（156 条）
 ├─ config.example.json        # 脱敏配置模板
 ├─ 使用说明书.md              # 完整中文手册
 ├─ CHANGELOG.md               # 变更记录
@@ -132,7 +132,7 @@ AgentWorkbench/
 ## 开发与测试
 
 ```powershell
-# 全量回归（Pester 3.4+，132 条）
+# 全量回归（Pester 3.4+，156 条）
 Invoke-Pester .\tests\Workbench.Tests.ps1
 
 # 构建 Workbench.exe / 图标资源（可选）

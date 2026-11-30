@@ -66,10 +66,14 @@ function Start-StartupSettle {
         [Parameter(Mandatory = $true)] $State,
         [int]$DurationMs = 0,
         [int]$IntervalMs = 0,
-        [scriptblock]$Log = $null
+        [scriptblock]$Log = $null,
+        # 未显式给 DurationMs 时，优先按这份配置里的 StartupSettleMs 计算
+        [AllowNull()] $Config = $null
     )
     if ($null -eq $State) { return $false }
-    $duration = if ($DurationMs -gt 0) { $DurationMs } else { Get-StartupSettleDurationMs }
+    $cfgForSettle = $Config
+    if ($null -eq $cfgForSettle) { $cfgForSettle = Get-StateValueSafe -State $State -Key 'Config' }
+    $duration = if ($DurationMs -gt 0) { $DurationMs } else { Get-StartupSettleDurationMs -Config $cfgForSettle }
     $interval = if ($IntervalMs -gt 0) { $IntervalMs } else { Get-StartupSettleIntervalMs }
     $now = [DateTime]::UtcNow
     $State.StartupSettleUntilTicks = $now.AddMilliseconds($duration).Ticks
@@ -234,9 +238,11 @@ function Resolve-StartupSettlePlan {
                 if ($healthy) { continue }
                 $alive = $false
                 try { $alive = [Workbench.Native.Win32Api]::IsWindowVisibleAndUncloaked($h) } catch { $alive = $false }
-                if ($alive) {
-                    $iconic = $false
-                    try { $iconic = [Workbench.Native.Win32Api]::IsIconic($h) } catch { $iconic = $false }
+                $iconic = $false
+                try { $iconic = [Workbench.Native.Win32Api]::IsIconic($h) } catch { $iconic = $false }
+                # 只有「存活且最小化」才就地认领；存活但没最小化、又不健康的（卡死窗口）不要反复认领，
+                # 否则护航期每 600ms 就会对它调一次对齐，反而把卡死窗口拖得更死。
+                if ($alive -and $iconic) {
                     $visibleClaims += [PSCustomObject]@{
                         SlotIndex   = $i
                         ToolId      = $tid

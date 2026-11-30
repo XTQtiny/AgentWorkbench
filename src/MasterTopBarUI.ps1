@@ -173,6 +173,13 @@ function Build-MasterTopBarContext {
         SettleTimer         = $null
         PresenceTimer       = $null
         AutoLaunchTimer     = $null
+        LogWriteCount       = 0
+        LastDisplayName     = ''
+        WndProcHook         = $null
+        ScaleRepairPs       = $null
+        ScaleRepairAsync    = $null
+        ScaleRepairTimer    = $null
+        ExitWatchTimer      = $null
         AutoCloseTimer      = $null
         WakeAlignTimer      = $null
         SystemEventHandlers = @()
@@ -441,9 +448,14 @@ function Build-MasterTopBarContext {
         if ($null -ne $state.ApplyDisplayName) { [void](& $state.ApplyDisplayName) }
         $conv = New-Object System.Windows.Media.BrushConverter
         $order = @(Get-ActiveSlotOrder -Config $state.Config)
-        $isFocus = ($state.Config.Mode -eq 'Focus1Plus2')
-        $isSplit = ($state.Config.Mode -eq 'Split1x2')
-        $slotTags = if ($isFocus) { @('主', '上', '下', '替') } elseif ($isSplit) { @('左', '右', '藏', '藏') } else { @('1', '2', '3', '4') }
+        $modeNowUi = $null
+        try { $modeNowUi = Get-LayoutModeCanonical -Mode ([string]$state.Config.Mode) } catch { $modeNowUi = [string]$state.Config.Mode }
+        $isFocus = ($modeNowUi -eq 'Focus1Plus2')
+        $isFocusLike = ($modeNowUi -in @('Focus1Plus2', 'Triple1Plus2'))
+        $isTriple102 = ($modeNowUi -eq 'Triple1Plus2')
+        $isTriple103 = ($modeNowUi -eq 'Triple1x3')
+        $isSplit = ($modeNowUi -eq 'Split1x2')
+        $slotTags = if ($isTriple102) { @('主', '上', '下', '替') } elseif ($isTriple103) { @('左', '中', '右', '替') } elseif ($isFocus) { @('主', '上', '下', '替') } elseif ($isSplit) { @('左', '右', '藏', '藏') } else { @('1', '2', '3', '4') }
         $slotButtons = @(if ($null -ne $state.SlotButtons) { $state.SlotButtons })
         $slotOffline = @(if ($null -ne $state.SlotOffline) { $state.SlotOffline })
         $slotHotkeys = @(if ($null -ne $state.ActiveSlotHotkeys) { $state.ActiveSlotHotkeys })
@@ -481,7 +493,9 @@ function Build-MasterTopBarContext {
                 $btn.BorderBrush = $conv.ConvertFromString('#4B5563')
                 $btn.ToolTip = "$($tool.DisplayName) 未运行：点击单独启动并归位$keyHint"
             } else {
-                $isStandby = ($isFocus -and $i -eq 3)
+                # 三格布局同样有「第 4 格替补」：1+2 与 1×3 的第 4 槽都由 Test-SlotModeHidden 收进替补
+                $isStandby = ($i -eq 3) -and (($isTriple102 -or $isTriple103) -or ($isFocus))
+                if ($i -eq 3) { try { $isStandby = [bool](Test-SlotModeHidden -Mode $modeNowUi -SlotIndex 3) } catch { } }
                 $btn.Opacity = if ($isStandby) { 0.68 } else { 1.0 }
                 $suffix = if ($isStandby) { '·替补' } else { '' }
                 $btn.Content = "$($slotTags[$i]):$($tool.DisplayName)$suffix"
@@ -1513,7 +1527,9 @@ function Build-MasterTopBarContext {
             return
         }
         # In Focus1Plus2, pressing Alt+4 promotes standby slot 3 into bottom-right slot 2
-        if ($state.Config.Mode -eq 'Focus1Plus2' -and $SlotIdx -eq 3 -and $state.ZoomedSlot -lt 0) {
+        $swapModeOk = $false
+        try { $swapModeOk = ((Get-LayoutModeCanonical -Mode ([string]$state.Config.Mode)) -in @('Focus1Plus2', 'Triple1Plus2', 'Triple1x3')) } catch { $swapModeOk = ($state.Config.Mode -eq 'Focus1Plus2') }
+        if ($swapModeOk -and $SlotIdx -eq 3 -and $state.ZoomedSlot -lt 0) {
             $standbyId = $order[3]
             $standbyName = $state.Config.Tools.$standbyId.DisplayName
             $standbyHwnd = [IntPtr]$slotHwnds[3]
@@ -1532,7 +1548,7 @@ function Build-MasterTopBarContext {
                 & $setStatus "替补上场: 正在呼叫 $standbyName..." '#FBBF24'
                 & $launchSingleSlotAsync 2
             }
-            & $writeWorkbenchLog "[FocusSlot] Focus1Plus2 Alt+4 standby swap 3<->2 ($standbyId)"
+            & $writeWorkbenchLog "[FocusSlot] $($state.Config.Mode) Alt+4 standby swap 3<->2 ($standbyId)"
             return
         }
         $tid = $order[$SlotIdx]
@@ -1805,16 +1821,19 @@ function Build-MasterTopBarContext {
         & $setStatus "正在$verb $($SlotIdx + 1):$dName…" '#93C5FD' "正在$verb $dName（关闭请求最多等 2.5 秒，必要时强制结束独立客户端；共享浏览器只关窗口）"
         & $refreshBarUI
 
+        # 跨线程红线：后台 runspace 绝不接收主线程共享 $state（无锁改写数组会撕裂）
+        # 只在 UI 线程解析出一个明确的窗口句柄传下去，所有状态回写都在 EndInvoke 回调里做。
+        $slotHwnd = ConvertTo-SafeWindowHandle -Value (@($state.SlotHwnds)[$SlotIdx])
         $ps = [powershell]::Create()
         [void]$ps.AddScript({
-            param($ctrlPath, $cfg, $stHash, $slotIdx, $toolId, $kind, $logPath)
+            param($ctrlPath, $cfg, $stHash, $slotIdx, $toolId, $kind, $logPath, $slotHwnd)
             . $ctrlPath
             if ($kind -eq 'restart') {
-                Restart-SlotApp -Config $cfg -SlotIndex $slotIdx -ToolId $toolId -State $stHash -LogPath $logPath -ArmSettle $false
+                Restart-SlotApp -Config $cfg -SlotIndex $slotIdx -ToolId $toolId -State $null -Hwnd $slotHwnd -LogPath $logPath -ArmSettle $false
             } else {
-                Stop-SlotApp -Config $cfg -SlotIndex $slotIdx -ToolId $toolId -State $stHash -LogPath $logPath
+                Stop-SlotApp -Config $cfg -SlotIndex $slotIdx -ToolId $toolId -State $null -Hwnd $slotHwnd -LogPath $logPath
             }
-        }).AddArgument((Join-Path $PSScriptRoot 'WindowController.ps1')).AddArgument($state.Config).AddArgument($state).AddArgument($SlotIdx).AddArgument($tid).AddArgument($Kind).AddArgument($state.LogPath)
+        }).AddArgument((Join-Path $PSScriptRoot 'WindowController.ps1')).AddArgument($state.Config).AddArgument($null).AddArgument($SlotIdx).AddArgument($tid).AddArgument($Kind).AddArgument($state.LogPath).AddArgument($slotHwnd)
         $async = $ps.BeginInvoke()
         $state.SlotActionPs = $ps
         $state.SlotActionAsync = $async
@@ -1862,6 +1881,49 @@ function Build-MasterTopBarContext {
                 & $st.SetStatus "$verbNow 失败：$($_.Exception.Message)" '#F87171'
             } finally {
                 try { $p.Dispose() } catch { }
+                # ── 所有状态回写集中在这里（UI 线程），后台线程不碰 $st ──
+                $si = [int]$tagObj.SlotIdx
+                if ($si -ge 0 -and $si -le 3) {
+                    $clearHwnd = ConvertTo-SafeWindowHandle -Value (@($st.SlotHwnds)[$si])
+                    $arrH = @($st.SlotHwnds)
+                    if ($si -lt $arrH.Count) { $arrH[$si] = [IntPtr]::Zero }
+                    $st.SlotHwnds = $arrH
+                    $arrL = @($st.LastKnownSlotHwnds)
+                    if ($si -lt $arrL.Count) { $arrL[$si] = [IntPtr]::Zero }
+                    $st.LastKnownSlotHwnds = $arrL
+                    $arrO = @($st.SlotOffline)
+                    if ($si -lt $arrO.Count) { $arrO[$si] = $true }
+                    $st.SlotOffline = $arrO
+                    if ($clearHwnd -ne [IntPtr]::Zero -and $null -ne $st.ModeHiddenHwnds) {
+                        $st.ModeHiddenHwnds = @(@($st.ModeHiddenHwnds) | Where-Object { $_ -ne $clearHwnd })
+                    }
+                    if ($null -ne $st.SlotClaimCooldownTicks) {
+                        $arrC = @($st.SlotClaimCooldownTicks)
+                        if ($si -lt $arrC.Count) { $arrC[$si] = [DateTime]::UtcNow.AddSeconds(6).Ticks }
+                        $st.SlotClaimCooldownTicks = $arrC
+                    }
+                    if ($null -ne $st.ZoomedSlot) { $st.ZoomedSlot = -1 }
+                    $st.SelectedSlot = -1
+                    # 真实 API 是 Clear-TaskWatcherUnread（TaskWatcher.ps1），并非 Reset-SlotWatcherMonitor。
+                    # 槽位刚被关闭/重启：清绿点 + 把状态机彻底归零回 Idle，避免残留 Busy 计数误报完成。
+                    if ($null -ne $st.TaskWatcherState) {
+                        try { [void](Clear-TaskWatcherUnread -State $st.TaskWatcherState -SlotIndex $si) } catch { }
+                        try {
+                            $twSlot = $st.TaskWatcherState.Slots[$si]
+                            if ($null -ne $twSlot) {
+                                $twSlot.Phase = 'Idle'
+                                $twSlot.ActiveStreakSec = 0.0
+                                $twSlot.QuietStreakSec = 0.0
+                                $twSlot.QuietStartUtc = $null
+                                $twSlot.ActiveStartUtc = $null
+                                $twSlot.LastActiveUtc = $null
+                                $twSlot.BusyDurationSec = 0
+                                $twSlot.HasUnreadDone = $false
+                                $twSlot.CpuPercent = 0.0
+                            }
+                        } catch { }
+                    }
+                }
                 $busyReset = @($st.SlotActionBusy)
                 $si = [int]$tagObj.SlotIdx
                 if ($si -ge 0 -and $si -lt $busyReset.Count) { $busyReset[$si] = $false }
@@ -2102,7 +2164,10 @@ function Build-MasterTopBarContext {
             # 已挂 ContextMenu 时交给右键菜单处理（升为主格改为菜单项），避免与菜单重复触发
             if ($null -ne $s.ContextMenu) { $e.Handled = $false; return }
             if ($i -lt 0 -or $i -ge @(Get-ActiveSlotOrder -Config $state.Config).Count) { return }
-            if ($state.Config.Mode -eq 'Focus1Plus2' -and $i -ge 1) {
+            # 右键「升为主格」：1大2 与三格 1+2 都适用（第 2 格起可提为主格）
+            $swapModeMenu = $false
+            try { $swapModeMenu = ((Get-LayoutModeCanonical -Mode ([string]$state.Config.Mode)) -in @('Focus1Plus2', 'Triple1Plus2')) } catch { $swapModeMenu = ($state.Config.Mode -eq 'Focus1Plus2') }
+            if ($swapModeMenu -and $i -ge 1) {
                 $e.Handled = $true
                 $state.SelectedSlot = -1
                 $state.ZoomedSlot = -1
@@ -2267,7 +2332,12 @@ function Build-MasterTopBarContext {
             try { if ($null -ne $state.UnregisterSystemEvents) { & $state.UnregisterSystemEvents } } catch { }
             & $writeWorkbenchLog '[Exit] closing top bar'
             try { $win.Close() } catch { & $writeWorkbenchLog ("[Exit] Close 异常: " + $_.Exception.Message) }
-            # 兜底看门狗：窗口若因任何原因没关掉，1.2s 后 Shutdown，再 2.5s 后强制退出进程
+            # 兜底看门狗：只有在 Close() 之后窗口仍然可见（真的没关掉）时才需要；
+            # ShowDialog 宿主关闭后 IsVisible 为 false，绝不能再起强制 Exit(0) 的计时器。
+            $stillVisible = $false
+            try { $stillVisible = [bool]$win.IsVisible } catch { $stillVisible = $false }
+            # finally 块内不能 return：用 if 包裹整段看门狗
+            if ($stillVisible) {
             try {
                 $exitWatch = New-Object System.Windows.Threading.DispatcherTimer
                 $exitWatch.Interval = [TimeSpan]::FromMilliseconds(1200)
@@ -2291,6 +2361,7 @@ function Build-MasterTopBarContext {
                 })
                 $exitWatch.Start()
             } catch { }
+            }
         }
     }.GetNewClosure()
     $state.ExitWorkbench = $exitWorkbench
@@ -2377,7 +2448,12 @@ function Build-MasterTopBarContext {
             }
             $win.Title = $dn
             if ($null -ne $state.Controls['TxtAppTitle']) { $state.Controls['TxtAppTitle'].Text = $dn }
-            if ($null -ne $state.NotifyIcon) { $state.NotifyIcon.Text = ($dn + ' 总控条') }
+            if ($null -ne $state.NotifyIcon) {
+                # WinForms 托盘文本上限 63 字符，超长会抛 ArgumentOutOfRangeException
+                $trayText = ($dn + ' 总控条')
+                if ($trayText.Length -gt 63) { $trayText = $trayText.Substring(0, 63) }
+                $state.NotifyIcon.Text = $trayText
+            }
             if ($null -ne $state.StageBackdrop -and $null -ne $state.StageBackdrop.Window) {
                 try { $state.StageBackdrop.Window.Title = ($dn + ' 底板') } catch { }
             }
@@ -2722,7 +2798,8 @@ function Build-MasterTopBarContext {
             }
             return [IntPtr]::Zero
         }.GetNewClosure()
-        $source.AddHook($hook)
+        $state.WndProcHook = $hook
+        [void]$source.AddHook($hook)
         & $refreshBarUI
     }.GetNewClosure())
 
@@ -3185,7 +3262,9 @@ function Build-MasterTopBarContext {
                     foreach ($tidNow in $priority) {
                         $step = @($bootPlan | Where-Object { [string]$_.ToolId -eq $tidNow })[0]
                         if ($null -eq $step) { continue }
-                        if ($step.Action -eq 'Launch' -and -not (Test-Path -LiteralPath $step.FilePath)) { continue }
+                        # 空 FilePath（例如 WebApp 走 Url、或配置被手工改空）不能抛异常，否则后面所有槽位都不再自启
+            if ([string]::IsNullOrWhiteSpace([string]$step.FilePath)) { continue }
+            if ($step.Action -eq 'Launch' -and -not (Test-Path -LiteralPath $step.FilePath)) { continue }
                         try {
                             Start-PlannedProcess -PlanStep $step
                             $st.LaunchIssuedTicks[$tidNow] = [DateTime]::UtcNow
@@ -3293,6 +3372,30 @@ function Build-MasterTopBarContext {
                 }
             }
         } catch { }
+        # 退出时把窗口过程钩子摘掉：不摘会持有闭包，Dispose 后仍可能收到消息
+        try { if ($null -ne $st.HwndSource -and $null -ne $st.WndProcHook) { $st.HwndSource.RemoveHook($st.WndProcHook) } } catch { }
+        # 顶栏图标句柄释放（HICON 不回收会随重启次数累积）
+        try { if ($null -ne $st.TopBarHwnd -and $st.TopBarHwnd -ne [IntPtr]::Zero) { [Workbench.Native.Win32Api]::ReleaseWindowIcons($st.TopBarHwnd) } } catch { }
+        # 后台 Runspace 一律异步中止：Stop() 会同步等待，退出路径上不允许再卡
+        foreach ($psField in @('ScaleRepairPs', 'SlotActionPs')) {
+            try {
+                $psObj = $st[$psField]
+                if ($null -ne $psObj) { try { [void]$psObj.BeginStop($null, $null) } catch { }; try { $psObj.Dispose() } catch { } }
+            } catch { }
+        }
+        # 在途 webhook 后台任务同样收口
+        try {
+            if ($null -ne $st.TaskWatcherState -and $null -ne $st.TaskWatcherState.PendingWebhook) {
+                foreach ($job in @($st.TaskWatcherState.PendingWebhook)) {
+                    if ($null -eq $job) { continue }
+                    try { [void]$job.PowerShell.BeginStop($null, $null) } catch { }
+                    try { $job.PowerShell.Dispose() } catch { }
+                }
+                $st.TaskWatcherState.PendingWebhook = @()
+            }
+        } catch { }
+        # 托盘图标右键菜单是 GDI 资源，退出必须显式 Dispose
+        try { if ($null -ne $st.NotifyIcon -and $null -ne $st.NotifyIcon.ContextMenuStrip) { $st.NotifyIcon.ContextMenuStrip.Dispose() } } catch { }
         try { if ($null -ne $st.WakeEvent) { $st.WakeEvent.Dispose() } } catch { }
         try {
             if ($null -ne $st.HwndSource) {

@@ -43,6 +43,73 @@ function Test-IsConsoleClassWindow {
     return ($cls -in @('ConsoleWindowClass', 'CASCADIA_HOSTING_WINDOW_CLASS', 'PseudoConsoleWindow'))
 }
 
+function Test-CommandLineUsesProfileDir {
+    <#
+      命令行是否用「本槽位专属隔离目录」启动（段落感知，不做裸子串匹配）：
+        提取所有 --user-data-dir= 的值（带引号/不带引号均可），去尾随反斜杠后
+        与 marker 做「完全相等」或「以 \marker 结尾」比较 —— 这样
+        edge-slot-workbuddy-profile 与 edge-gemini-profile 永远不会互相命中。
+    #>
+    param(
+        [AllowNull()][string]$CommandLine = '',
+        [AllowNull()][string]$ProfileMarker = ''
+    )
+    $cmd = [string]$CommandLine
+    $mk = ([string]$ProfileMarker).Trim().TrimEnd('\')
+    if ([string]::IsNullOrWhiteSpace($cmd) -or [string]::IsNullOrWhiteSpace($mk)) { return $false }
+    $suffix = '\' + $mk
+    foreach ($m in [regex]::Matches($cmd, '(?i)--user-data-dir=(?:"([^"]*)"|(\S+))')) {
+        $val = if ($m.Groups[1].Success) { $m.Groups[1].Value } else { $m.Groups[2].Value }
+        if ([string]::IsNullOrWhiteSpace($val)) { continue }
+        $val = $val.TrimEnd('\')
+        if ([string]::Equals($val, $mk, [StringComparison]::OrdinalIgnoreCase)) { return $true }
+        if ($val.EndsWith($suffix, [StringComparison]::OrdinalIgnoreCase)) { return $true }
+    }
+    return $false
+}
+
+function Format-WindowsCommandArg {
+    <#
+      按 CommandLineToArgvW 反解析规则给单个参数加引号（与 Launcher.cs 的 QuoteArg 同一套规则）：
+      反斜杠只在「后跟引号」或「参数末尾」时加倍，避免 C:\a\ 把闭合引号转义掉导致参数串联。
+    #>
+    param([AllowNull()][string]$Value = '', [switch]$ForceQuote)
+    $v = [string]$Value
+    if ([string]::IsNullOrEmpty($v)) { return '""' }
+    # 复合参数（如 -ExtraArgs 的值）与路径必须无条件加引号：
+    # 否则 `;`、`&`、空格都会让 PowerShell 把一段参数拆成多条命令。
+    if (-not $ForceQuote -and $v -notmatch '[\s";&|<>^]') { return $v }
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.Append('"')
+    $bs = 0
+    foreach ($ch in $v.ToCharArray()) {
+        if ($ch -eq '\') { $bs++; continue }
+        if ($ch -eq '"') {
+            [void]$sb.Append('\', ($bs * 2) + 1)
+            [void]$sb.Append('"')
+            $bs = 0
+            continue
+        }
+        if ($bs -gt 0) { [void]$sb.Append('\', $bs); $bs = 0 }
+        [void]$sb.Append($ch)
+    }
+    if ($bs -gt 0) { [void]$sb.Append('\', $bs * 2) }
+    [void]$sb.Append('"')
+    return $sb.ToString()
+}
+
+function Get-SystemPowerShellPath {
+    <# 系统 PowerShell 绝对路径：绝不再依赖 PATH（PATH 可被用户/恶意程序劫持）。 #>
+    $candidates = @()
+    if (-not [string]::IsNullOrWhiteSpace($env:SystemRoot)) {
+        $candidates += (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe')
+    }
+    $candidates += (Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe')
+    foreach ($c in $candidates) {
+        if (-not [string]::IsNullOrWhiteSpace($c) -and (Test-Path -LiteralPath $c)) { return $c }
+    }
+    return 'powershell.exe'
+}
 function Test-GeminiIsolatedWindow {
     <#
       该窗口是否属于「独立隔离 profile」的 Edge 实例（命令行含 edge-gemini-profile）。
@@ -57,8 +124,8 @@ function Test-GeminiIsolatedWindow {
     if (-not $Win.PSObject.Properties['CommandLine']) { return $false }
     $cmd = [string]$Win.CommandLine
     if ([string]::IsNullOrWhiteSpace($cmd)) { return $false }
-    if ([string]::IsNullOrWhiteSpace($ProfileMarker)) { return $false }
-    try { return ($cmd -match [regex]::Escape($ProfileMarker)) } catch { return $false }
+    # 段落锚定：只认 --user-data-dir= 的完整值，绝不做裸子串匹配
+    return (Test-CommandLineUsesProfileDir -CommandLine $cmd -ProfileMarker $ProfileMarker)
 }
 
 function Select-GeminiAppWindow {
@@ -75,8 +142,12 @@ function Select-GeminiAppWindow {
         # 控制台窗口（后台黑框）不归任何槽位
         if (Test-IsConsoleClassWindow -Win $w) { continue }
 
-        # First hard gate: reject any Edge window that hosts browser tabs (UIAutomation TabItem)
-        if ($w.PSObject.Properties['HasBrowserTabBar'] -and [bool]$w.HasBrowserTabBar) {
+        # 隔离实例优先：自己的 --user-data-dir 就是身份证明，
+        # 先于 HasBrowserTabBar 判断 —— 网页里出现 role="tab"（如 Gemini 的模型切换）不该把自家窗口否掉。
+        $isIsolated = Test-GeminiIsolatedWindow -Win $w
+
+        # 非隔离窗口才用「有浏览器标签栏」这条硬门（UIAutomation TabItem）
+        if (-not $isIsolated -and $w.PSObject.Properties['HasBrowserTabBar'] -and [bool]$w.HasBrowserTabBar) {
             continue
         }
 
@@ -92,7 +163,7 @@ function Select-GeminiAppWindow {
 
         # 隔离 profile 的专属实例：标题里带对话名（「工作台维护 - Google Gemini」）也必须认领，
         # 否则一进对话就被判离线（解绑 / 退出也关不掉）。判据是进程命令行里的独立目录，标题只要求含 gemini。
-        if (Test-GeminiIsolatedWindow -Win $w) {
+        if ($isIsolated) {
             if ($normalizedTitle -match '(?i)gemini') { $candidates += $w }
             continue
         }
@@ -135,8 +206,13 @@ function Select-ToolWindow {
     # 绝不跨隔离目录认领其它 WebApp 槽位（如 edge-gemini-profile），也绝不回落日常 Edge 窗口。
     $isWebSlot = Test-SlotIsWebApp -Tool $ToolConfig -ToolId $ToolId
 
-    # 2 号槽只在「仍是 WebApp」时使用 Gemini 专属匹配；用户改配为桌面软件时按通用桌面窗口匹配
-    if ($ToolId -eq 'gemini' -and $isWebSlot) {
+    # 2 号槽只有在「仍是 WebApp + 网址指向 Gemini + 未自定义类名/关键词」时才走 Gemini 专属匹配；
+    # 其余情况（改配桌面软件、改成别的网页应用）一律走通用匹配，不再有产品硬编码。
+    $toolUrl = ''
+    if ($ToolConfig.PSObject.Properties['Url']) { $toolUrl = ([string]$ToolConfig.Url).Trim() }
+    $hasClassCfg = ($ToolConfig.PSObject.Properties['WindowClass'] -and -not [string]::IsNullOrWhiteSpace([string]$ToolConfig.WindowClass))
+    $hasKwCfg = ($ToolConfig.PSObject.Properties['TitleKeywords'] -and -not [string]::IsNullOrWhiteSpace([string]$ToolConfig.TitleKeywords))
+    if ($ToolId -eq 'gemini' -and $isWebSlot -and -not $hasClassCfg -and -not $hasKwCfg -and $toolUrl -match '(?i)gemini\.google\.com') {
         return Select-GeminiAppWindow -Windows $Windows
     }
 
@@ -160,17 +236,31 @@ function Select-ToolWindow {
     $matchedList = New-Object System.Collections.ArrayList
     foreach ($w in $Windows) {
         if ($null -eq $w) { continue }
-        # 控制台窗口（后台黑框 dsh-market-index 等）不归任何槽位，避免被认领/对齐/还原
-        if (Test-IsConsoleClassWindow -Win $w) { continue }
+        # 控制台窗口（后台黑框 dsh-market-index 等）默认不归任何槽位；
+        # 但用户显式要接管终端（WindowsTerminal / wt / cmd / powershell / pwsh 或显式类名）时必须放行。
+        $terminalProcNames = @('windowsterminal', 'wt', 'cmd', 'powershell', 'pwsh', 'conhost', 'openconsole')
+        $wantsConsole = $false
+        if ($hasClassCfg -and ([string]$ToolConfig.WindowClass) -match '(?i)console|terminal|cascadia') { $wantsConsole = $true }
+        if (-not [string]::IsNullOrWhiteSpace($targetProc) -and ($terminalProcNames -contains $targetProc)) { $wantsConsole = $true }
+        if (-not $wantsConsole -and (Test-IsConsoleClassWindow -Win $w)) { continue }
         # 隔离红线：WebApp 槽位只认带本槽位专属 --user-data-dir 的窗口，无命中则整体返回 $null
-        if ($isWebSlot -and -not (Test-SlotIsolatedWindow -Tool $ToolConfig -Window $w -ToolId $ToolId)) { continue }
+        $isolatedHit = $false
+        if ($isWebSlot) {
+            $isolatedHit = Test-SlotIsolatedWindow -Tool $ToolConfig -Window $w -ToolId $ToolId
+            if (-not $isolatedHit) { continue }
+        }
         $p = ([string]$w.ProcessName).ToLowerInvariant()
         $e = if ($w.PSObject.Properties['ExePath']) { ([string]$w.ExePath).ToLowerInvariant() } else { '' }
         $t = [string]$w.Title
         $procKey = ''
         if (-not [string]::IsNullOrWhiteSpace($p)) { $procKey = ($p -replace '[\s\-_\.]', '') }
 
-        $procHit = ($p -eq $targetProc) -or (-not [string]::IsNullOrWhiteSpace($targetProcKey) -and $procKey -eq $targetProcKey)
+        $procHit = $false
+        if (-not [string]::IsNullOrWhiteSpace($targetProc)) {
+            $procHit = ($p -eq $targetProc) -or (-not [string]::IsNullOrWhiteSpace($targetProcKey) -and $procKey -eq $targetProcKey)
+        }
+        # 隔离身份本身就足够：改了 ProcessName/ExePath 也不会因此丢窗
+        if ($isWebSlot -and $isolatedHit) { $procHit = $true }
         $titleOk = -not [string]::IsNullOrWhiteSpace($t)
         if (-not $titleOk) {
             # Electron 主窗口在启动/恢复初期可能暂无标题：进程名精确命中 + 尺寸够大 + 未最小化时仍认领，
@@ -183,7 +273,7 @@ function Select-ToolWindow {
             }
         }
         if (-not $titleOk) { continue }
-        if ($procHit -or (-not [string]::IsNullOrWhiteSpace($targetExe) -and $e -eq $targetExe)) {
+        if ($procHit -or (-not [string]::IsNullOrWhiteSpace($targetExe) -and $e -eq $targetExe) -or ($isWebSlot -and $isolatedHit)) {
             if ($ToolId -eq 'antigravity' -and $t -match 'ProxyGate') { continue }
             if (Test-IsTinyNonMinimizedPopup -Win $w) { continue }
             # WindowClass：配置后要求窗口类名命中（忽略大小写，精确或包含）
@@ -328,7 +418,7 @@ function Test-SlotIsolatedWindow {
     if ($null -ne $Tool -and $Tool.PSObject.Properties['IsolatedProfileDir']) { $dir = [string]$Tool.IsolatedProfileDir }
     if ([string]::IsNullOrWhiteSpace($dir)) { $dir = Get-SlotIsolatedProfileDir -Config $null -ToolId $(if ($ToolId) { $ToolId } else { 'gemini' }) }
     if ([string]::IsNullOrWhiteSpace($dir)) { return $false }
-    return ($cmd.IndexOf($dir, [StringComparison]::OrdinalIgnoreCase) -ge 0)
+    return (Test-CommandLineUsesProfileDir -CommandLine $cmd -ProfileMarker $dir)
 }
 
 function Get-CapturableWindows {
@@ -430,8 +520,21 @@ function Resolve-ToolLaunchArguments {
     $geminiSharedMode = ($ToolId -eq 'gemini') -and -not $geminiIsoOn
     if ((Test-SlotIsWebApp -Tool $toolObj -ToolId $ToolId) -and $null -ne $toolObj -and -not $geminiSharedMode) {
         $url = if ($toolObj.PSObject.Properties['Url']) { [string]$toolObj.Url } else { '' }
-        if ($url -match '^(?i)https?://') {
+        $url = ([string]$url).Trim()
+        # 严格校验：必须是绝对 http/https，且不含引号 / 空白 / 控制字符（防命令行注入）
+        $urlOk = $false
+        if (-not [string]::IsNullOrWhiteSpace($url) -and $url -notmatch '["\s\x00-\x1F]') {
+            $uri = $null
+            try { $urlOk = [System.Uri]::TryCreate($url, [System.UriKind]::Absolute, [ref]$uri) } catch { $urlOk = $false }
+            if ($urlOk) { $urlOk = ($uri.Scheme -eq 'http' -or $uri.Scheme -eq 'https') }
+        }
+        if ($urlOk) {
             $dir = Get-SlotIsolatedProfileDir -Config $Config -ToolId $ToolId
+            # 目录本身也要消毒：去掉引号/控制字符，交给引号包裹时不会被提前闭合
+            if (-not [string]::IsNullOrWhiteSpace($dir)) {
+                $dir = ([string]$dir).Trim().TrimEnd('\')
+                if ($dir -match '["\x00-\x1F]') { $dir = '' }
+            }
             # 先剔除 BaseArguments 里残留的旧 --app= / --user-data-dir=（用户改了网址后必须立即生效，
             # 不能被历史参数里的旧 --app 顶掉；本函数保持幂等：重复调用结果一致）
             $extra = [string]$resolved
@@ -521,12 +624,15 @@ function Get-LaunchPlan {
                 $pgPort = [int]$Config.ProxyGate.ProxyPort
                 $tunFlag = if ($Config.ProxyGate.AllowTun) { ' -AllowTun' } else { '' }
                 $exePath = [string]$tool.ExePath
-                $extraFlag = if (-not [string]::IsNullOrWhiteSpace([string]$tool.Arguments)) { " -ExtraArgs `"$($tool.Arguments)`"" } else { '' }
-                $args = "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -NonInteractive -File `"$pgScript`" -App $pgApp -ProxyPort $pgPort$tunFlag -ExePath `"$exePath`"$extraFlag"
+                # -ExtraArgs 是「一个整体参数」：按 CommandLineToArgvW 规则转义后放进引号
+                $extraFlag = if (-not [string]::IsNullOrWhiteSpace([string]$tool.Arguments)) { ' -ExtraArgs ' + (Format-WindowsCommandArg -Value ([string]$tool.Arguments) -ForceQuote) } else { '' }
+                # App 名只允许简单标识符，杜绝把任意命令拼进 -App
+                if ($pgApp -notmatch '^[A-Za-z0-9._-]+$') { $pgApp = 'antigravity' }
+                $args = '-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -NonInteractive -File ' + (Format-WindowsCommandArg -Value $pgScript -ForceQuote) + ' -App ' + $pgApp + ' -ProxyPort ' + $pgPort + $tunFlag + ' -ExePath ' + (Format-WindowsCommandArg -Value $exePath -ForceQuote) + $extraFlag
                 $plan += [PSCustomObject]@{
                     ToolId        = $toolId
                     Action        = 'LaunchViaProxyGate'
-                    FilePath      = 'powershell.exe'
+                    FilePath      = (Get-SystemPowerShellPath)
                     Arguments     = $args
                     Reason        = 'Antigravity not running; launching through ProxyGate.'
                     MatchedWindow = $null
@@ -568,7 +674,9 @@ function Get-LaunchPlan {
         if ($isWebSlot -and $toolId -ne 'gemini') {
             $isoRunning = [bool](Test-SlotIsolatedInstanceRunning -Config $Config -ToolId $toolId -ProcessTable $ProcessTable)
         }
-        $isRunning = if ($isWebSlot) { $hasWindow -or $isoRunning } else { $hasWindow -or $procSet.Contains($tool.ProcessName) }
+        # WebApp 一律以「有没有自己的窗口」为准：Edge 后台常驻进程不能代表窗口存在，
+        # 否则驻留进程会让计划永远停在 ReuseOnly、新窗口再也拉不起来。
+        $isRunning = if ($isWebSlot) { $hasWindow } else { $hasWindow -or $procSet.Contains($tool.ProcessName) }
         if ($isRunning) {
             $plan += [PSCustomObject]@{
                 ToolId        = $toolId

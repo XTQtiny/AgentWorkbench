@@ -59,7 +59,10 @@ if (-not $DryRun) {
     if (Test-Path -LiteralPath $exePath) {
         Start-Process -FilePath $exePath -WorkingDirectory $PSScriptRoot | Out-Null
     } else {
-        Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', $psEntry) -WorkingDirectory $PSScriptRoot -WindowStyle Hidden | Out-Null
+        # 绝对路径 + 引号包裹：路径含空格也能拉起，且不受 PATH 劫持
+        $sysPs = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+        if (-not (Test-Path -LiteralPath $sysPs)) { $sysPs = 'powershell.exe' }
+        Start-Process -FilePath $sysPs -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-STA', '-WindowStyle', 'Hidden', '-File', ('"' + $psEntry + '"')) -WorkingDirectory $PSScriptRoot -WindowStyle Hidden | Out-Null
     }
 }
 

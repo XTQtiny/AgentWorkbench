@@ -117,7 +117,8 @@
                                       "Url":  "",
                                       "WindowClass":  "",
                                       "TitleKeywords":  "",
-                                      "CloseOnExit":  true
+                                      "CloseOnExit":  true,
+                                      "WatchTasks":  true
                                   },
                   "gemini":  {
                                  "Id":  "gemini",
@@ -134,7 +135,10 @@
                                  "AppType":  "WebApp",
                                  "Url":  "https://gemini.google.com",
                                  "IsolatedProfileDir":  "",
-                                 "CloseOnExit":  true
+                                 "CloseOnExit":  true,
+                                 "WatchTasks":  false,
+                                 "WindowClass":  "",
+                                 "TitleKeywords":  ""
                              },
                   "dsh":  {
                               "Id":  "dsh",
@@ -153,7 +157,8 @@
                               "Url":  "",
                               "WindowClass":  "",
                               "TitleKeywords":  "",
-                              "CloseOnExit":  true
+                              "CloseOnExit":  true,
+                              "WatchTasks":  true
                           },
                   "workbuddy":  {
                                     "Id":  "workbuddy",
@@ -163,16 +168,17 @@
                                     "ProcessName":  "msedge",
                                     "ExePath":  "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
                                     "WorkingDirectory":  "",
-                                    "LaunchViaShortcut":  true,
                                     "Arguments":  "",
                                     "UseProxyGate":  false,
-                                    "AllowGhostProcessCleanup":  true,
                                     "AppType":  "WebApp",
                                     "IsolatedProfileDir":  "",
                                     "Url":  "https://example.com",
                                     "WindowClass":  "",
                                     "TitleKeywords":  "",
-                                    "CloseOnExit":  true
+                                    "CloseOnExit":  true,
+                                    "WatchTasks":  false,
+                                    "LaunchViaShortcut":  false,
+                                    "AllowGhostProcessCleanup":  false
                                 }
               }
 }

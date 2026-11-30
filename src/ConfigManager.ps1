@@ -22,6 +22,34 @@ function Get-WorkbenchDisplayName {
     return (Resolve-AppDisplayName -Value $v)
 }
 
+function ConvertTo-StrictBool {
+    <#
+      严格布尔解析：JSON 里被写成字符串的 "false"/"0"/"off"/"no" 必须解析成 $false。
+      PowerShell 的 [bool]"false" 是 $true —— 直接用会把用户关掉的开关又打开。
+    #>
+    param([AllowNull()] $Value = $null, [bool]$Default = $false)
+    if ($null -eq $Value) { return $Default }
+    if ($Value -is [bool]) { return $Value }
+    if ($Value -is [int] -or $Value -is [long] -or $Value -is [double]) { return ([double]$Value -ne 0) }
+    $s = ([string]$Value).Trim()
+    if ([string]::IsNullOrWhiteSpace($s)) { return $Default }
+    switch -Regex ($s) {
+        '^(?i)(true|1|yes|on|enabled)$' { return $true }
+        '^(?i)(false|0|no|off|disabled)$' { return $false }
+    }
+    return $Default
+}
+function Get-DefaultEdgeExePath {
+    <# 动态探测本机 Edge：Program Files (x86) -> Program Files -> 标准回落路径（绝不写死某一台机器的布局）。 #>
+    $rel = 'Microsoft\Edge\Application\msedge.exe'
+    $candidates = @()
+    foreach ($base in @(${env:ProgramFiles(x86)}, $env:ProgramFiles)) {
+        if (-not [string]::IsNullOrWhiteSpace([string]$base)) { $candidates += (Join-Path ([string]$base) $rel) }
+    }
+    foreach ($c in @($candidates)) { if (Test-Path -LiteralPath $c) { return $c } }
+    if (@($candidates).Count -gt 0) { return [string]$candidates[0] }
+    return 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe'
+}
 function New-DefaultWorkbenchConfig {
     $localAppData = $env:LOCALAPPDATA
     if ([string]::IsNullOrWhiteSpace($localAppData)) {
@@ -108,6 +136,7 @@ function New-DefaultWorkbenchConfig {
                 WindowClass                 = ''
                 TitleKeywords                 = ''
                 CloseOnExit             = $true
+                WatchTasks             = $true
             }
             gemini      = [PSCustomObject]@{
                 Id                      = 'gemini'
@@ -115,7 +144,7 @@ function New-DefaultWorkbenchConfig {
                 DisplayName             = 'Gemini 网页版'
                 AccentColor             = '#8B5CF6'
                 ProcessName             = 'msedge'
-                ExePath                 = 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe'
+                ExePath                 = (Get-DefaultEdgeExePath)
                 WorkingDirectory        = ''
                 LaunchViaShortcut       = $false
                 Arguments               = '--app=https://gemini.google.com'
@@ -127,6 +156,7 @@ function New-DefaultWorkbenchConfig {
                 WindowClass             = ''
                 TitleKeywords           = ''
                 CloseOnExit             = $true
+                WatchTasks             = $false
             }
             dsh         = [PSCustomObject]@{
                 Id                      = 'dsh'
@@ -146,6 +176,7 @@ function New-DefaultWorkbenchConfig {
                 WindowClass                 = ''
                 TitleKeywords                 = ''
                 CloseOnExit             = $true
+                WatchTasks             = $true
             }
             workbuddy   = [PSCustomObject]@{
                 Id                      = 'workbuddy'
@@ -165,6 +196,7 @@ function New-DefaultWorkbenchConfig {
                 WindowClass                 = ''
                 TitleKeywords                 = ''
                 CloseOnExit             = $true
+                WatchTasks             = $true
             }
         }
     }
@@ -482,18 +514,21 @@ function Merge-WorkbenchConfig {
                 $dstTool = $def.Tools.$toolId
                 foreach ($field in @('DisplayName', 'AccentColor', 'ProcessName', 'ExePath', 'Arguments', 'WorkingDirectory')) {
                     if ($srcTool.PSObject.Properties[$field] -and $null -ne $srcTool.$field) {
-                        $dstTool.$field = [string]$srcTool.$field
+                        $srcText = [string]$srcTool.$field
+                        # DisplayName 是唯一不允许被空串抹掉的字段：空值保留默认名
+                        if ($field -eq 'DisplayName' -and [string]::IsNullOrWhiteSpace($srcText)) { continue }
+                        $dstTool.$field = $srcText
                     }
                 }
                 if ($srcTool.PSObject.Properties['AllowGhostProcessCleanup']) {
-                    $dstTool.AllowGhostProcessCleanup = [bool]$srcTool.AllowGhostProcessCleanup
+                    $dstTool.AllowGhostProcessCleanup = ConvertTo-StrictBool -Value $srcTool.AllowGhostProcessCleanup -Default $dstTool.AllowGhostProcessCleanup
                 }
                 if ($srcTool.PSObject.Properties['LaunchViaShortcut']) {
-                    $dstTool.LaunchViaShortcut = [bool]$srcTool.LaunchViaShortcut
+                    $dstTool.LaunchViaShortcut = ConvertTo-StrictBool -Value $srcTool.LaunchViaShortcut -Default $dstTool.LaunchViaShortcut
                 }
                 # UseProxyGate：槽位级代理启动开关必须读回并保留（否则关不掉 ProxyGate 强制路径）
                 if ($srcTool.PSObject.Properties['UseProxyGate']) {
-                    $dstTool | Add-Member -NotePropertyName UseProxyGate -NotePropertyValue ([bool]$srcTool.UseProxyGate) -Force
+                    $dstTool | Add-Member -NotePropertyName UseProxyGate -NotePropertyValue (ConvertTo-StrictBool -Value $srcTool.UseProxyGate -Default $false) -Force
                 }
             }
         }
@@ -511,7 +546,7 @@ function Merge-WorkbenchConfig {
             }
             if ($list2.Count -gt 0) { $def.EnabledLayouts = @($list2) }
         }
-        if ($Raw.PSObject.Properties['Tools']) {
+        if ($null -ne $Raw.Tools -and $Raw.PSObject.Properties['Tools']) {
             foreach ($tid in @('antigravity', 'gemini', 'dsh', 'workbuddy')) {
                 if (-not $def.Tools.PSObject.Properties[$tid]) { continue }
                 if (-not $Raw.Tools.PSObject.Properties[$tid]) { continue }
@@ -521,10 +556,17 @@ function Merge-WorkbenchConfig {
                 # 槽位字段原子保真复制（不在 Merge 内推导 Mode、不碰无关字段）
                 # 可主动清空的字符串字段：允许显式写回空串（用户清空 ExePath/Arguments 等必须生效）
                 $clearableFields = @('ExePath', 'WorkingDirectory', 'Arguments', 'Url', 'ProcessName', 'WindowClass', 'TitleKeywords')
-                foreach ($fld in @('DisplayName', 'AppType', 'ExePath', 'WorkingDirectory', 'Arguments', 'Url', 'ProcessName', 'WindowClass', 'TitleKeywords', 'CloseOnExit', 'LaunchViaShortcut', 'AllowGhostProcessCleanup', 'IsolatedProfileDir')) {
+                foreach ($fld in @('DisplayName', 'AppType', 'ExePath', 'WorkingDirectory', 'Arguments', 'Url', 'ProcessName', 'WindowClass', 'TitleKeywords', 'CloseOnExit', 'LaunchViaShortcut', 'AllowGhostProcessCleanup', 'IsolatedProfileDir', 'WatchTasks')) {
                     if (-not $rt.PSObject.Properties[$fld]) { continue }
                     $vv = $rt.$fld
                     if ($null -eq $vv) { continue }
+                    if ($fld -eq 'WatchTasks' -or $fld -eq 'CloseOnExit' -or $fld -eq 'LaunchViaShortcut' -or $fld -eq 'AllowGhostProcessCleanup') {
+                        # 布尔字段一律严格解析：JSON 里写成字符串 "false" 时绝不能被 [bool] 变成 $true
+                        $curBool = $false
+                        if ($def.Tools.$tid.PSObject.Properties[$fld]) { $curBool = [bool]$def.Tools.$tid.$fld }
+                        $def.Tools.$tid | Add-Member -NotePropertyName $fld -NotePropertyValue (ConvertTo-StrictBool -Value $vv -Default $curBool) -Force
+                        continue
+                    }
                     if ($vv -is [string]) {
                         $sTxt = [string]$vv
                         if ([string]::IsNullOrWhiteSpace($sTxt)) {
@@ -547,6 +589,15 @@ function Merge-WorkbenchConfig {
             $tool = $def.Tools.$tid
             if (-not $tool.PSObject.Properties['AppType'] -or [string]::IsNullOrWhiteSpace([string]$tool.AppType)) {
                 $tool | Add-Member -NotePropertyName AppType -NotePropertyValue $(if ($tid -eq 'gemini') { 'WebApp' } else { 'Desktop' }) -Force
+            }
+            # WatchTasks 旧配置兼容：原始配置没写该字段时，按槽位类型回落
+            #（Desktop -> true 保持既有提醒行为；WebApp -> false 默认不监控，消除网页 AI 误报）
+            $rawHasWatch = $false
+            if ($null -ne $Raw -and $Raw.PSObject.Properties['Tools'] -and $Raw.Tools.PSObject.Properties[$tid] -and $null -ne $Raw.Tools.$tid) {
+                $rawHasWatch = ($null -ne $Raw.Tools.$tid.PSObject.Properties['WatchTasks'])
+            }
+            if (-not $rawHasWatch) {
+                $tool | Add-Member -NotePropertyName WatchTasks -NotePropertyValue ([string]$tool.AppType -ne 'WebApp') -Force
             }
             if ([string]$tool.AppType -eq 'WebApp') {
                 $needDir = $true
@@ -733,12 +784,16 @@ function Swap-WorkbenchSlots {
     $idB = [string]$active[$IndexB]
 
     # 目标布局属性按规范名选择：Triple1Plus2 / Triple1x3 不再被错写进 Grid2x2
-    $modeProp = switch (Get-LayoutModeCanonical -Mode ([string]$clone.Mode)) {
-        'Split1x2' { 'Split1x2' }
-        'Triple1Plus2' { 'Triple1Plus2' }
-        'Triple1x3' { 'Triple1x3' }
-        'Focus1Plus2' { 'Focus1Plus2' }
-        default { 'Grid2x2' }
+    # 内联规范名（不再调用 LayoutEngine.Get-LayoutModeCanonical：避免 ConfigManager 反向依赖 UI 层）
+    $rawModeProp = ([string]$clone.Mode).Trim()
+    $modeProp = 'Grid2x2'
+    switch -Regex ($rawModeProp) {
+        '^(?i)split1x2$' { $modeProp = 'Split1x2' }
+        '^(?i)triple1plus2$' { $modeProp = 'Triple1Plus2' }
+        '^(?i)triple1x3$' { $modeProp = 'Triple1x3' }
+        '^(?i)focus1plus2$' { $modeProp = 'Focus1Plus2' }
+        '^(?i)focus1plus3$' { $modeProp = 'Focus1Plus2' }
+        default { $modeProp = 'Grid2x2' }
     }
     # 在「完整 4 元素」布局数组里按 id 定位再交换：
     # 这样停用槽位不会被丢掉（Get-ActiveSlotOrder 会过滤停用槽位，长度可能不足 4）

@@ -67,4 +67,4 @@ if ($CaptureScreenshots) {
 Write-Host "`n=== 5. 动态换位（Gemini 网页版 <-> 主格） ==="
 $swappedCfg = Promote-SlotToPrimary -Config $cfg -SlotIndex 1
 $resSwap = Invoke-WorkbenchAlign -Config $swappedCfg -LaunchMissing:$false -TopBarHeight $barPx
-$resSwap.Slots | Select-Object SlotLabel, DisplayName, Status, @{N='DWM';E={ "($($_.ActualDwm.Left),$($_.ActualDwm.Top),$($_.ActualDwm.Right),$($_.ActualDwm.Bottom))" }} | Format-Table -AutoSize
+$resSwap.Slots | Select-Object SlotLabel, DisplayName, Status, @{N='DWM';E={ "($($(if ($_.ActualDwm) { $_.ActualDwm.Left } else { 'N/A' })),$($_.ActualDwm.Top),$($(if ($_.ActualDwm) { $_.ActualDwm.Right } else { 'N/A' })),$($_.ActualDwm.Bottom))" }} | Format-Table -AutoSize

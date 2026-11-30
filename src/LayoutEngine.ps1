@@ -71,7 +71,7 @@ function Get-LayoutModeCanonical {
         '^(?i)triple1plus2$' { return 'Triple1Plus2' }
         '^(?i)triple1x3$' { return 'Triple1x3' }
         '^(?i)focus1plus2$' { return 'Focus1Plus2' }
-        '^(?i)focus1plus3$' { return 'Focus1Plus3' }
+        '^(?i)focus1plus3$' { return 'Focus1Plus2' }
     }
     return 'Grid2x2'
 }

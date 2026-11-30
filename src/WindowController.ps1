@@ -8,6 +8,46 @@ $script:SrcDir = $PSScriptRoot
 . (Join-Path $script:SrcDir 'ShortcutManager.ps1')
 . (Join-Path $script:SrcDir 'LogManager.ps1')
 
+function Get-ProcessByExactName {
+    <#
+      按「进程名精确比对」取进程，彻底堵死 Get-Process -Name 的通配符语义。
+      -Name "*" 或 "ms*" 这类输入在旧实现里会被当成通配符，可能一次拿到一堆进程并被强杀。
+      含通配符的进程名一律返回空数组（Fail-Closed）。
+    #>
+    param([AllowNull()][string]$Name = '')
+    $proc = ([string]$Name).Trim()
+    if ([string]::IsNullOrWhiteSpace($proc)) { return @() }
+    $hasWildcard = $false
+    try { $hasWildcard = [System.Management.Automation.WildcardPattern]::ContainsWildcardCharacters($proc) } catch { $hasWildcard = $false }
+    if ($hasWildcard) { return @() }
+    $probe = $proc
+    if ($probe.EndsWith('.exe', [StringComparison]::OrdinalIgnoreCase)) { $probe = $probe.Substring(0, $probe.Length - 4) }
+    $out = @()
+    foreach ($p in @(Get-Process -ErrorAction SilentlyContinue)) {
+        if ($null -eq $p) { continue }
+        if ([string]$p.ProcessName -ieq $probe) { $out += $p }
+    }
+    return $out
+}
+function Get-StateValueSafe {
+    <# 兼容 Hashtable 与 PSCustomObject 的安全取值（StrictMode 下缺键不能直接 .Xxx）。 #>
+    param([AllowNull()] $State = $null, [string]$Key = '')
+    if ($null -eq $State -or [string]::IsNullOrWhiteSpace($Key)) { return $null }
+    if ($State -is [System.Collections.IDictionary]) {
+        if ($State.Contains($Key)) { return $State[$Key] }
+        return $null
+    }
+    if ($null -ne $State.PSObject.Properties[$Key]) { return $State.$Key }
+    return $null
+}
+
+function ConvertTo-SafeWindowHandle {
+    <# [IntPtr] 强转前必须判空：@($null) 或 "" 直接强转会抛 PSInvalidCast。 #>
+    param([AllowNull()] $Value = $null)
+    if ($null -eq $Value) { return [IntPtr]::Zero }
+    try { return [IntPtr]$Value } catch { return [IntPtr]::Zero }
+}
+
 function Import-WorkbenchNativeApi {
     <#
       以「源码 SHA-256 前 12 位」作为版本指纹缓存编译产物：
@@ -125,9 +165,11 @@ function Invoke-ProxyGateCheck {
     }
 
     $psi = New-Object System.Diagnostics.ProcessStartInfo
-    $psi.FileName = 'powershell.exe'
+    # 绝对路径：绝不依赖 PATH（PATH 可被用户目录里的假 powershell.exe 劫持）
+    $sysPs = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $psi.FileName = if (Test-Path -LiteralPath $sysPs) { $sysPs } else { 'powershell.exe' }
     $tunArg = if ($Config.ProxyGate.AllowTun) { ' -AllowTun' } else { '' }
-    $psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$pgScript`" -CheckOnly -ProxyPort $([int]$Config.ProxyGate.ProxyPort)$tunArg -NonInteractive"
+    $psi.Arguments = '-NoProfile -ExecutionPolicy Bypass -File ' + (Format-WindowsCommandArg -Value $pgScript -ForceQuote) + ' -CheckOnly -ProxyPort ' + ([int]$Config.ProxyGate.ProxyPort) + $tunArg + ' -NonInteractive'
     $psi.UseShellExecute = $false
     $psi.CreateNoWindow = $true
     $psi.RedirectStandardOutput = $true
@@ -292,11 +334,14 @@ function Get-StartupRelaunchDecision {
         return ([PSCustomObject]@{ Action = 'Relaunch'; Reason = 'process-missing'; KillFirst = $false })
     }
     # 进程活着但没有可见主窗口：托盘/隐藏/窗口已关但守护子进程还活着
-    if ($tid -eq 'gemini' -or $tid -eq 'msedge') { return ([PSCustomObject]@{ Action = 'None'; Reason = 'shared-browser-protected'; KillFirst = $false }) }
+    # WebApp 槽位（含隔离 Gemini）：实例在跑但窗口不在 -> 补一个 app 窗口，绝不按进程名结束浏览器
     if ($IsWebApp) {
-        # 隔离实例在跑但窗口不在：补一个 app 窗口即可，绝不按进程名结束共享浏览器
         if ($BootAgeMs -lt $WakeAfterMs) { return ([PSCustomObject]@{ Action = 'None'; Reason = 'too-early'; KillFirst = $false }) }
         return ([PSCustomObject]@{ Action = 'Wake'; Reason = 'isolated-instance-without-window'; KillFirst = $false })
+    }
+    # 非 WebApp 但进程名本身就是浏览器（用户把槽位直接指到 msedge.exe 之类）：只保护不杀
+    if ($tid -eq 'msedge' -or $tid -eq 'chrome' -or $tid -eq 'firefox' -or $tid -eq 'brave') {
+        return ([PSCustomObject]@{ Action = 'None'; Reason = 'shared-browser-protected'; KillFirst = $false })
     }
     if ($tid -eq 'antigravity' -and $ProxyGateInFlight) { return ([PSCustomObject]@{ Action = 'None'; Reason = 'gate-in-flight'; KillFirst = $false }) }
     if ($BootAgeMs -lt $WakeAfterMs) { return ([PSCustomObject]@{ Action = 'None'; Reason = 'too-early'; KillFirst = $false }) }
@@ -502,7 +547,7 @@ function Resolve-SlotHealth {
         # 隐藏位统一走 Test-SlotModeHidden（补齐 Triple1Plus2 / Triple1x3 的第 4 槽隐藏语义）
         $isModeHiddenSlot = [bool](Test-SlotModeHidden -Mode ([string]$Config.Mode) -SlotIndex $i)
         $isBlocked = ($blockedArr -contains $i)
-        $h = [IntPtr]$hw[$i]
+        $h = ConvertTo-SafeWindowHandle -Value $hw[$i]
 
         if ($h -ne [IntPtr]::Zero) {
             $healthy = $false
@@ -865,14 +910,25 @@ function Invoke-ToolScaleRepair {
     $tool = $Config.Tools.$ToolId
     $exe = [string]$tool.ExePath
     $procName = [string]$tool.ProcessName
-    if ([string]::IsNullOrWhiteSpace($exe) -or -not (Test-Path -LiteralPath $exe) -or [string]::IsNullOrWhiteSpace($procName)) { return $false }
+    if ([string]::IsNullOrWhiteSpace($exe) -or [string]::IsNullOrWhiteSpace($procName)) { return $false }
+    if (-not (Test-Path -LiteralPath $exe)) { return $false }
+    # 检测阶段同样只处理「允许强杀」的独立客户端，WebApp / 共享浏览器一律跳过
+    if (-not (Test-CanForceCloseTool -ToolId $ToolId -ToolConfig $tool)) { return $false }
+    $hasWildcard = $false
+    try { $hasWildcard = [System.Management.Automation.WildcardPattern]::ContainsWildcardCharacters($procName) } catch { $hasWildcard = $false }
+    if ($hasWildcard) { return $false }
+
+    # 与退出/关闭路径同一道防线：WebApp 与共享浏览器绝不允许按进程名强杀
+    if (-not (Test-CanForceCloseTool -ToolId $ToolId -ToolConfig $tool)) { return $false }
 
     $targetExe = $exe.ToLowerInvariant()
-    foreach ($p in @(Get-Process -Name $procName -ErrorAction SilentlyContinue)) {
+    foreach ($p in @(Get-ProcessByExactName -Name $procName)) {
         try {
+            if ([int]$p.Id -eq $PID) { continue }
             $pp = ''
             try { $pp = ([string]$p.Path).Trim().ToLowerInvariant() } catch { }
-            if (-not [string]::IsNullOrWhiteSpace($pp) -and $pp -ne $targetExe) { continue }
+            # Fail-Closed：拿不到真实路径就不动这个进程
+            if ([string]::IsNullOrWhiteSpace($pp) -or $pp -ne $targetExe) { continue }
             if (-not [string]::IsNullOrWhiteSpace($LogPath)) {
                 $msg = "{0} [ScaleRepair] kill tool={1} pid={2}" -f (Get-Date).ToString('o'), $ToolId, $p.Id
                 try { [System.IO.File]::AppendAllText($LogPath, $msg + [Environment]::NewLine, (New-Object System.Text.UTF8Encoding($false))) } catch { }
@@ -1056,8 +1112,11 @@ function Invoke-WorkbenchAlign {
         $resolvedRects = @(if ($null -ne $resolved -and $null -ne $resolved.Rects) { $resolved.Rects })
         $recheckLimit = [Math]::Min($results.Count, $resolvedRects.Count)
 
-        # Grid2x2 严格对称：解析结果与首轮几何一致，无需二次搬窗（避免多余抖动）
-        if ($Config.Mode -ne 'Grid2x2') {
+        # 这三种布局由 Resolve-ZeroOverlapLayoutRects 一次到位（含 Grid2x2 严格对称、
+        # Triple1Plus2/Triple1x3 三格分区），二次搬窗只会带来抖动与闪烁。
+        $alignModeNorm = $null
+        try { $alignModeNorm = Get-LayoutModeCanonical -Mode ([string]$Config.Mode) } catch { $alignModeNorm = [string]$Config.Mode }
+        if ($alignModeNorm -notin @('Grid2x2', 'Triple1Plus2', 'Triple1x3')) {
             for ($i = 0; $i -lt $recheckLimit; $i++) {
                 $slotRes = $results[$i]
                 if ($slotRes.Status -ne 'Aligned') { continue }
@@ -1153,41 +1212,39 @@ function Restart-CompactDshAndWorkBuddy {
 
     # Strict whitelist: ONLY terminate DSH & WorkBuddy process trees. NEVER touch Antigravity or msedge!
     # 白名单只按「配置里该工具的工作目录 / 程序目录」判定，绝不硬编码本机盘符路径
-    $allowedDirs = @()
+    # 只按「通过 Test-CanForceCloseTool 的精确 ExePath」查杀：绝不再用整目录前缀匹配
+    # （旧实现的 $allowedDirs 前缀会把同目录下的其它程序一起带走）。
+    $killList = @()
     foreach ($tidW in @('dsh', 'workbuddy')) {
         if (-not $Config.Tools.PSObject.Properties[$tidW]) { continue }
         $toolW = $Config.Tools.$tidW
-        $wdW = ''
-        if ($toolW.PSObject.Properties['WorkingDirectory']) { $wdW = ([string]$toolW.WorkingDirectory).Trim() }
-        if (-not [string]::IsNullOrWhiteSpace($wdW)) { $allowedDirs += $wdW.TrimEnd('\') }
+        if (-not (Test-CanForceCloseTool -ToolId $tidW -ToolConfig $toolW)) { continue }
         $exeW = ''
         if ($toolW.PSObject.Properties['ExePath']) { $exeW = ([string]$toolW.ExePath).Trim() }
-        if (-not [string]::IsNullOrWhiteSpace($exeW)) {
-            $dirW = ''
-            try { $dirW = Split-Path -Parent $exeW } catch { $dirW = '' }
-            if (-not [string]::IsNullOrWhiteSpace($dirW)) { $allowedDirs += $dirW.TrimEnd('\') }
+        if ([string]::IsNullOrWhiteSpace($exeW)) { continue }
+        $exeNorm = $exeW.ToLowerInvariant()
+        foreach ($pW in @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)) {
+            if ($null -eq $pW) { continue }
+            if ([int]$pW.ProcessId -eq $PID) { continue }
+            $pPath = [string]$pW.ExecutablePath
+            if ([string]::IsNullOrWhiteSpace($pPath)) { continue }
+            if ($pPath.Trim().ToLowerInvariant() -ne $exeNorm) { continue }
+            $killList += $pW
         }
-    }
-    $allowedDirs = @($allowedDirs | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique)
-    $killList = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
-        $n = [string]$_.Name
-        $p = [string]$_.ExecutablePath
-        if ($n -ieq 'DeepSeek Harness.exe' -or $n -ieq 'WorkBuddy.exe' -or $n -ieq 'codebuddy.exe') { return $true }
-        if ([string]::IsNullOrWhiteSpace($p)) { return $false }
-        foreach ($dW in $allowedDirs) {
-            if ($p.StartsWith($dW + '\', [StringComparison]::OrdinalIgnoreCase)) { return $true }
-        }
-        return $false
     }
     foreach ($kp in $killList) {
-        if ($kp.Name -match 'Antigravity|msedge|powershell') { continue }
+        if ($null -eq $kp) { continue }
+        if ([int]$kp.ProcessId -eq $PID) { continue }
+        $kn = [string]$kp.Name
+        # 精确名比对（不用 -match 通配）：只跳过明确属于宿主/浏览器的进程
+        if ($kn -ieq 'Antigravity.exe' -or $kn -ieq 'msedge.exe' -or $kn -ieq 'powershell.exe' -or $kn -ieq 'pwsh.exe') { continue }
         try { Stop-Process -Id ([int]$kp.ProcessId) -Force -ErrorAction SilentlyContinue } catch { }
     }
 
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     while ($sw.ElapsedMilliseconds -lt 3000) {
-        $rem = @(Get-Process -Name 'DeepSeek Harness', 'WorkBuddy' -ErrorAction SilentlyContinue)
-        if ($rem.Count -eq 0) { break }
+        $rem = @(Get-ProcessByExactName -Name 'DeepSeek Harness') + @(Get-ProcessByExactName -Name 'WorkBuddy')
+        if (@($rem | Where-Object { $null -ne $_ }).Count -eq 0) { break }
         Start-Sleep -Milliseconds 150
     }
 
@@ -1292,6 +1349,38 @@ function Test-GeminiIsolatedEnabled {
     return $false
 }
 
+function Test-IsolatedProfileMarkerUsable {
+    <#
+      隔离目录 marker 是否可用于匹配：
+        - 必须是绝对路径（否则 "edge-gemini-profile" 这类裸名字会匹配到任意命令行子串）；
+        - 不能是 Edge 的默认共享目录（...\User Data 或 ...\User Data\Default），否则等于把日常浏览器一起圈进来。
+    #>
+    param([AllowNull()][string]$ProfileMarker = '')
+    $m = ([string]$ProfileMarker).Trim()
+    if ([string]::IsNullOrWhiteSpace($m)) { return $false }
+    if ($m.IndexOf('"') -ge 0) { return $false }
+    if ($m -match '[\x00-\x1F]') { return $false }
+    $rooted = $false
+    try { $rooted = [System.IO.Path]::IsPathRooted($m) } catch { $rooted = $false }
+    if (-not $rooted) { return $false }
+    $norm = $m.TrimEnd('\')
+    if ($norm -match '(?i)\\User Data$') { return $false }
+    if ($norm -match '(?i)\\User Data\\Default$') { return $false }
+    return $true
+}
+
+function Get-IsolatedProfileMarkerPattern {
+    <#
+      生成锚定到 `--user-data-dir=` 参数边界的正则：
+        必须紧跟 `--user-data-dir=`（前面是行首或空白），值可以是带引号或不带引号，
+        允许一个尾随反斜杠，且后面必须是空白或行尾 —— 这样
+        `...\edge-slot-workbuddy-profile` 与 `...\edge-gemini-profile` 绝不会互相命中。
+    #>
+    param([AllowNull()][string]$ProfileMarker = '')
+    $norm = ([string]$ProfileMarker).Trim().TrimEnd('\')
+    $esc = [regex]::Escape($norm)
+    return ('(?i)(?:^|\s)--user-data-dir=(?:"' + $esc + '\\?"|' + $esc + '\\?)(?=\s|$)')
+}
 function Get-IsolatedGeminiProcessIds {
     <#
       返回「独立隔离 Gemini」的 msedge 进程 PID：
@@ -1301,10 +1390,12 @@ function Get-IsolatedGeminiProcessIds {
     #>
     param(
         [AllowNull()] $ProcessTable = $null,
-        [string]$ProfileMarker = 'edge-gemini-profile'
+        # 默认值必须是绝对路径：隔离匹配已锚定 --user-data-dir= 参数边界并拒绝裸名字
+        [string]$ProfileMarker = (Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'WorkbenchData\edge-gemini-profile')
     )
-    if ([string]::IsNullOrWhiteSpace($ProfileMarker)) { return @() }
-    $marker = [regex]::Escape($ProfileMarker.Trim())
+    # 只接受「绝对路径」且不是 Edge 默认共享目录的 marker：否则会匹配到整个浏览器
+    if (-not (Test-IsolatedProfileMarkerUsable -ProfileMarker $ProfileMarker)) { return @() }
+    $markerRx = [regex](Get-IsolatedProfileMarkerPattern -ProfileMarker $ProfileMarker)
 
     $rows = @()
     if ($null -ne $ProcessTable) {
@@ -1339,7 +1430,7 @@ function Get-IsolatedGeminiProcessIds {
         $cmd = ''
         try { $cmd = [string]$row.CommandLine } catch { $cmd = '' }
         if ([string]::IsNullOrWhiteSpace($cmd)) { continue }
-        if ($cmd -match $marker) {
+        if ($cmd -match $markerRx) {
             $rowPid = 0
             try { $rowPid = [int]$row.Pid } catch { $rowPid = 0 }
             if ($rowPid -gt 0) { [void]$matched.Add($rowPid) }
@@ -1435,7 +1526,7 @@ function Get-SlotProcessRunning {
     $procName = ''
     if ($tool.PSObject.Properties['ProcessName']) { $procName = ([string]$tool.ProcessName).Trim() }
     if ([string]::IsNullOrWhiteSpace($procName)) { return $false }
-    try { return (@(Get-Process -Name $procName -ErrorAction SilentlyContinue).Count -gt 0) } catch { return $false }
+    try { return (@(Get-ProcessByExactName -Name $procName).Count -gt 0) } catch { return $false }
 }
 
 function Stop-IsolatedWebAppProcesses {
@@ -1508,7 +1599,8 @@ function Stop-IsolatedGeminiProcesses {
         [string]$Reason = 'exit',
         [AllowNull()] $ProcessTable = $null,
         [AllowNull()] [scriptblock]$KillAction = $null,
-        [string]$ProfileMarker = 'edge-gemini-profile'
+        # 默认值必须是绝对路径：隔离匹配已锚定 --user-data-dir= 参数边界并拒绝裸名字
+        [string]$ProfileMarker = (Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'WorkbenchData\edge-gemini-profile')
     )
     $ids = @(Get-IsolatedGeminiProcessIds -ProcessTable $ProcessTable -ProfileMarker $ProfileMarker)
     $killed = @()
@@ -2007,12 +2099,15 @@ function Stop-WorkbenchApps {
             if ([string]::IsNullOrWhiteSpace($procName)) { continue }
             $targetExe = ''
             if ($tool.PSObject.Properties['ExePath']) { $targetExe = ([string]$tool.ExePath).Trim().ToLowerInvariant() }
-            foreach ($p in @(Get-Process -Name $procName -ErrorAction SilentlyContinue)) {
+            foreach ($p in @(Get-ProcessByExactName -Name $procName)) {
                 if ($null -eq $p) { continue }
                 if ($p.Id -eq $PID) { continue }
                 $pPath = ''
                 try { $pPath = ([string]$p.Path).Trim().ToLowerInvariant() } catch { }
-                if (-not [string]::IsNullOrWhiteSpace($targetExe) -and -not [string]::IsNullOrWhiteSpace($pPath) -and $pPath -ne $targetExe) { continue }
+                # Fail-Closed：配置了 ExePath 时，取不到路径或路径不一致都不动
+                if (-not [string]::IsNullOrWhiteSpace($targetExe)) {
+                    if ([string]::IsNullOrWhiteSpace($pPath) -or $pPath -ne $targetExe) { continue }
+                }
                 try {
                     Stop-Process -Id $p.Id -Force -ErrorAction Stop
                     $forced++
@@ -2131,7 +2226,7 @@ function Stop-SlotApp {
     $targetHwnd = $Hwnd
     if ($targetHwnd -eq [IntPtr]::Zero -and $null -ne $State -and $State.ContainsKey('SlotHwnds')) {
         $arr = @($State['SlotHwnds'])
-        if ($idx -ge 0 -and $idx -lt $arr.Count) { $targetHwnd = [IntPtr]$arr[$idx] }
+        if ($idx -ge 0 -and $idx -lt $arr.Count) { $targetHwnd = ConvertTo-SafeWindowHandle -Value $arr[$idx] }
     }
     if ($targetHwnd -eq [IntPtr]::Zero) {
         try {
@@ -2334,7 +2429,9 @@ function Invoke-SmartSlotCall {
     )
 
     Initialize-Win32Native
-    $toolCfg = $Config.Tools.$ToolId
+    # StrictMode：属性不存在时 $Config.Tools.$ToolId 会抛 PropertyNotFound
+    $toolCfg = $null
+    if ($null -ne $Config -and $null -ne $Config.Tools -and $Config.Tools.PSObject.Properties[$ToolId]) { $toolCfg = $Config.Tools.$ToolId }
     if ($null -eq $toolCfg) {
         return [PSCustomObject]@{ ToolId = $ToolId; Launched = $false; Stage = 'Unknown'; Detail = 'Unknown tool id'; Hwnd = [IntPtr]::Zero; CleanedPids = @() }
     }
@@ -2367,6 +2464,16 @@ function Invoke-SmartSlotCall {
     $step = $plan | Where-Object { $_.ToolId -eq $ToolId } | Select-Object -First 1
 
     $didStage1Launch = $false
+    if ($null -ne $step -and $step.Action -eq 'LaunchViaProxyGate') {
+        # 脚本不存在就别启动 powershell 再空等 8 秒：直接判 LaunchFailed
+        $pgCheckPath = [string]$Config.ProxyGate.ScriptPath
+        if ([string]::IsNullOrWhiteSpace($pgCheckPath) -or -not (Test-Path -LiteralPath $pgCheckPath)) {
+            if (-not [string]::IsNullOrWhiteSpace($LogPath)) {
+                try { [System.IO.File]::AppendAllText($LogPath, ((Get-Date).ToString('o') + " [Launch] LaunchFailed ProxyGate.ps1 missing: " + $pgCheckPath + [Environment]::NewLine), (New-Object System.Text.UTF8Encoding($false))) } catch { }
+            }
+            return [PSCustomObject]@{ ToolId = $ToolId; Launched = $false; Stage = 'LaunchFailed'; Detail = "ProxyGate.ps1 not found: $pgCheckPath"; Hwnd = [IntPtr]::Zero; CleanedPids = @() }
+        }
+    }
     if ($null -ne $step -and ($step.Action -eq 'Launch' -or $step.Action -eq 'LaunchViaProxyGate')) {
         if ($step.Action -eq 'Launch' -and -not (Test-Path -LiteralPath $step.FilePath)) {
             return [PSCustomObject]@{ ToolId = $ToolId; Launched = $false; Stage = 'MissingExe'; Detail = "Executable not found: $($step.FilePath)"; Hwnd = [IntPtr]::Zero; CleanedPids = @() }

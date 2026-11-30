@@ -878,6 +878,8 @@ function New-SettingsWindowContext {
         SlotCloseOnExitCheck = $null
         SlotShortcutCheck    = $null
         SlotGhostCheck       = $null
+        SlotWatchCheck       = $null
+        WebWatchCheck        = $null
         SlotCaptureBtn       = $null
         SlotCaptureList      = $null
         CaptureItems         = @()
@@ -985,7 +987,8 @@ function New-SettingsWindowContext {
             $prevSuppress = [bool]$ctx.Suppress
             $ctx.Suppress = $true
             try {
-                if ($null -ne $ctx.NameBox -and -not [string]::IsNullOrWhiteSpace([string]$ctx.NameBox.Text)) {
+                # 允许清空：空名会由 Resolve-AppDisplayName 回落成默认名（用户可借清空恢复默认）
+                if ($null -ne $ctx.NameBox) {
                     $ctx.Config.AppDisplayName = Resolve-AppDisplayName -Value ([string]$ctx.NameBox.Text)
                 }
                 if ($null -ne $ctx.WebhookBox) {
@@ -995,6 +998,7 @@ function New-SettingsWindowContext {
                     $saved = Save-WorkbenchConfig -Config $ctx.Config -Path $ctx.ConfigPath
                     $ctx.Config = $saved
                     if ($null -ne $ctx.State) { $ctx.State.Config = $saved }
+                    if ($null -ne $ctx.State -and $null -ne $ctx.State.ApplyDisplayName) { try { & $ctx.State.ApplyDisplayName } catch { } }
                 }
             } catch { } finally {
                 $ctx.Suppress = $prevSuppress
@@ -1400,7 +1404,7 @@ function New-SettingsWindowContext {
         $ctx.NameTimer.Start()
     }.GetNewClosure())
 
-    $cardScene = New-SettingsCard -Ctx $ctx -Parent $p0 -Title '布局场景' -Keywords '布局 场景 四宫格 1大2 双开 模式 Grid2x2 Focus1Plus2 Split1x2'
+    $cardScene = New-SettingsCard -Ctx $ctx -Parent $p0 -Title '布局场景' -Keywords '布局 场景 四宫格 1大2 双开 三格 模式 Grid2x2 Focus1Plus2 Split1x2 Triple1Plus2 Triple1x3'
     $cardScene.Page = 0
     $sceneGrid = New-Object System.Windows.Controls.Primitives.UniformGrid
     $sceneGrid.Columns = 3
@@ -1411,7 +1415,9 @@ function New-SettingsWindowContext {
     $scenes = @(
         @{ Mode = 'Grid2x2'; Title = '2×2 四宫格'; Sub = '四等分平铺，全窗同时在线' },
         @{ Mode = 'Focus1Plus2'; Title = '1大2 专注'; Sub = '左主格 + 右侧上下两格' },
-        @{ Mode = 'Split1x2'; Title = '5:5 双开'; Sub = '左右各半，其余自动收起' }
+        @{ Mode = 'Split1x2'; Title = '5:5 双开'; Sub = '左右各半，其余自动收起' },
+        @{ Mode = 'Triple1Plus2'; Title = '1+2 左主右副'; Sub = '左主格 + 右侧上下两格' },
+        @{ Mode = 'Triple1x3'; Title = '1×3 三竖列'; Sub = '三列等宽并排，第 4 格收起' }
     )
     foreach ($sc in $scenes) {
         $btn = New-Object System.Windows.Controls.Button
@@ -1528,6 +1534,11 @@ function New-SettingsWindowContext {
             $ctx.SlotCloseOnExitCheck.IsChecked = Get-SlotFieldBool -Tool $tool -Name 'CloseOnExit' -Default $true
             $ctx.SlotShortcutCheck.IsChecked = Get-SlotFieldBool -Tool $tool -Name 'LaunchViaShortcut' -Default $false
             $ctx.SlotGhostCheck.IsChecked = Get-SlotFieldBool -Tool $tool -Name 'AllowGhostProcessCleanup' -Default $false
+            # WatchTasks 旧配置缺字段时按类型回落：Desktop=true / WebApp=false
+            $watchDefault = ([string]$appType -ne 'WebApp')
+            $watchOn = Get-SlotFieldBool -Tool $tool -Name 'WatchTasks' -Default $watchDefault
+            $ctx.SlotWatchCheck.IsChecked = $watchOn
+            $ctx.WebWatchCheck.IsChecked = $watchOn
 
             $ctx.WebNameBox.Text = $disp
             $ctx.WebUrlBox.Text = Get-SlotFieldText -Tool $tool -Name 'Url'
@@ -1622,6 +1633,10 @@ function New-SettingsWindowContext {
                 $patch.IsolatedProfileDir = Get-SlotIsolatedProfileDir -Config $ctx.Config -ToolId $tid
             }
             $patch.LaunchViaShortcut = $false
+            $patch.WatchTasks = [bool]$ctx.WebWatchCheck.IsChecked
+            # 互斥字段：网页槽位不可能需要幽灵清理或 ProxyGate
+            $patch.AllowGhostProcessCleanup = $false
+            $patch.UseProxyGate = $false
         } else {
             $patch.ExePath = ([string]$ctx.SlotExeBox.Text).Trim()
             $patch.WorkingDirectory = ([string]$ctx.SlotWorkDirBox.Text).Trim()
@@ -1632,6 +1647,10 @@ function New-SettingsWindowContext {
             $patch.CloseOnExit = [bool]$ctx.SlotCloseOnExitCheck.IsChecked
             $patch.LaunchViaShortcut = [bool]$ctx.SlotShortcutCheck.IsChecked
             $patch.AllowGhostProcessCleanup = [bool]$ctx.SlotGhostCheck.IsChecked
+            $patch.WatchTasks = [bool]$ctx.SlotWatchCheck.IsChecked
+            # 互斥字段：桌面槽位不继承旧的网址 / 隔离目录
+            $patch.Url = ''
+            $patch.IsolatedProfileDir = ''
         }
 
         $ok = & $ctx.ApplySlotPatch $patch
@@ -1664,7 +1683,9 @@ function New-SettingsWindowContext {
             }
         }
         $selfHwnds = @()
-        foreach ($h in @($ctx.State.TopBarHwnd, $ctx.State.BackdropHwnd, $ctx.Hwnd)) {
+        $selfHwnd0 = $null; $selfHwnd1 = $null
+        if ($null -ne $ctx.State) { $selfHwnd0 = $ctx.State.TopBarHwnd; $selfHwnd1 = $ctx.State.BackdropHwnd }
+        foreach ($h in @($selfHwnd0, $selfHwnd1, $ctx.Hwnd)) {
             if ($null -ne $h -and [IntPtr]$h -ne [IntPtr]::Zero) { $selfHwnds += [IntPtr]$h }
         }
         $list = @(Get-CapturableWindows -Windows $windows -SelfHwnds ([IntPtr[]]$selfHwnds))
@@ -1809,7 +1830,9 @@ function New-SettingsWindowContext {
     $ctx.SlotCloseOnExitCheck = New-SettingsCheck -Ctx $ctx -Text '退出跟随关闭' -Tag 'SlotCloseOnExit' -Checked $true
     $ctx.SlotShortcutCheck = New-SettingsCheck -Ctx $ctx -Text '快捷方式启动' -Tag 'SlotLaunchViaShortcut' -Checked $false
     $ctx.SlotGhostCheck = New-SettingsCheck -Ctx $ctx -Text '清理无窗残留' -Tag 'SlotGhostCleanup' -Checked $false
-    foreach ($slotCb in @($ctx.SlotCloseOnExitCheck, $ctx.SlotShortcutCheck, $ctx.SlotGhostCheck)) { [void]$rowSlotFlags.Host.Children.Add($slotCb) }
+    $ctx.SlotWatchCheck = New-SettingsCheck -Ctx $ctx -Text '任务完成提醒' -Tag 'SlotWatchTasks' -Checked $true
+    $ctx.SlotWatchCheck.ToolTip = '关闭后本槽位不采样、不亮绿点、不推送（适合长时间挂着的网页/聊天窗）'
+    foreach ($slotCb in @($ctx.SlotCloseOnExitCheck, $ctx.SlotShortcutCheck, $ctx.SlotGhostCheck, $ctx.SlotWatchCheck)) { [void]$rowSlotFlags.Host.Children.Add($slotCb) }
 
     # ④ 一键抓取当前窗口（非模态下拉框，选中即回填真实输入框）
     $rowSlotCapture = New-SettingsFormRow -Ctx $ctx -Parent $ctx.DesktopPanel -Label '抓取当前窗口' -Hint '选中即回填'
@@ -1871,6 +1894,11 @@ function New-SettingsWindowContext {
     $rowWebUrl = New-SettingsFormRow -Ctx $ctx -Parent $ctx.WebPanel -Label '网页地址' -Hint '必须 http(s):// 开头'
     $ctx.WebUrlBox = New-SettingsInputBox -Ctx $ctx -Width 278 -Tag 'SlotWebUrlInput'
     [void]$rowWebUrl.Host.Children.Add($ctx.WebUrlBox)
+
+    $rowWebWatch = New-SettingsFormRow -Ctx $ctx -Parent $ctx.WebPanel -Label '任务完成提醒' -Hint '默认关闭，避免网页 AI 误报'
+    $ctx.WebWatchCheck = New-SettingsCheck -Ctx $ctx -Text '启用任务完成提醒' -Tag 'SlotWebWatchTasks' -Checked $false
+    $ctx.WebWatchCheck.ToolTip = '网页 AI 的 CPU 常常来自你自己在页面里的操作；默认不监控，需要提醒时再勾上'
+    [void]$rowWebWatch.Host.Children.Add($ctx.WebWatchCheck)
 
     $rowWebDir = New-SettingsFormRow -Ctx $ctx -Parent $ctx.WebPanel -Label '隔离目录' -Hint '只读展示'
     $ctx.WebProfileDirText = New-SettingsText -Text '隔离目录：读取中…' -Size 9.5 -Color $ctx.Theme.TextSecondary -Role 'TextSecondary'
@@ -2612,6 +2640,10 @@ function New-SettingsWindowContext {
     $ctx.WebhookTestStatus = $hookStatus
     $btnHookTest.Add_Click({
         param($s, $e)
+        # 防连点泄漏：旧任务没结束就再点一次，先异步中止并回收，绝不并存两个后台实例
+        if ($null -ne $ctx.WebhookTestJob) {
+            try { $oldJob = $ctx.WebhookTestJob; $ctx.WebhookTestJob = $null; [void]$oldJob.PowerShell.BeginStop($null, $null); $oldJob.PowerShell.Dispose() } catch { }
+        }
         try {
             $appName = Get-WorkbenchDisplayName -Config $ctx.Config
             $prov = 'WeCom'
@@ -2646,6 +2678,17 @@ function New-SettingsWindowContext {
                     try { $done = [bool]$jb.Handle.IsCompleted } catch { $done = $true }
                     if (-not $done) {
                         if (([DateTime]::UtcNow - [datetime]$jb.StartedUtc).TotalSeconds -lt 10) { return }
+                        # 超过 10s 仍未完成：EndInvoke 会同步等待流水线，直接把 UI 线程卡死。
+                        # 改为异步中止 + 释放，并把状态标成超时。
+                        $ts.Stop()
+                        try { [void]$jb.PowerShell.BeginStop($null, $null) } catch { }
+                        try { $jb.PowerShell.Dispose() } catch { }
+                        $c.WebhookTestJob = $null
+                        if ($null -ne $c.WebhookTestStatus) {
+                            $c.WebhookTestStatus.Text = '发送超时'
+                            $c.WebhookTestStatus.Foreground = New-SettingsBrush '#F87171'
+                        }
+                        return
                     }
                     $ts.Stop()
                     $resultText = ''
@@ -2863,6 +2906,37 @@ function New-SettingsWindowContext {
             }
             if ($null -ne $ctx.WebhookBox) { $ctx.WebhookBox.Text = [string]$ctx.Config.WebhookUrl }
             if ($null -ne $ctx.RefreshFocusPolicyHint) { & $ctx.RefreshFocusPolicyHint }
+            # 显示名输入框：清空代表「回落默认名」，因此只在有值时回填
+            if ($null -ne $ctx.NameBox -and -not [string]::IsNullOrWhiteSpace([string]$ctx.Config.AppDisplayName)) {
+                $ctx.NameBox.Text = [string]$ctx.Config.AppDisplayName
+            }
+            # 布局启用复选框 / 槽位启用复选框：从配置重建，避免「恢复默认」后界面与配置脱节
+            if ($null -ne $ctx.LayoutChecks) {
+                foreach ($kv in @($ctx.LayoutChecks.GetEnumerator())) {
+                    $kMode = [string]$kv.Key
+                    $chk = $kv.Value
+                    if ($null -eq $chk) { continue }
+                    $on = $false
+                    if ($null -ne $ctx.Config.EnabledLayouts) { $on = (@($ctx.Config.EnabledLayouts) -contains $kMode) }
+                    $chk.IsChecked = $on
+                }
+            }
+            if ($null -ne $ctx.SlotChecks) {
+                foreach ($kv in @($ctx.SlotChecks.GetEnumerator())) {
+                    $kTid = [string]$kv.Key
+                    $chk = $kv.Value
+                    if ($null -eq $chk) { continue }
+                    $on = $false
+                    if ($null -ne $ctx.Config.Tools -and $ctx.Config.Tools.PSObject.Properties[$kTid]) {
+                        $on = [bool]$ctx.Config.Tools.$kTid.Enabled
+                    }
+                    $chk.IsChecked = $on
+                }
+            }
+            # 当前槽位编辑器跟随配置刷新（切到别的槽位再恢复默认也不会显示旧值）
+            if ($null -ne $ctx.LoadSlotEditor -and -not [string]::IsNullOrWhiteSpace([string]$ctx.EditSlotId)) {
+                [void](& $ctx.LoadSlotEditor $ctx.EditSlotId)
+            }
             & $ctx.RefreshSceneCards
             & $ctx.RefreshThemeCards
             & $ctx.RefreshAvatarSlots

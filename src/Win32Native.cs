@@ -200,7 +200,7 @@ namespace Workbench.Native
         [DllImport("user32.dll")]
         private static extern bool GetLastInputInfo(ref LASTINPUTINFO plii);
 
-        [DllImport("user32.dll")]
+        [DllImport("user32.dll", SetLastError = true)]
         internal static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
 
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
@@ -337,11 +337,13 @@ namespace Workbench.Native
         [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
         private interface IPropertyStore
         {
-            int GetCount(out uint cProps);
-            int GetAt(uint iProp, out PROPERTYKEY pkey);
-            int GetValue(ref PROPERTYKEY key, out PROPVARIANT pv);
-            int SetValue(ref PROPERTYKEY key, ref PROPVARIANT pv);
-            int Commit();
+            // 全部方法必须 [PreserveSig]：否则 CLR 会把非 0 的 HRESULT 当异常抛，
+            // 而 COM 侧其实已经写入参数，调用方拿不到正确返回值也无法逐项判断。
+            [PreserveSig] int GetCount(out uint cProps);
+            [PreserveSig] int GetAt(uint iProp, out PROPERTYKEY pkey);
+            [PreserveSig] int GetValue(ref PROPERTYKEY key, out PROPVARIANT pv);
+            [PreserveSig] int SetValue(ref PROPERTYKEY key, ref PROPVARIANT pv);
+            [PreserveSig] int Commit();
         }
 
         [DllImport("kernel32.dll", SetLastError = true)]
@@ -693,18 +695,28 @@ namespace Workbench.Native
                 hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, (uint)processId);
                 if (hProc == IntPtr.Zero) return string.Empty;
 
+                int headerSize = (IntPtr.Size == 8) ? 16 : 8;
                 int needed = 0;
                 NtQueryInformationProcess(hProc, ProcessCommandLineInformation, IntPtr.Zero, 0, out needed);
-                if (needed <= 0 || needed > 65536) return string.Empty;
+                int allocSize = needed;
+                // 上限放宽到 65552（64KB + 头部余量），并保证至少能放下 UNICODE_STRING 头
+                if (allocSize < headerSize || allocSize > 65552) return string.Empty;
 
-                buffer = Marshal.AllocHGlobal(needed);
-                int status = NtQueryInformationProcess(hProc, ProcessCommandLineInformation, buffer, needed, out needed);
+                buffer = Marshal.AllocHGlobal(allocSize);
+                // 清零：避免内核少写时把堆里的垃圾字节当成字符串读出去
+                for (int z = 0; z < allocSize; z++) Marshal.WriteByte(buffer, z, 0);
+                int status = NtQueryInformationProcess(hProc, ProcessCommandLineInformation, buffer, allocSize, out needed);
                 if (status < 0) return string.Empty;
 
                 // UNICODE_STRING { USHORT Length; USHORT MaximumLength; PWSTR Buffer; }
-                int length = Marshal.ReadInt16(buffer, 0);
+                // Length 是 USHORT：必须按无符号读，否则 >32KB 会变成负数
+                int length = unchecked((ushort)Marshal.ReadInt16(buffer, 0));
+                if (length <= 0) return string.Empty;
                 IntPtr strPtr = Marshal.ReadIntPtr(buffer, IntPtr.Size == 8 ? 8 : 4);
-                if (strPtr == IntPtr.Zero || length <= 0) return string.Empty;
+                if (strPtr == IntPtr.Zero) return string.Empty;
+                long offset = strPtr.ToInt64() - buffer.ToInt64();
+                if (offset < headerSize || offset > allocSize) return string.Empty;
+                if (length > (allocSize - (int)offset)) return string.Empty;
                 return Marshal.PtrToStringUni(strPtr, length / 2) ?? string.Empty;
             }
             catch
@@ -772,13 +784,21 @@ namespace Workbench.Native
             }
         }
 
-        private static void SetPropString(IPropertyStore store, Guid fmtid, uint pid, string value)
+        private static bool SetPropString(IPropertyStore store, Guid fmtid, uint pid, string value)
         {
-            var pk = new PROPERTYKEY { fmtid = fmtid, pid = pid };
-            using (var pv = PROPVARIANT.FromString(value))
+            if (store == null) return false;
+            try
             {
-                PROPVARIANT tmp = pv;
-                store.SetValue(ref pk, ref tmp);
+                var pk = new PROPERTYKEY { fmtid = fmtid, pid = pid };
+                using (var pv = PROPVARIANT.FromString(value))
+                {
+                    PROPVARIANT tmp = pv;
+                    return store.SetValue(ref pk, ref tmp) >= 0;
+                }
+            }
+            catch
+            {
+                return false;
             }
         }
 
@@ -791,12 +811,14 @@ namespace Workbench.Native
                 Guid iid = new Guid("886d8eeb-8cf2-4446-8d02-cdba1dbdcf99");
                 if (SHGetPropertyStoreForWindow(hWnd, ref iid, out store) != 0 || store == null) return false;
                 Guid aumidFmtid = new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3");
-                if (!string.IsNullOrEmpty(appId)) SetPropString(store, aumidFmtid, 5, appId);
-                if (!string.IsNullOrEmpty(relaunchCommand)) SetPropString(store, aumidFmtid, 2, relaunchCommand);
-                if (!string.IsNullOrEmpty(relaunchIconResource)) SetPropString(store, aumidFmtid, 3, relaunchIconResource);
-                if (!string.IsNullOrEmpty(relaunchDisplayName)) SetPropString(store, aumidFmtid, 4, relaunchDisplayName);
-                store.Commit();
-                return true;
+
+                bool anySet = false;
+                if (!string.IsNullOrEmpty(appId)) anySet = SetPropString(store, aumidFmtid, 5, appId) || anySet;
+                if (!string.IsNullOrEmpty(relaunchCommand)) anySet = SetPropString(store, aumidFmtid, 2, relaunchCommand) || anySet;
+                if (!string.IsNullOrEmpty(relaunchIconResource)) anySet = SetPropString(store, aumidFmtid, 3, relaunchIconResource) || anySet;
+                if (!string.IsNullOrEmpty(relaunchDisplayName)) anySet = SetPropString(store, aumidFmtid, 4, relaunchDisplayName) || anySet;
+                if (!anySet) return false;
+                return store.Commit() >= 0;
             }
             catch
             {
@@ -821,8 +843,8 @@ namespace Workbench.Native
                 pf.Load(lnkPath, 2);
                 var store = (IPropertyStore)shellLink;
                 Guid aumidFmtid = new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3");
-                SetPropString(store, aumidFmtid, 5, appId);
-                store.Commit();
+                if (!SetPropString(store, aumidFmtid, 5, appId)) return false;
+                if (store.Commit() < 0) return false;
                 pf.Save(lnkPath, true);
                 return true;
             }
@@ -848,6 +870,10 @@ namespace Workbench.Native
                 int bgW = Math.Max(32, GetSystemMetrics(11));
                 IntPtr hSmall = LoadImage(IntPtr.Zero, icoPath, 1, smW, smW, 0x0010);
                 IntPtr hBig = LoadImage(IntPtr.Zero, icoPath, 1, bgW, bgW, 0x0010);
+                // 先让窗口用上新图标，再销毁被替换的旧 HICON（顺序反了会出现「销毁后被窗口继续引用」的悬空句柄）
+                if (hSmall != IntPtr.Zero) SendMessage(hWnd, 0x0080, IntPtr.Zero, hSmall);
+                if (hBig != IntPtr.Zero) SendMessage(hWnd, 0x0080, new IntPtr(1), hBig);
+
                 lock (_iconLock)
                 {
                     IntPtr[] prev;
@@ -859,14 +885,39 @@ namespace Workbench.Native
                         }
                     }
                     _boundIcons[hWnd] = new[] { hSmall, hBig };
+                    // 顺手清理已关闭窗口残留的图标句柄，避免长期运行后 GDI 句柄缓慢泄漏
+                    foreach (var kv in _boundIcons)
+                    {
+                        if (kv.Key == hWnd) continue;
+                        if (IsWindow(kv.Key)) continue;
+                        IntPtr[] dead;
+                        if (_boundIcons.TryRemove(kv.Key, out dead) && dead != null)
+                        {
+                            foreach (IntPtr d in dead) { if (d != IntPtr.Zero) { try { DestroyIcon(d); } catch { } } }
+                        }
+                    }
                 }
-                if (hSmall != IntPtr.Zero) SendMessage(hWnd, 0x0080, IntPtr.Zero, hSmall);
-                if (hBig != IntPtr.Zero) SendMessage(hWnd, 0x0080, new IntPtr(1), hBig);
                 return hSmall != IntPtr.Zero || hBig != IntPtr.Zero;
             }
             catch
             {
                 return false;
+            }
+        }
+
+        public static void ReleaseWindowIcons(IntPtr hWnd)
+        {
+            if (hWnd == IntPtr.Zero) return;
+            lock (_iconLock)
+            {
+                IntPtr[] prev;
+                if (_boundIcons.TryRemove(hWnd, out prev) && prev != null)
+                {
+                    foreach (IntPtr oldH in prev)
+                    {
+                        if (oldH != IntPtr.Zero) { try { DestroyIcon(oldH); } catch { } }
+                    }
+                }
             }
         }
 
@@ -1041,6 +1092,8 @@ namespace Workbench.Native
             EnableDpiAwareness();
             var list = new List<WindowInfoDto>();
             var cmdLineCache = new System.Collections.Generic.Dictionary<int, string>();
+            // procName 按 pid 缓存：同一进程的多个顶层窗口不再重复 OpenProcess 取 exe 路径
+            var procNameCache = new System.Collections.Generic.Dictionary<int, string>();
 
             EnumWindows((hWnd, lParam) =>
             {
@@ -1096,14 +1149,40 @@ namespace Workbench.Native
                 uint pid;
                 GetWindowThreadProcessId(hWnd, out pid);
                 string procName = string.Empty;
-                try
+                if (!procNameCache.TryGetValue((int)pid, out procName))
                 {
-                    procName = Process.GetProcessById((int)pid).ProcessName;
+                    // 优先用 exe 路径取无后缀文件名：不依赖 Process 对象，
+                    // 也避免 ProcessName 在部分系统上被截断/加后缀
+                    try
+                    {
+                        string exePath = TryGetExePath(pid);
+                        if (!string.IsNullOrEmpty(exePath))
+                        {
+                            procName = System.IO.Path.GetFileNameWithoutExtension(exePath);
+                        }
+                    }
+                    catch { }
+                    if (string.IsNullOrEmpty(procName))
+                    {
+                        try
+                        {
+                            using (Process p = Process.GetProcessById((int)pid))
+                            {
+                                procName = p.ProcessName;
+                            }
+                        }
+                        catch { }
+                    }
+                    procNameCache[(int)pid] = procName;
                 }
-                catch { }
+
+                // 卡死窗口绝不进 UIA：CheckHasBrowserTabBar 会在无响应窗口上阻塞数秒，
+                // 把整个 2.5s 的健康巡检拖死。
+                bool hung = false;
+                try { hung = IsHungAppWindow(hWnd); } catch { hung = false; }
 
                 bool hasTabBar = false;
-                if (string.Equals(procName, "msedge", StringComparison.OrdinalIgnoreCase) && (isMinimized || (w >= 300 && h >= 200)))
+                if (!hung && string.Equals(procName, "msedge", StringComparison.OrdinalIgnoreCase) && (isMinimized || (w >= 300 && h >= 200)))
                 {
                     hasTabBar = CheckHasBrowserTabBar(hWnd);
                 }
@@ -1844,10 +1923,15 @@ namespace Workbench.Native
         private int _inVerify = 0;
         private long _lastRaiseTicks = 0;
 
-        public long RaiseTriggerCount { get; private set; }
-        public long DebounceBypassCount { get; private set; }
-        public long DelayedVerifyFixCount { get; private set; }
-        public long DirectAltTabExitCount { get; private set; }
+        // 计数器全部走 Interlocked：OnWinEvent / OnVerifyTimer 会在不同线程上并发自增
+        private long _raiseTriggerCount;
+        private long _debounceBypassCount;
+        private long _delayedVerifyFixCount;
+        private long _directAltTabExitCount;
+        public long RaiseTriggerCount { get { return Interlocked.Read(ref _raiseTriggerCount); } }
+        public long DebounceBypassCount { get { return Interlocked.Read(ref _debounceBypassCount); } }
+        public long DelayedVerifyFixCount { get { return Interlocked.Read(ref _delayedVerifyFixCount); } }
+        public long DirectAltTabExitCount { get { return Interlocked.Read(ref _directAltTabExitCount); } }
         public IntPtr LastActiveHwnd { get; private set; }
         public IntPtr LastActiveAiHwnd { get; private set; }
         public IntPtr LastExternalHwnd { get; private set; }
@@ -2024,7 +2108,7 @@ namespace Workbench.Native
                 _managedSet = BuildControllerManagedSet(_topBarHwnd, _aiHwnds, _backdropHwnd, _settingsHwnd);
                 if (LastActiveAiHwnd == IntPtr.Zero || !seen.Contains(LastActiveAiHwnd) || LastActiveAiHwnd == _topBarHwnd || LastActiveAiHwnd == _backdropHwnd || !Win32Api.IsWindow(LastActiveAiHwnd))
                 {
-                    LastActiveAiHwnd = _aiHwnds.Length > 0 ? _aiHwnds[0] : IntPtr.Zero;
+                    lock (_sync) { LastActiveAiHwnd = _aiHwnds.Length > 0 ? _aiHwnds[0] : IntPtr.Zero; }
                 }
             }
         }
@@ -2088,17 +2172,21 @@ namespace Workbench.Native
             {
                 try
                 {
+                    // Post 成功就结束：绝不在后台线程回退执行同步 SetWindowPos
                     ctx.Post(_ => { VerifyZOrderNow(); }, null);
-                    return;
                 }
                 catch
                 {
+                    // Post 失败说明 UI 消息泵已不可用（关窗/退出中）。此时直接放弃这一拍，
+                    // 回退到后台线程做同步 Z 序操作会和 UI 线程互等，宁可漏一次校验。
                 }
+                return;
             }
-            VerifyZOrderNow();
+            // 没有同步上下文（后台线程直触发）：整条链路都走异步置顶，避免跨线程同步 SetWindowPos 卡死
+            VerifyZOrderNow(true);
         }
 
-        public bool VerifyZOrderNow()
+        public bool VerifyZOrderNow(bool asyncTopBar = false)
         {
             if (_disposed || !_enabled || !IsHookActive) return false;
             if (Interlocked.CompareExchange(ref _inVerify, 1, 0) != 0) return false;
@@ -2113,6 +2201,7 @@ namespace Workbench.Native
                 IntPtr backdrop;
                 IntPtr[] aiList;
                 IntPtr lastAi;
+                IntPtr settingsHwndNow = IntPtr.Zero;
                 bool stillInWorkspace;
                 lock (_sync)
                 {
@@ -2121,9 +2210,13 @@ namespace Workbench.Native
                     backdrop = _backdropHwnd;
                     aiList = _aiHwnds;
                     lastAi = LastActiveAiHwnd;
+                    // 设置中心必须一起快照：否则 80ms 延迟校验会把设置窗压到 AI 窗底层
+                    settingsHwndNow = _settingsHwnd;
                 }
 
                 if (!stillInWorkspace) return false;
+                // 设置中心可见或正被它占住前台：这一拍一律不抢 Z 序
+                if (settingsHwndNow != IntPtr.Zero && (fgRoot == settingsHwndNow || Win32Api.IsWindowVisible(settingsHwndNow))) return false;
 
                 bool needsFix = Win32Api.GetCoveredAiWindows(topBar, aiList, backdrop).Length > 0
                     || Win32Api.IsWindowCoveredByExternalNormal(topBar, topBar, aiList, backdrop);
@@ -2153,8 +2246,8 @@ namespace Workbench.Native
                         ? fgRoot
                         : lastAi;
                     IntPtr anchor = ResolveTargetAiWindow(preferred, aiList);
-                    Win32Api.BringGroupToFront(topBar, aiList, anchor, backdrop, false);
-                    DelayedVerifyFixCount++;
+                    Win32Api.BringGroupToFront(topBar, aiList, anchor, backdrop, asyncTopBar);
+                    Interlocked.Increment(ref _delayedVerifyFixCount);
                     return true;
                 }
                 return false;
@@ -2272,8 +2365,7 @@ namespace Workbench.Native
                     Win32Api.EnsureNonTopmost(backdrop);
                     if (Win32Api.IsNormalExternalCandidate(root))
                     {
-                        LastExternalHwnd = root;
-                        _prevForegroundHwnd = root;
+                        lock (_sync) { LastExternalHwnd = root; _prevForegroundHwnd = root; }
                     }
                     return;
                 }
@@ -2318,7 +2410,7 @@ namespace Workbench.Native
                         _lastForegroundWasManaged = false;
                         Win32Api.EnsureNonTopmost(topBar);
                         Win32Api.EnsureNonTopmost(backdrop);
-                        DirectAltTabExitCount++;
+                        Interlocked.Increment(ref _directAltTabExitCount);
                         Win32Api.SetForegroundWindow(extTarget);
                         return;
                     }
@@ -2331,7 +2423,7 @@ namespace Workbench.Native
                 {
                     if (LastActiveAiHwnd != root)
                     {
-                        LastActiveAiHwnd = root;
+                        lock (_sync) { LastActiveAiHwnd = root; }
                         var activeHandler = ActiveAiWindowChanged;
                         if (activeHandler != null)
                         {
@@ -2355,12 +2447,12 @@ namespace Workbench.Native
                 if (elapsedMs < 150)
                 {
                     if (!comingFromExternal) return;
-                    DebounceBypassCount++;
+                    Interlocked.Increment(ref _debounceBypassCount);
                 }
 
                 _lastRaiseTicks = now;
                 LastActiveHwnd = root;
-                RaiseTriggerCount++;
+                Interlocked.Increment(ref _raiseTriggerCount);
 
                 if (root == topBar && _singleAltTabMode)
                 {

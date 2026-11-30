@@ -4,6 +4,22 @@ All notable changes to **AgentWorkbench** are documented in this file following 
 
 ## [Unreleased]
 
+## [v1.0.2] — 2026-11-30 安全边界与 UI 收口
+
+### Fixed — 底层（Part 1 剩余）
+- `Merge-WorkbenchConfig`：`$Raw.Tools` 补 `$null` 防御；空 `DisplayName` 不再覆盖默认名（空串保留默认，只有非空才生效）。
+- `ForegroundLinkController`（[Win32Native.cs](src/Win32Native.cs)）：`OnVerifyTimer` 在 `Post` 失败时直接放弃这一拍（不再回退后台同步 `SetWindowPos`），无同步上下文时改走 `VerifyZOrderNow(asyncTopBar: true)` 并把 `asyncTopBar` 透传给 `BringGroupToFront`；`LastActiveAiHwnd`/`LastExternalHwnd` 写入加 `lock (_sync)`；四个计数器改为后备字段 + `Interlocked.Increment`；`VerifyZOrderNow` 锁内快照 `_settingsHwnd`，设置中心可见或占住前台时直接返回，避免 80ms 延迟校验把设置窗压到 AI 窗底层。`n- `SlotActionInvoke`（[MasterTopBarUI.ps1](src/MasterTopBarUI.ps1)）：后台 runspace 不再接收主线程共享 `$state`（改传 `-State $null` + UI 线程解析好的 `-Hwnd`），`SlotHwnds`/`LastKnownSlotHwnds`/`SlotOffline`/`ModeHiddenHwnds`/`SlotClaimCooldownTicks`/`ZoomedSlot`/`SelectedSlot`/`Reset-SlotWatcherMonitor` 全部在 `EndInvoke` 回调内于 UI 线程统一回写。`n- 顶栏：`$state` 显式初始化 `LogWriteCount`/`LastDisplayName`/`WndProcHook`/`ScaleRepairPs`/`ScaleRepairAsync`/`ScaleRepairTimer`/`ExitWatchTimer`；`Triple1Plus2`(`主/上/下/替`) 与 `Triple1x3`(`左/中/右/替`) 补齐替补样式、`·替补` 标记、右键升主格与第 4 槽替补上场；`Add_Closing` 补齐 `RemoveHook`/`ReleaseWindowIcons`/后台 PowerShell `BeginStop+Dispose`/`ContextMenuStrip.Dispose`；`ExitWorkbench` 看门狗改为 `IsVisible` 门控；`AutoLaunchTimer` 对空 `FilePath` 判空。`n- 设置中心：Webhook 测试连点前释放旧任务、超时改 `BeginStop` 不再 `EndInvoke` 卡 UI；桌面⇄WebApp 互转清空互斥字段；补齐 `Triple1Plus2`/`Triple1x3` 场景卡；`FlushAndStopTimers` 允许清空名称回落默认并触发 `ApplyDisplayName`；`SyncFromConfig` 补同步名称/布局/槽位复选框与当前槽位编辑器。
+
+### Fixed — 顶栏与脚本
+- 托盘文本写入前截断至 63 字符（WinForms 上限，超长会抛 `ArgumentOutOfRangeException` 导致改名后顶栏整体异常）。
+- `Start-OnLogonWaitProxy`：改用 `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe` 绝对路径，`-File` 参数加引号并补 `-STA`，兼容含空格路径与 PATH 劫持。
+- `Verify-LiveWorkspace`：`ActualDwm` 为空的槽位输出 `N/A`，不再因缺属性中断巡检报告。
+
+### Changed — 模板一致性
+- `config.example.json`：4 个槽位补齐 `WatchTasks`（Desktop `true` / WebApp `false`）；WebApp 示例槽位 `LaunchViaShortcut` 与 `AllowGhostProcessCleanup` 置 `false`；`gemini` 补齐 `WindowClass` / `TitleKeywords`。
+
+### Tests
+- 本批新增/同步后全量 Pester **156/156** 通过（含设置中心、顶栏三格、SlotAction 竞态与 ForegroundLinkController 线程安全用例）。
 ## [v1.0.1] — 2026-11-30 首个开源版缺陷修复批次
 
 ### Fixed — 布局契约 / 槽位解耦 / 退出边界（第一批）

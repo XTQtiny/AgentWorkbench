@@ -64,7 +64,7 @@ public static class WorkbenchShellNotify
     {
         if (string.IsNullOrEmpty(path)) return;
         IntPtr p = Marshal.StringToHGlobalUni(path);
-        try { SHChangeNotify(0x00000002, 0x0005, p, IntPtr.Zero); }
+        try { SHChangeNotify(0x00000004, 0x0005, p, IntPtr.Zero); }
         finally { Marshal.FreeHGlobal(p); }
     }
 
@@ -153,7 +153,21 @@ function Update-WorkbenchDesktopShortcut {
     $results = @()
     $removed = @()
     $wantName = $display + '.lnk'
-    $primaryLnk = Join-Path $primary $wantName
+    # 文件名消毒：AppDisplayName 由用户自由填写，含 \ / : * ? " < > | 时 Join-Path 可能跑出桌面目录
+    $safeName = [string]$wantName
+    foreach ($badCh in [System.IO.Path]::GetInvalidFileNameChars()) { $safeName = $safeName.Replace([string]$badCh, '_') }
+    $safeName = ($safeName -replace '[\x00-\x1F]', '').Trim().TrimEnd('.')
+    if ([string]::IsNullOrWhiteSpace($safeName)) { $safeName = 'Agent工作台' }
+    $primaryLnk = Join-Path $primary $safeName
+    # 路径穿越防线：最终 lnk 必须严格位于 primary 目录内
+    try {
+        $primaryFull = [System.IO.Path]::GetFullPath($primary).TrimEnd('\')
+        $lnkFull = [System.IO.Path]::GetFullPath($primaryLnk)
+        if (-not $lnkFull.StartsWith($primaryFull + '\', [StringComparison]::OrdinalIgnoreCase)) {
+            $safeName = 'Agent工作台'
+            $primaryLnk = Join-Path $primary $safeName
+        }
+    } catch { }
 
     $ws = $null
     try { $ws = New-Object -ComObject WScript.Shell } catch { return @() }
@@ -172,12 +186,20 @@ function Update-WorkbenchDesktopShortcut {
                 $target = [string]$sc.TargetPath
                 $base = if ([string]::IsNullOrWhiteSpace($target)) { '' } else { [System.IO.Path]::GetFileName($target) }
                 $isOld = (-not [string]::IsNullOrWhiteSpace($OldExeName)) -and ($base -eq $OldExeName)
-                $deadTarget = (-not [string]::IsNullOrWhiteSpace($target)) -and (-not (Test-Path -LiteralPath $target))
+                # 预筛：只有「名字像本项目」或「目标落在仓库目录内」才去做 Test-Path。
+                # 离线 UNC / 已拔盘的目标路径上 Test-Path 会卡住十几秒，足以拖死启动。
+                $nameSuspect = ($lnk.BaseName -match $stalePattern)
                 $targetInRoot = $false
-                if ($deadTarget -and -not [string]::IsNullOrWhiteSpace($rootDirNorm) -and -not [string]::IsNullOrWhiteSpace($target)) {
+                if (-not [string]::IsNullOrWhiteSpace($rootDirNorm) -and -not [string]::IsNullOrWhiteSpace($target)) {
                     $targetInRoot = $target.StartsWith($rootDirNorm + '\', [StringComparison]::OrdinalIgnoreCase)
                 }
-                $isDeadOurLnk = $deadTarget -and (($lnk.BaseName -match $stalePattern) -or $targetInRoot)
+                $deadTarget = $false
+                if ($nameSuspect -or $targetInRoot) {
+                    if (-not [string]::IsNullOrWhiteSpace($target)) {
+                        $deadTarget = -not (Test-Path -LiteralPath $target)
+                    }
+                }
+                $isDeadOurLnk = $deadTarget -and ($nameSuspect -or $targetInRoot)
                 $isSameTarget = ([string]$lnk.FullName -eq [string]$primaryLnk)
                 if (($isOld -or $isDeadOurLnk) -and -not $isSameTarget) {
                     Remove-Item -LiteralPath $lnk.FullName -Force -ErrorAction Stop

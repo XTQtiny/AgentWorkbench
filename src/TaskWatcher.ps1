@@ -101,14 +101,42 @@ function Sync-TaskWatcherSlotIds {
         [AllowNull()][string[]]$ToolIds = @()
     )
     if ($null -eq $State) { return $false }
-    $changed = $false
+    $newIds = @('', '', '', '')
     for ($i = 0; $i -lt 4; $i++) {
-        $tid = if ($null -ne $ToolIds -and $i -lt $ToolIds.Count) { [string]$ToolIds[$i] } else { '' }
-        $slot = $State.Slots[$i]
-        if ([string]$slot.ToolId -ne $tid) { $slot.ToolId = $tid; $changed = $true }
-        $State.ToolIds[$i] = $tid
+        if ($null -ne $ToolIds -and $i -lt $ToolIds.Count) { $newIds[$i] = [string]$ToolIds[$i] }
     }
-    return $changed
+    $oldIds = @('', '', '', '')
+    for ($i = 0; $i -lt 4; $i++) { $oldIds[$i] = [string]$State.Slots[$i].ToolId }
+    $changed = $false
+    for ($i = 0; $i -lt 4; $i++) { if ($oldIds[$i] -ne $newIds[$i]) { $changed = $true; break } }
+    if (-not $changed) { return $false }
+
+    # 换位/切布局：按 ToolId 把「状态对象」搬到新位置，而不是只改标签。
+    # 只改标签会让 A 的 Busy 计数落在 B 身上 —— 表现为「点了别的窗口，报的却是它的完成」。
+    $byId = @{}
+    for ($i = 0; $i -lt 4; $i++) {
+        $oid = $oldIds[$i]
+        if ([string]::IsNullOrWhiteSpace($oid)) { continue }
+        if (-not $byId.ContainsKey($oid)) { $byId[$oid] = $State.Slots[$i] }
+    }
+    $newSlots = @()
+    for ($i = 0; $i -lt 4; $i++) {
+        $nid = $newIds[$i]
+        if (-not [string]::IsNullOrWhiteSpace($nid) -and $byId.ContainsKey($nid)) {
+            $moved = $byId[$nid]
+            $moved.ToolId = $nid
+            $newSlots += $moved
+        } else {
+            $newSlots += (New-TaskWatcherSlotState -ToolId $nid)
+        }
+    }
+
+    # CPU 快照同样按 pid 处理：换了槽位后旧的 pid 快照留在原位会造成首次增量失真，
+    # 直接清空（下次巡检重新建立基线，代价只是漏一拍的 CPU 差值）。
+    $State.Slots = @($newSlots)
+    $State.CpuSnapshots = @{}
+    for ($i = 0; $i -lt 4; $i++) { $State.ToolIds[$i] = $newIds[$i] }
+    return $true
 }
 
 function Get-TaskWatcherProcessTable {
@@ -303,6 +331,10 @@ function Resolve-TaskWatcherSlotScopes {
         [AllowNull()] $SlotHwnds = @(),
         [AllowNull()] $SlotOffline = $null,
         [bool]$GeminiIsolated = $false,
+        # 每槽「启用任务完成提醒」开关（Tools.<id>.WatchTasks）；false -> Mode='none' / Reason='watch-disabled'
+        [AllowNull()] $WatchFlags = $null,
+        # 每槽「是否 WebApp」标记：WebApp 拿不到锚点 PID 时绝不能退化成按进程名聚合（会算到日常浏览器头上）
+        [AllowNull()] $IsWebAppFlags = $null,
         [AllowNull()] [scriptblock]$WindowAliveResolver = $null,
         [AllowNull()] [scriptblock]$WindowPidResolver = $null
     )
@@ -333,6 +365,19 @@ function Resolve-TaskWatcherSlotScopes {
         }
         $offline = $false
         if ($i -lt $offlineArr.Count) { $offline = [bool]$offlineArr[$i] }
+
+        # 门控 0：该槽位没开启「任务完成提醒」-> 完全不采样（不读 CPU、不建快照、绝不产出绿点/推送）
+        $watchOff = $false
+        if ($null -ne $WatchFlags) {
+            $watchArr = @($WatchFlags)
+            if ($i -lt $watchArr.Count -and $null -ne $watchArr[$i]) { $watchOff = -not [bool]$watchArr[$i] }
+        }
+        if ($watchOff) {
+            $scope.Mode = 'none'
+            $scope.Reason = 'watch-disabled'
+            $scopes += $scope
+            continue
+        }
 
         $alive = $false
         if ($handle -ne [IntPtr]::Zero) {
@@ -373,18 +418,30 @@ function Resolve-TaskWatcherSlotScopes {
             }
         } catch { $resolvedPid = 0 }
 
-        if ($toolId -eq 'gemini' -and -not $GeminiIsolated) {
-            # 共享 Edge：窗口活着才允许按进程名聚合（受门控 1 约束）
+        $isWebFlag = $false
+        if ($null -ne $IsWebAppFlags) {
+            $wf = @($IsWebAppFlags)
+            if ($i -lt $wf.Count -and $null -ne $wf[$i]) { $isWebFlag = [bool]$wf[$i] }
+        }
+        # 共享 Edge（未开隔离的 gemini）：窗口活着就按进程名聚合（既有语义，保持不变）
+        $sharedBrowser = ($toolId -eq 'gemini' -and -not $GeminiIsolated)
+        if ($sharedBrowser) {
             $scope.Mode = 'name'
             $scope.Reason = 'shared-window-alive'
+        } elseif ($isWebFlag -or $toolId -eq 'gemini') {
+            # 隔离 WebApp：只有拿到锚点 PID 才按进程树采样；拿不到一律 none
+            if ($resolvedPid -gt 0) {
+                $scope.Mode = 'tree'
+                $scope.AnchorPid = $resolvedPid
+                $scope.Reason = 'dedicated-tree'
+            } else {
+                $scope.Mode = 'none'
+                $scope.Reason = 'isolated-anchor-missing'
+            }
         } elseif ($resolvedPid -gt 0) {
             $scope.Mode = 'tree'
             $scope.AnchorPid = $resolvedPid
             $scope.Reason = 'dedicated-tree'
-        } elseif ($toolId -eq 'gemini') {
-            # 隔离态但拿不到锚点 PID：绝不回退成聚合全部 msedge（门控 2）
-            $scope.Mode = 'none'
-            $scope.Reason = 'isolated-anchor-missing'
         } else {
             $scope.Mode = 'name'
             $scope.Reason = 'dedicated-pid-missing'
@@ -571,12 +628,22 @@ function Update-TaskWatcherState {
             $slot.QuietStartUtc = $null
             $slot.LastActiveUtc = $NowUtc
             if ($phase -eq 'Idle' -or $phase -eq 'Done') {
-                $slot.ActiveStreakSec = [double]$slot.ActiveStreakSec + $elapsedSec
-                if ($slot.ActiveStreakSec -ge $busyMin) {
-                    $slot.Phase = 'Busy'
-                    $slot.ActiveStartUtc = $NowUtc.AddSeconds(-1 * [double]$slot.ActiveStreakSec)
+                # 前台交互过滤：这个槽位正在前台、且用户 5 秒内动过键鼠 —— 这份 CPU 是「人在操作」
+                # （打字/滚动/贴图），不是 AI 自主跑任务。绝不累加 ActiveStreakSec，否则切窗 4 秒后
+                # 就会把「我刚用过的窗口」当成任务完成而误报。
+                # 已经进入 Busy 的槽位不受此限制（用户中途切回来查看进度不会被判成空闲）。
+                $userInteracting = ($focused -and $idleSec -lt 5)
+                if (-not $userInteracting) {
+                    $slot.ActiveStreakSec = [double]$slot.ActiveStreakSec + $elapsedSec
+                    # Busy 判定也必须在同一分支里：否则「清零后又立刻用旧计数晋级」等于没过滤
+                    if ($slot.ActiveStreakSec -ge $busyMin) {
+                        $slot.Phase = 'Busy'
+                        $slot.ActiveStartUtc = $NowUtc.AddSeconds(-1 * [double]$slot.ActiveStreakSec)
+                        $slot.ActiveStreakSec = 0.0
+                        $slot.BusyDurationSec = 0
+                    }
+                } else {
                     $slot.ActiveStreakSec = 0.0
-                    $slot.BusyDurationSec = 0
                 }
             }
         } else {
@@ -765,6 +832,8 @@ function Send-WebhookNotificationAsync {
 param([string]$Url, [string]$Body, [string]$ContentType, [int]$TimeoutMs)
 $ErrorActionPreference = 'Stop'
 try {
+    # 老 .NET Framework 默认 TLS1.0，企业微信/ServerChan 等已强制 TLS1.2
+    try { [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12 } catch { }
     $req = [System.Net.HttpWebRequest]::Create($Url)
     $req.Method = 'POST'
     $req.ContentType = $ContentType
@@ -836,7 +905,9 @@ function Receive-TaskWatcherWebhook {
             try { $job.PowerShell.Dispose() } catch { }
             if ($null -ne $OnLog) { & $OnLog ("[TaskWatcher] webhook {0} -> {1}" -f [string]$job.Provider, $resultText) }
         } elseif (([DateTime]::UtcNow - [datetime]$job.StartedUtc).TotalSeconds -gt $HardTimeoutSec) {
-            try { $job.PowerShell.Stop() } catch { }
+            # Stop() 会同步等待流水线结束，卡死的 HTTP 调用会把整条巡检线程拖住；
+            # BeginStop 只是投递中止请求，立即返回。
+            try { [void]$job.PowerShell.BeginStop($null, $null) } catch { }
             try { $job.PowerShell.Dispose() } catch { }
             if ($null -ne $OnLog) { & $OnLog ("[TaskWatcher] webhook {0} -> FAIL hard-timeout" -f [string]$job.Provider) }
         } else {
@@ -915,7 +986,37 @@ function Invoke-TaskWatcherPatrol {
         } catch { $geminiIsolated = $false }
     }
     $toolIdsForScopes = if ($order.Count -gt 0) { @($order) } else { @($State.ToolIds) }
-    $scopes = @(Resolve-TaskWatcherSlotScopes -ToolIds $toolIdsForScopes -SlotHwnds $SlotHwnds -SlotOffline $SlotOffline -GeminiIsolated $geminiIsolated -WindowAliveResolver $WindowAliveResolver -WindowPidResolver $WindowPidResolver)
+    # 每槽监控开关（缺字段按类型回落：Desktop=true / WebApp=false）
+    $watchFlags = @($true, $true, $true, $true)
+    if ($null -ne $Config) {
+        for ($wi = 0; $wi -lt 4; $wi++) {
+            $wid = if ($wi -lt @($toolIdsForScopes).Count) { [string]@($toolIdsForScopes)[$wi] } else { '' }
+            if ([string]::IsNullOrWhiteSpace($wid)) { continue }
+            if (-not $Config.Tools.PSObject.Properties[$wid]) { continue }
+            $wtool = $Config.Tools.$wid
+            if ($wtool.PSObject.Properties['WatchTasks']) {
+                $watchFlags[$wi] = [bool]$wtool.WatchTasks
+            } else {
+                $isWebW = $false
+                try { $isWebW = [bool](Test-SlotIsWebApp -Tool $wtool -ToolId $wid) } catch { $isWebW = $false }
+                $watchFlags[$wi] = -not $isWebW
+            }
+        }
+    }
+    # 每槽 WebApp 标记（供 scopes 判定「拿不到锚点就 none」）
+    $isWebFlags = @($false, $false, $false, $false)
+    if ($null -ne $Config) {
+        for ($wi2 = 0; $wi2 -lt 4; $wi2++) {
+            $wid2 = if ($wi2 -lt @($toolIdsForScopes).Count) { [string]@($toolIdsForScopes)[$wi2] } else { '' }
+            if ([string]::IsNullOrWhiteSpace($wid2)) { continue }
+            if (-not $Config.Tools.PSObject.Properties[$wid2]) { continue }
+            try { $isWebFlags[$wi2] = [bool](Test-SlotIsWebApp -Tool $Config.Tools.$wid2 -ToolId $wid2) } catch { $isWebFlags[$wi2] = $false }
+        }
+    }
+    $scopes = @(Resolve-TaskWatcherSlotScopes -ToolIds $toolIdsForScopes -SlotHwnds $SlotHwnds -SlotOffline $SlotOffline -GeminiIsolated $geminiIsolated -WatchFlags $watchFlags -IsWebAppFlags $isWebFlags -WindowAliveResolver $WindowAliveResolver -WindowPidResolver $WindowPidResolver)
+
+    # 单次进程枚举：门控 3 与 CPU 快照共用同一份快照（避免 2.5s 心跳里反复枚举）
+    $liveTable = @(Get-TaskWatcherProcessTable -ProcessTable $ProcessTable)
 
     $anchors = @(0, 0, 0, 0)
     $modes = @('none', 'none', 'none', 'none')
@@ -928,15 +1029,10 @@ function Invoke-TaskWatcherPatrol {
         $anchorPid = [int]$scope.AnchorPid
         $reason = [string]$scope.Reason
         if ($mode -eq 'tree') {
-            # 门控 3 的一半：锚点进程已经退出（窗口句柄可能还没被巡检清掉）
-            # 只在「注入的进程表」上判定；真实枚举由快照内部完成（$ProcessTable 为 $null 时这里的数组
-            # 会变成 @($null)，直接取 .Pid 会抛 PropertyNotFound，巡检整条链路就静默死掉）。
-            $tableForProbe = @()
-            if ($null -ne $ProcessTable) {
-                $tableForProbe = @($ProcessTable | Where-Object { $null -ne $_ })
-            }
-            if ($tableForProbe.Count -gt 0) {
-                $anchorAlive = (@($tableForProbe | Where-Object { $null -ne $_ -and [int]$_.Pid -eq $anchorPid }).Count -gt 0)
+            # 门控 3：锚点进程已经退出（窗口句柄可能还没被巡检清掉）
+            # 用本轮「一次」枚举出来的进程表判定，注入与真实路径同一套逻辑。
+            if (@($liveTable).Count -gt 0) {
+                $anchorAlive = (@($liveTable | Where-Object { $null -ne $_ -and [int]$_.Pid -eq $anchorPid }).Count -gt 0)
                 if (-not $anchorAlive) {
                     $mode = 'none'
                     $anchorPid = 0
@@ -973,7 +1069,7 @@ function Invoke-TaskWatcherPatrol {
         }
     }
 
-    $snapshots = Get-TaskWatcherCpuSnapshots -SlotProcessNames $names -SlotAnchorPids $anchors -SlotModes $modes -ProcessTable $ProcessTable
+    $snapshots = Get-TaskWatcherCpuSnapshots -SlotProcessNames $names -SlotAnchorPids $anchors -SlotModes $modes -ProcessTable $liveTable
 
     # 采样范围变化时记一次日志（便于确认「Gemini 隔离后只算自己的进程树」真的生效），平时不刷屏
     if ($null -ne $Log) {
