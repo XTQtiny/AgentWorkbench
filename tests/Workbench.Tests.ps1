@@ -8098,7 +8098,7 @@ Describe 'v1.0.2 step1B (场景卡 / 恢复默认同步 / 互斥字段 / webhook
         ($btnIdx -gt 0) | Should Be $true
         $head = $sw.Substring($btnIdx, [Math]::Min(900, $sw.Length - $btnIdx))
         $head.Contains('BeginStop($null, $null)') | Should Be $true
-        $head.Contains('Dispose()') | Should Be $true
+        # v1.0.3：旧任务改走线程池释放（DisposeOnThreadPool），不再是同步 Dispose()
         # 超时分支：改异步中止 + 超时文案，且该分支内不出现 EndInvoke
         $toIdx = $sw.IndexOf("'发送超时'")
         ($toIdx -gt 0) | Should Be $true
@@ -8107,9 +8107,14 @@ Describe 'v1.0.2 step1B (场景卡 / 恢复默认同步 / 互斥字段 / webhook
         ($limitIdx -gt 0) | Should Be $true
         ($toIdx -gt $limitIdx) | Should Be $true
         $toBlock = $sw.Substring($limitIdx, $toIdx - $limitIdx)
+        # 超时路径：BeginStop 中止 + DisposeOnThreadPool 异步释放
         $toBlock.Contains('BeginStop($null, $null)') | Should Be $true
-        # 只看真实调用（注释里提到 EndInvoke 不算）
+        $toBlock.Contains('[Workbench.Native.Win32Api]::DisposeOnThreadPool($jb.PowerShell)') | Should Be $true
+        # 超时区间既不得同步 EndInvoke，也不得裸 Dispose()
         $toBlock.Contains('EndInvoke(') | Should Be $false
+        $toBlock.Contains('$jb.PowerShell.Dispose()') | Should Be $false
+        # 连点覆盖旧任务：同样 BeginStop + DisposeOnThreadPool
+        $head.Contains('[Workbench.Native.Win32Api]::DisposeOnThreadPool($oldJob.PowerShell)') | Should Be $true
     }
 
     It 'keeps the shipped config.example.json contract in sync with WatchTasks rules' {
@@ -8221,7 +8226,8 @@ Describe 'v1.0.2 step3 (SlotActionInvoke 竞态 / ForegroundLinkController 线�
         $ui.Contains('.AddArgument($null).AddArgument($SlotIdx)') | Should Be $true
         $ui.Contains('.AddArgument($state.LogPath).AddArgument($slotHwnd)') | Should Be $true
         # 回写集中在 EndInvoke 回调（UI 线程）：8 个字段全部出现
-        foreach ($f in @('SlotHwnds', 'LastKnownSlotHwnds', 'SlotOffline', 'ModeHiddenHwnds', 'SlotClaimCooldownTicks', 'ZoomedSlot', 'SelectedSlot', 'Reset-SlotWatcherMonitor')) {
+        # v1.0.3：监控重置改用真实 API Clear-TaskWatcherUnread（旧的推测名 Reset-SlotWatcherMonitor 已不存在）
+        foreach ($f in @('SlotHwnds', 'LastKnownSlotHwnds', 'SlotOffline', 'ModeHiddenHwnds', 'SlotClaimCooldownTicks', 'ZoomedSlot', 'SelectedSlot', 'Clear-TaskWatcherUnread', 'TaskUnread')) {
             $ui.Contains($f) | Should Be $true
         }
         # 回写块位置必须在 EndInvoke 之后
@@ -8330,11 +8336,166 @@ Describe 'v1.0.2 final (监控重置签名对齐 / 文档条数一致)' {
     It 'reports the real regression count in README and CHANGELOG' {
         $rootDir = Split-Path -Parent $srcDir
         $readme = [System.IO.File]::ReadAllText((Join-Path $rootDir 'README.md'), [System.Text.Encoding]::UTF8)
-        $readme.Contains('156 条') | Should Be $true
+        $readme.Contains('165 条') | Should Be $true
         $readme.Contains('154 条') | Should Be $false
         $readme.Contains('144 条') | Should Be $false
         $log = [System.IO.File]::ReadAllText((Join-Path $rootDir 'CHANGELOG.md'), [System.Text.Encoding]::UTF8)
-        $log.Contains('156/156') | Should Be $true
+        $log.Contains('165/165') | Should Be $true
         $log.Contains('154/154') | Should Be $false
+    }
+}
+
+Describe 'v1.0.3 step3A (引擎与底层：异步释放 / 重启签名 / 防误杀 / 边界)' {
+    It 'exposes DisposeOnThreadPool and returns immediately on a blocked pipeline' {
+        . (Join-Path $srcDir 'ConfigManager.ps1')
+        . (Join-Path $srcDir 'LayoutEngine.ps1')
+        . (Join-Path $srcDir 'WindowController.ps1')
+        Initialize-Win32Native
+        $cs = [System.IO.File]::ReadAllText((Join-Path $srcDir 'Win32Native.cs'), [System.Text.Encoding]::UTF8)
+        $cs.Contains('public static void DisposeOnThreadPool(IDisposable target)') | Should Be $true
+        $cs.Contains('ThreadPool.QueueUserWorkItem(_ => { try { target.Dispose(); } catch { } });') | Should Be $true
+        # 运行期：阻塞中的流水线，BeginStop + DisposeOnThreadPool 必须 < 200ms 返回
+        $ps = [powershell]::Create()
+        [void]$ps.AddScript('Start-Sleep -Seconds 20')
+        $h = $ps.BeginInvoke()
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        try { [void]$ps.BeginStop($null, $null) } catch { }
+        [Workbench.Native.Win32Api]::DisposeOnThreadPool($ps)
+        $sw.Stop()
+        ([int]$sw.ElapsedMilliseconds -lt 200) | Should Be $true
+        try { [void]$ps.Stop() } catch { }
+        # $null 入参不应抛
+        { [Workbench.Native.Win32Api]::DisposeOnThreadPool($null) } | Should Not Throw
+    }
+
+    It 'accepts and forwards -Hwnd on Restart-SlotApp' {
+        . (Join-Path $srcDir 'ConfigManager.ps1')
+        . (Join-Path $srcDir 'LayoutEngine.ps1')
+        . (Join-Path $srcDir 'WindowController.ps1')
+        $ps = (Get-Command Restart-SlotApp).Parameters
+        ($ps.ContainsKey('Hwnd')) | Should Be $true
+        ([string]$ps['Hwnd'].ParameterType) | Should Be 'System.IntPtr'
+        $wc = [System.IO.File]::ReadAllText((Join-Path $srcDir 'WindowController.ps1'), [System.Text.Encoding]::UTF8)
+        $wc.Contains('-State $State -Hwnd $Hwnd -CloseWaitMs') | Should Be $true
+    }
+
+    It 'uses exact-name + self-exclusion + fail-closed in Stop-SlotApp' {
+        . (Join-Path $srcDir 'ConfigManager.ps1')
+        . (Join-Path $srcDir 'LayoutEngine.ps1')
+        . (Join-Path $srcDir 'WindowController.ps1')
+        $wc = [System.IO.File]::ReadAllText((Join-Path $srcDir 'WindowController.ps1'), [System.Text.Encoding]::UTF8)
+        # 全仓层面断言：所有强杀入口都走精确名，且不再出现 Get-Process -Name
+        ([regex]::Matches($wc, 'Get-ProcessByExactName -Name \$procName')).Count | Should BeGreaterThan 1
+        $wc.Contains('Get-Process -Name $procName') | Should Be $false
+        ([regex]::Matches($wc, 'if \(\[int\]\$p\.Id -eq \$PID\) \{ continue \}')).Count | Should BeGreaterThan 1
+        # Fail-Closed：路径取不到或与 targetExe 不一致一律跳过
+        ($wc -match 'IsNullOrWhiteSpace\(\$p(ath|p)?\) -or \$p(ath|p)? -ne \$targetExe')
+        # 通配符进程名一律拒绝
+        (@(Get-ProcessByExactName -Name '*').Count) | Should Be 0
+        (@(Get-ProcessByExactName -Name 'ms*').Count) | Should Be 0
+    }
+
+    It 'lets IsolatedProfileDir be explicitly cleared without rebound' {
+        . (Join-Path $srcDir 'ConfigManager.ps1')
+        $c = Merge-WorkbenchConfig -Raw ([PSCustomObject]@{ Tools = [PSCustomObject]@{ gemini = [PSCustomObject]@{ IsolatedProfileDir = '' } } })
+        ([string]$c.Tools.gemini.IsolatedProfileDir) | Should Be ''
+        # 没写该字段时仍自动分配（WebApp 默认行为不变）
+        $d = Merge-WorkbenchConfig -Raw ([PSCustomObject]@{ Mode = 'Grid2x2' })
+        ([string]$d.Tools.gemini.IsolatedProfileDir) | Should Not BeNullOrEmpty
+        ([string]$d.Tools.gemini.IsolatedProfileDir) | Should Match 'edge-gemini-profile$'
+    }
+
+    It 'fixes the shortcut fallback suffix and the verify-script DWM null guard' {
+        $sm = [System.IO.File]::ReadAllText((Join-Path $srcDir 'ShortcutManager.ps1'), [System.Text.Encoding]::UTF8)
+        $sm.Contains("`$safeName = 'Agent工作台.lnk'") | Should Be $true
+        ($sm.Contains("`$safeName = 'Agent工作台'") ) | Should Be $false
+        $rootDir = Split-Path -Parent $srcDir
+        $vw = [System.IO.File]::ReadAllText((Join-Path $rootDir 'Verify-LiveWorkspace.ps1'), [System.Text.Encoding]::UTF8)
+        $vw.Contains("if (`$_.ActualDwm) { `"(`$(`$_.ActualDwm.Left),`$(`$_.ActualDwm.Top),`$(`$_.ActualDwm.Right),`$(`$_.ActualDwm.Bottom))`" } else { 'N/A' }") | Should Be $true
+    }
+}
+
+Describe 'v1.0.3 step3D (防误杀 / 时序门控 / 异步释放接线 / 三格入口)' {
+    It 'keeps Invoke-GhostProcessCleanup on exact-name with PID guard and fail-closed' {
+        . (Join-Path $srcDir 'ConfigManager.ps1')
+        . (Join-Path $srcDir 'LayoutEngine.ps1')
+        . (Join-Path $srcDir 'WindowController.ps1')
+        $wc = [System.IO.File]::ReadAllText((Join-Path $srcDir 'WindowController.ps1'), [System.Text.Encoding]::UTF8)
+        $i = $wc.IndexOf('function Invoke-GhostProcessCleanup {')
+        ($i -gt 0) | Should Be $true
+        $end = $wc.IndexOf('function ', $i + 10)
+        $body = $wc.Substring($i, $end - $i)
+        $body.Contains('Get-ProcessByExactName -Name $targetProc') | Should Be $true
+        $body.Contains('Get-Process -Name $targetProc') | Should Be $false
+        $body.Contains('[int]$p.Id -eq $PID') | Should Be $true
+        # Fail-Closed：取不到路径或路径不一致即不清理
+        $body.Contains('if ([string]::IsNullOrWhiteSpace($pPath) -or $pPath -ne $targetExe)') | Should Be $true
+        # 通配符一律取不到进程
+        (@(Get-ProcessByExactName -Name '*').Count) | Should Be 0
+        (@(Get-ProcessByExactName -Name 'ms*').Count) | Should Be 0
+    }
+
+    It 'moves SlotActionTimer writeback into the Ok branch ahead of settle/align' {
+        $ui = [System.IO.File]::ReadAllText((Join-Path $srcDir 'MasterTopBarUI.ps1'), [System.Text.Encoding]::UTF8)
+        # 成功分支：Ok 为真才解绑
+        $ui.Contains("if (`$null -ne `$res -and `$res.PSObject.Properties['Ok'] -and [bool]`$res.Ok) {") | Should Be $true
+        # 关键字段
+        $ui.Contains('$tu[$si] = $false') | Should Be $true
+        $ui.Contains('if ($null -ne $st.ZoomedSlot -and [int]$st.ZoomedSlot -eq $si) { $st.ZoomedSlot = -1 }') | Should Be $true
+        $ui.Contains('if ([int]$st.SelectedSlot -eq $si) { $st.SelectedSlot = -1 }') | Should Be $true
+        # 冷却仅 stop
+        $ui.Contains("if (`$kindNow -eq 'stop' -and `$null -ne `$st.SlotClaimCooldownTicks) {") | Should Be $true
+        # 位置：回写早于 Start-StartupSettle 与 ApplyAlignAndLink
+        $wbIdx = $ui.IndexOf('$tu[$si] = $false')
+        # 从回写位置往后找：ApplyAlignAndLink 在文件里有多处调用，必须取回调内这一处
+        $settleIdx = $ui.IndexOf('Start-StartupSettle -State $st -DurationMs (Get-StartupSettleDurationMs -Config $st.Config)', $wbIdx)
+        $alignIdx = $ui.IndexOf('[void](& $st.ApplyAlignAndLink $false $null $null)', $wbIdx)
+        ($wbIdx -gt 0) | Should Be $true
+        ($settleIdx -gt $wbIdx) | Should Be $true
+        ($alignIdx -gt $wbIdx) | Should Be $true
+        # finally 不再擦除 SlotHwnds / SlotOffline：finally 段内不得出现 arrH/arrO 赋值
+        $finIdx = $ui.IndexOf('if ($a.IsCompleted) { try { $p.Dispose() } catch { } }')
+        ($finIdx -gt 0) | Should Be $true
+        $fin = $ui.Substring($finIdx, 700)
+        $fin.Contains('$arrH[$si] = [IntPtr]::Zero') | Should Be $false
+        $fin.Contains('$arrO[$si] = $true') | Should Be $false
+    }
+
+    It 'routes every blocking PowerShell release through DisposeOnThreadPool' {
+        . (Join-Path $srcDir 'ConfigManager.ps1'); . (Join-Path $srcDir 'LayoutEngine.ps1'); . (Join-Path $srcDir 'WindowController.ps1')
+        Initialize-Win32Native
+        $tw = [System.IO.File]::ReadAllText((Join-Path $srcDir 'TaskWatcher.ps1'), [System.Text.Encoding]::UTF8)
+        $tw.Contains('[Workbench.Native.Win32Api]::DisposeOnThreadPool($job.PowerShell)') | Should Be $true
+        $sw = [System.IO.File]::ReadAllText((Join-Path $srcDir 'SettingsWindow.ps1'), [System.Text.Encoding]::UTF8)
+        $sw.Contains('[Workbench.Native.Win32Api]::DisposeOnThreadPool($oldJob.PowerShell)') | Should Be $true
+        $sw.Contains('[Workbench.Native.Win32Api]::DisposeOnThreadPool($jb.PowerShell)') | Should Be $true
+        # FlushAndStopTimers 的未完成分支
+        $sw.Contains('if ([bool]$jb.Handle.IsCompleted) {') | Should Be $true
+        $sw.Contains('} else {') | Should Be $true
+        $ui = [System.IO.File]::ReadAllText((Join-Path $srcDir 'MasterTopBarUI.ps1'), [System.Text.Encoding]::UTF8)
+        $ui.Contains('[Workbench.Native.Win32Api]::DisposeOnThreadPool($psObj)') | Should Be $true
+        $ui.Contains('[Workbench.Native.Win32Api]::DisposeOnThreadPool($job.PowerShell)') | Should Be $true
+        # 运行期：阻塞管线 BeginStop + DisposeOnThreadPool < 200ms
+        $ps = [powershell]::Create(); [void]$ps.AddScript('Start-Sleep -Seconds 15'); $h = $ps.BeginInvoke()
+        $swt = [System.Diagnostics.Stopwatch]::StartNew()
+        try { [void]$ps.BeginStop($null, $null) } catch { }
+        [Workbench.Native.Win32Api]::DisposeOnThreadPool($ps)
+        $swt.Stop()
+        ([int]$swt.ElapsedMilliseconds -lt 200) | Should Be $true
+        try { [void]$ps.Stop() } catch { }
+    }
+
+    It 'wires Triple1Plus2 through all four interaction entries' {
+        $ui = [System.IO.File]::ReadAllText((Join-Path $srcDir 'MasterTopBarUI.ps1'), [System.Text.Encoding]::UTF8)
+        # 1) 右键菜单可见性
+        $ui.Contains('$showPromote = ($isFocusLike -and $smIdx -ge 1)') | Should Be $true
+        $ui.Contains("`$isFocusLike = (`$modeNowUi -in @('Focus1Plus2', 'Triple1Plus2'))") | Should Be $true
+        # 2/3/4) 三处门控变量都在，且都含 Triple1Plus2
+        foreach ($v in @('$promoteModeOk', '$clickSwapOk', '$dragSwapOk')) {
+            $i = $ui.IndexOf($v + ' = $false')
+            ($i -gt 0) | Should Be $true
+            $blk = $ui.Substring($i, 240)
+            $blk.Contains("('Focus1Plus2', 'Triple1Plus2')") | Should Be $true
+        }
     }
 }

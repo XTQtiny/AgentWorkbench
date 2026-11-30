@@ -921,6 +921,15 @@ namespace Workbench.Native
             }
         }
 
+        /// <summary>
+        /// 把 Dispose 甩到线程池：PowerShell 在流水线收尾时 Dispose 会同步等待，UI 线程不能直接等。
+        /// </summary>
+        public static void DisposeOnThreadPool(IDisposable target)
+        {
+            if (target == null) return;
+            System.Threading.ThreadPool.QueueUserWorkItem(_ => { try { target.Dispose(); } catch { } });
+        }
+
         public static IntPtr GetActiveForegroundWindow()
         {
             return GetForegroundWindow();

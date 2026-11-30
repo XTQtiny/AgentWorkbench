@@ -157,14 +157,14 @@ function Update-WorkbenchDesktopShortcut {
     $safeName = [string]$wantName
     foreach ($badCh in [System.IO.Path]::GetInvalidFileNameChars()) { $safeName = $safeName.Replace([string]$badCh, '_') }
     $safeName = ($safeName -replace '[\x00-\x1F]', '').Trim().TrimEnd('.')
-    if ([string]::IsNullOrWhiteSpace($safeName)) { $safeName = 'Agent工作台' }
+    if ([string]::IsNullOrWhiteSpace($safeName)) { $safeName = 'Agent工作台.lnk' }
     $primaryLnk = Join-Path $primary $safeName
     # 路径穿越防线：最终 lnk 必须严格位于 primary 目录内
     try {
         $primaryFull = [System.IO.Path]::GetFullPath($primary).TrimEnd('\')
         $lnkFull = [System.IO.Path]::GetFullPath($primaryLnk)
         if (-not $lnkFull.StartsWith($primaryFull + '\', [StringComparison]::OrdinalIgnoreCase)) {
-            $safeName = 'Agent工作台'
+            $safeName = 'Agent工作台.lnk'
             $primaryLnk = Join-Path $primary $safeName
         }
     } catch { }

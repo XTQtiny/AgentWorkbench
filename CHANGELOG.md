@@ -4,6 +4,18 @@ All notable changes to **AgentWorkbench** are documented in this file following 
 
 ## [Unreleased]
 
+## [v1.0.3] — 2026-11-30 异步释放与单槽时序热修
+
+### Fixed
+- **异步释放（P1-1）**（[Win32Native.cs](src/Win32Native.cs)）：新增 `Win32Api.DisposeOnThreadPool(IDisposable)`，把 `Dispose` 甩到线程池；`TaskWatcher` 的 webhook 硬超时、`SettingsWindow` 的 Webhook 测试（覆盖旧任务 + 10s 超时 + 关窗冲刷的未完成分支）、`MasterTopBarUI` 的 `Add_Closing`（`ScaleRepairPs`/`SlotActionPs`/`PendingWebhook`）全部改为「`BeginStop($null,$null)` + `DisposeOnThreadPool`」，不再在 UI/巡检线程同步等待。
+- **单槽重启签名（P0-1）**（[WindowController.ps1](src/WindowController.ps1)）：`Restart-SlotApp` 新增 `[IntPtr]$Hwnd` 并透传给 `Stop-SlotApp`。
+- **防误杀补齐（P1-2）**（[WindowController.ps1](src/WindowController.ps1)）：`Stop-SlotApp` 与 `Invoke-GhostProcessCleanup` 统一改用 `Get-ProcessByExactName`（拒绝通配符），补 `[int]$p.Id -eq $PID` 守卫，并在配置 `ExePath` 时改为 Fail-Closed（取不到路径或路径不一致一律跳过）。
+- **配置边界（P1-4）**（[ConfigManager.ps1](src/ConfigManager.ps1)）：`IsolatedProfileDir` 加入 `$clearableFields`，且 WebApp 兜底只在「原始配置未写该字段」时分配默认目录，显式写 `''` 不再回弹。
+- **三格交互（P1-3）**（[MasterTopBarUI.ps1](src/MasterTopBarUI.ps1)）：`$showPromote` 改用 `$isFocusLike`；右键升主格、左键单击互换、标题栏拖拽换位统一经 `Get-LayoutModeCanonical -in @('Focus1Plus2','Triple1Plus2')`。
+- **快捷方式与巡检（P1-5）**（[ShortcutManager.ps1](src/ShortcutManager.ps1)、[Verify-LiveWorkspace.ps1](Verify-LiveWorkspace.ps1)）：回退默认名补 `.lnk` 后缀；DWM 列改完整判空输出 `N/A`。
+
+### Tests
+- 本批新增 5 条回归（`v1.0.3 step3A`）+ 4 条回归（`v1.0.3 step3D`，覆盖防误杀、时序门控、异步释放接线与三格入口），全量 **165/165** 通过。
 ## [v1.0.2] — 2026-11-30 安全边界与 UI 收口
 
 ### Fixed — 底层（Part 1 剩余）

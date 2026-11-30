@@ -555,7 +555,7 @@ function Merge-WorkbenchConfig {
                 if ($null -eq $rt) { continue }
                 # 槽位字段原子保真复制（不在 Merge 内推导 Mode、不碰无关字段）
                 # 可主动清空的字符串字段：允许显式写回空串（用户清空 ExePath/Arguments 等必须生效）
-                $clearableFields = @('ExePath', 'WorkingDirectory', 'Arguments', 'Url', 'ProcessName', 'WindowClass', 'TitleKeywords')
+                $clearableFields = @('ExePath', 'WorkingDirectory', 'Arguments', 'Url', 'ProcessName', 'WindowClass', 'TitleKeywords', 'IsolatedProfileDir')
                 foreach ($fld in @('DisplayName', 'AppType', 'ExePath', 'WorkingDirectory', 'Arguments', 'Url', 'ProcessName', 'WindowClass', 'TitleKeywords', 'CloseOnExit', 'LaunchViaShortcut', 'AllowGhostProcessCleanup', 'IsolatedProfileDir', 'WatchTasks')) {
                     if (-not $rt.PSObject.Properties[$fld]) { continue }
                     $vv = $rt.$fld
@@ -601,7 +601,13 @@ function Merge-WorkbenchConfig {
             }
             if ([string]$tool.AppType -eq 'WebApp') {
                 $needDir = $true
-                if ($tool.PSObject.Properties['IsolatedProfileDir'] -and -not [string]::IsNullOrWhiteSpace([string]$tool.IsolatedProfileDir)) { $needDir = $false }
+                # 原始配置显式写了该字段（哪怕写成 ''）就尊重用户意图，不再回填默认目录
+                $rawIsoSet = $false
+                if ($null -ne $Raw -and $null -ne $Raw.Tools -and $Raw.Tools.PSObject.Properties[$tid]) {
+                    $rawIsoSet = ($null -ne $Raw.Tools.$tid.PSObject.Properties['IsolatedProfileDir'])
+                }
+                if ($rawIsoSet) { $needDir = $false }
+                elseif ($tool.PSObject.Properties['IsolatedProfileDir'] -and -not [string]::IsNullOrWhiteSpace([string]$tool.IsolatedProfileDir)) { $needDir = $false }
                 if ($needDir) {
                     $dirName = if ($tid -eq 'gemini') { 'edge-gemini-profile' } else { 'edge-slot-' + $tid + '-profile' }
                     $tool | Add-Member -NotePropertyName IsolatedProfileDir -NotePropertyValue (Join-Path $localAppData2 ('WorkbenchData\' + $dirName)) -Force

@@ -1295,10 +1295,12 @@ function Invoke-GhostProcessCleanup {
     }
     $targetProc = [string]$ToolConfig.ProcessName
     $targetExe = if ($ToolConfig.PSObject.Properties['ExePath']) { ([string]$ToolConfig.ExePath).Trim().ToLowerInvariant() } else { '' }
-    $procs = @(Get-Process -Name $targetProc -ErrorAction SilentlyContinue)
+    # 精确名：含通配符的进程名一律取不到（否则 'ms*' 会一次逮住一堆进程）
+    $procs = @(Get-ProcessByExactName -Name $targetProc)
     $cleaned = @()
     foreach ($p in $procs) {
         try {
+            if ([int]$p.Id -eq $PID) { continue }
             # 刚启动（默认 20s 内）的实例窗口可能还没建出来，绝不当幽灵进程清理
             if (-not (Test-ProcessOlderThan -ProcessId ([int]$p.Id) -Seconds $MinProcessAgeSeconds)) {
                 if (-not [string]::IsNullOrWhiteSpace($LogPath)) {
@@ -1311,7 +1313,8 @@ function Invoke-GhostProcessCleanup {
             if (-not [string]::IsNullOrWhiteSpace($targetExe)) {
                 $pPath = ''
                 try { $pPath = ([string]$p.Path).Trim().ToLowerInvariant() } catch { }
-                if (-not [string]::IsNullOrWhiteSpace($pPath) -and $pPath -ne $targetExe) {
+                # Fail-Closed：拿不到真实路径或路径不一致，一律不当幽灵清理
+                if ([string]::IsNullOrWhiteSpace($pPath) -or $pPath -ne $targetExe) {
                     $exeMatch = $false
                 }
             }
@@ -2276,12 +2279,15 @@ function Stop-SlotApp {
         if ($tool.PSObject.Properties['ExePath']) { $targetExe = ([string]$tool.ExePath).Trim().ToLowerInvariant() }
         if (-not [string]::IsNullOrWhiteSpace($procName)) {
             $alive = @()
-            foreach ($p in @(Get-Process -Name $procName -ErrorAction SilentlyContinue)) {
+            # 精确名 + 自身排除 + Fail-Closed：通配符一律取不到进程；配了 ExePath 就必须路径完全一致
+            foreach ($p in @(Get-ProcessByExactName -Name $procName)) {
                 if ($null -eq $p) { continue }
-                if ($p.Id -eq $PID) { continue }        # 绝不动 Agent工作台 自身
+                if ([int]$p.Id -eq $PID) { continue }
                 $pPath = ''
                 try { $pPath = ([string]$p.Path).Trim().ToLowerInvariant() } catch { }
-                if (-not [string]::IsNullOrWhiteSpace($targetExe) -and -not [string]::IsNullOrWhiteSpace($pPath) -and $pPath -ne $targetExe) { continue }
+                if (-not [string]::IsNullOrWhiteSpace($targetExe)) {
+                    if ([string]::IsNullOrWhiteSpace($pPath) -or $pPath -ne $targetExe) { continue }
+                }
                 $alive += $p
             }
             if ($alive.Count -gt 0) {
@@ -2367,6 +2373,8 @@ function Restart-SlotApp {
         [int]$SlotIndex = -1,
         [string]$ToolId = '',
         [AllowNull()] $State = $null,
+        # UI 线程解析好的目标句柄：后台只带这一个明确值，不接触共享状态
+        [IntPtr]$Hwnd = [IntPtr]::Zero,
         [int]$CloseWaitMs = 2500,
         [int]$WaitWindowTimeoutMs = 12000,
         [string]$LogPath = '',
@@ -2380,7 +2388,7 @@ function Restart-SlotApp {
     $idx = [int]$ctxInfo.SlotIndex
     $tid = [string]$ctxInfo.ToolId
 
-    $stopped = Stop-SlotApp -Config $Config -SlotIndex $idx -ToolId $tid -State $State -CloseWaitMs $CloseWaitMs -LogPath $LogPath -ActionTag 'restart'
+    $stopped = Stop-SlotApp -Config $Config -SlotIndex $idx -ToolId $tid -State $State -Hwnd $Hwnd -CloseWaitMs $CloseWaitMs -LogPath $LogPath -ActionTag 'restart'
     if ($null -eq $stopped -or -not [bool]$stopped.Ok) {
         return [PSCustomObject]@{ Ok = $false; Reason = 'stop-failed'; ToolId = $tid; SlotIndex = $idx; Stopped = $stopped; Launch = $null }
     }

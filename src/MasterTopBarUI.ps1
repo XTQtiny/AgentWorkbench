@@ -541,7 +541,7 @@ function Build-MasterTopBarContext {
         foreach ($sm in @(if ($null -ne $state.SlotMenus) { $state.SlotMenus } else { @() })) {
             if ($null -eq $sm -or $null -eq $sm.Promote) { continue }
             $smIdx = [int]$sm.Index
-            $showPromote = ($isFocus -and $smIdx -ge 1)
+            $showPromote = ($isFocusLike -and $smIdx -ge 1)
             $sm.Promote.Visibility = if ($showPromote) { [System.Windows.Visibility]::Visible } else { [System.Windows.Visibility]::Collapsed }
             # 分割线随「升为主格」一起隐藏，避免底部多出一条空白线
             if ($null -ne $sm.Separator) {
@@ -1863,6 +1863,54 @@ function Build-MasterTopBarContext {
                 } else {
                     $res = $p.EndInvoke($a) | Select-Object -First 1
                     $toolName = if ($null -ne $res -and $res.PSObject.Properties['ToolId']) { [string]$res.ToolId } else { '' }
+                    # ── 只有 Ok=true 才解绑（UI 线程统一回写），失败路径保持原状不动 ──
+                    if ($null -ne $res -and $res.PSObject.Properties['Ok'] -and [bool]$res.Ok) {
+                        $si = [int]$tagObj.SlotIdx
+                        if ($si -ge 0 -and $si -le 3) {
+                            $clearHwnd = ConvertTo-SafeWindowHandle -Value (@($st.SlotHwnds)[$si])
+                            $arrH = @($st.SlotHwnds)
+                            if ($si -lt $arrH.Count) { $arrH[$si] = [IntPtr]::Zero }
+                            $st.SlotHwnds = $arrH
+                            $arrL = @($st.LastKnownSlotHwnds)
+                            if ($si -lt $arrL.Count) { $arrL[$si] = [IntPtr]::Zero }
+                            $st.LastKnownSlotHwnds = $arrL
+                            $arrO = @($st.SlotOffline)
+                            if ($si -lt $arrO.Count) { $arrO[$si] = $true }
+                            $st.SlotOffline = $arrO
+                            if ($clearHwnd -ne [IntPtr]::Zero -and $null -ne $st.ModeHiddenHwnds) {
+                                $st.ModeHiddenHwnds = @(@($st.ModeHiddenHwnds) | Where-Object { $_ -ne $clearHwnd })
+                            }
+                            # 冷却只给「关闭」：重启正在重拉，加冷却会挡住新窗认领
+                            if ($kindNow -eq 'stop' -and $null -ne $st.SlotClaimCooldownTicks) {
+                                $arrC = @($st.SlotClaimCooldownTicks)
+                                if ($si -lt $arrC.Count) { $arrC[$si] = [DateTime]::UtcNow.AddSeconds(6).Ticks }
+                                $st.SlotClaimCooldownTicks = $arrC
+                            }
+                            # 只清「本槽位」，别把别的槽位状态一起抹掉
+                            if ($null -ne $st.ZoomedSlot -and [int]$st.ZoomedSlot -eq $si) { $st.ZoomedSlot = -1 }
+                            if ([int]$st.SelectedSlot -eq $si) { $st.SelectedSlot = -1 }
+                            if ($null -ne $st.TaskUnread -and $si -lt @($st.TaskUnread).Count) {
+                                $tu = @($st.TaskUnread); $tu[$si] = $false; $st.TaskUnread = $tu
+                            }
+                            if ($null -ne $st.TaskWatcherState) {
+                                try { [void](Clear-TaskWatcherUnread -State $st.TaskWatcherState -SlotIndex $si) } catch { }
+                                try {
+                                    $twSlot = $st.TaskWatcherState.Slots[$si]
+                                    if ($null -ne $twSlot) {
+                                        $twSlot.Phase = 'Idle'
+                                        $twSlot.ActiveStreakSec = 0.0
+                                        $twSlot.QuietStreakSec = 0.0
+                                        $twSlot.QuietStartUtc = $null
+                                        $twSlot.ActiveStartUtc = $null
+                                        $twSlot.LastActiveUtc = $null
+                                        $twSlot.BusyDurationSec = 0
+                                        $twSlot.HasUnreadDone = $false
+                                        $twSlot.CpuPercent = 0.0
+                                    }
+                                } catch { }
+                            }
+                        }
+                    }
                     if ($null -ne $res -and $res.PSObject.Properties['Ok'] -and -not [bool]$res.Ok) {
                         & $st.SetStatus "$verbNow 失败：$([string]$res.Reason)" '#F87171'
                     } elseif ($kindNow -eq 'restart') {
@@ -1879,51 +1927,11 @@ function Build-MasterTopBarContext {
                 }
             } catch {
                 & $st.SetStatus "$verbNow 失败：$($_.Exception.Message)" '#F87171'
-            } finally {
-                try { $p.Dispose() } catch { }
-                # ── 所有状态回写集中在这里（UI 线程），后台线程不碰 $st ──
-                $si = [int]$tagObj.SlotIdx
-                if ($si -ge 0 -and $si -le 3) {
-                    $clearHwnd = ConvertTo-SafeWindowHandle -Value (@($st.SlotHwnds)[$si])
-                    $arrH = @($st.SlotHwnds)
-                    if ($si -lt $arrH.Count) { $arrH[$si] = [IntPtr]::Zero }
-                    $st.SlotHwnds = $arrH
-                    $arrL = @($st.LastKnownSlotHwnds)
-                    if ($si -lt $arrL.Count) { $arrL[$si] = [IntPtr]::Zero }
-                    $st.LastKnownSlotHwnds = $arrL
-                    $arrO = @($st.SlotOffline)
-                    if ($si -lt $arrO.Count) { $arrO[$si] = $true }
-                    $st.SlotOffline = $arrO
-                    if ($clearHwnd -ne [IntPtr]::Zero -and $null -ne $st.ModeHiddenHwnds) {
-                        $st.ModeHiddenHwnds = @(@($st.ModeHiddenHwnds) | Where-Object { $_ -ne $clearHwnd })
-                    }
-                    if ($null -ne $st.SlotClaimCooldownTicks) {
-                        $arrC = @($st.SlotClaimCooldownTicks)
-                        if ($si -lt $arrC.Count) { $arrC[$si] = [DateTime]::UtcNow.AddSeconds(6).Ticks }
-                        $st.SlotClaimCooldownTicks = $arrC
-                    }
-                    if ($null -ne $st.ZoomedSlot) { $st.ZoomedSlot = -1 }
-                    $st.SelectedSlot = -1
-                    # 真实 API 是 Clear-TaskWatcherUnread（TaskWatcher.ps1），并非 Reset-SlotWatcherMonitor。
-                    # 槽位刚被关闭/重启：清绿点 + 把状态机彻底归零回 Idle，避免残留 Busy 计数误报完成。
-                    if ($null -ne $st.TaskWatcherState) {
-                        try { [void](Clear-TaskWatcherUnread -State $st.TaskWatcherState -SlotIndex $si) } catch { }
-                        try {
-                            $twSlot = $st.TaskWatcherState.Slots[$si]
-                            if ($null -ne $twSlot) {
-                                $twSlot.Phase = 'Idle'
-                                $twSlot.ActiveStreakSec = 0.0
-                                $twSlot.QuietStreakSec = 0.0
-                                $twSlot.QuietStartUtc = $null
-                                $twSlot.ActiveStartUtc = $null
-                                $twSlot.LastActiveUtc = $null
-                                $twSlot.BusyDurationSec = 0
-                                $twSlot.HasUnreadDone = $false
-                                $twSlot.CpuPercent = 0.0
-                            }
-                        } catch { }
-                    }
-                }
+                # 收尾：已完成就直接 Dispose；未完成先异步中止再甩线程池（UI 线程绝不等待）
+                try {
+                    if ($a.IsCompleted) { try { $p.Dispose() } catch { } }
+                    else { try { [void]$p.BeginStop($null, $null) } catch { }; try { [Workbench.Native.Win32Api]::DisposeOnThreadPool($p) } catch { } }
+                } catch { }
                 $busyReset = @($st.SlotActionBusy)
                 $si = [int]$tagObj.SlotIdx
                 if ($si -ge 0 -and $si -lt $busyReset.Count) { $busyReset[$si] = $false }
@@ -2079,7 +2087,9 @@ function Build-MasterTopBarContext {
             param($ms, $me)
             $me.Handled = $true
             $mi = [int]$ms.Tag
-            if ($state.Config.Mode -ne 'Focus1Plus2' -or $mi -lt 1) { return }
+            $promoteModeOk = $false
+            try { $promoteModeOk = ((Get-LayoutModeCanonical -Mode ([string]$state.Config.Mode)) -in @('Focus1Plus2', 'Triple1Plus2')) } catch { $promoteModeOk = ($state.Config.Mode -eq 'Focus1Plus2') }
+            if (-not $promoteModeOk -or $mi -lt 1) { return }
             $state.SelectedSlot = -1
             $state.ZoomedSlot = -1
             if ($mi -eq 3 -and $state.ModeHiddenHwnds.Count -gt 0) {
@@ -2120,7 +2130,9 @@ function Build-MasterTopBarContext {
                 & $launchSingleSlotAsync $i
                 return
             }
-            if ($state.Config.Mode -ne 'Focus1Plus2' -or $state.ZoomedSlot -ge 0) {
+            $clickSwapOk = $false
+            try { $clickSwapOk = ((Get-LayoutModeCanonical -Mode ([string]$state.Config.Mode)) -in @('Focus1Plus2', 'Triple1Plus2')) } catch { $clickSwapOk = ($state.Config.Mode -eq 'Focus1Plus2') }
+            if (-not $clickSwapOk -or $state.ZoomedSlot -ge 0) {
                 $state.SelectedSlot = -1
                 & $focusSlotByIndex $i
                 return
@@ -3380,7 +3392,7 @@ function Build-MasterTopBarContext {
         foreach ($psField in @('ScaleRepairPs', 'SlotActionPs')) {
             try {
                 $psObj = $st[$psField]
-                if ($null -ne $psObj) { try { [void]$psObj.BeginStop($null, $null) } catch { }; try { $psObj.Dispose() } catch { } }
+                if ($null -ne $psObj) { try { [void]$psObj.BeginStop($null, $null) } catch { }; try { [Workbench.Native.Win32Api]::DisposeOnThreadPool($psObj) } catch { } }
             } catch { }
         }
         # 在途 webhook 后台任务同样收口
@@ -3389,7 +3401,7 @@ function Build-MasterTopBarContext {
                 foreach ($job in @($st.TaskWatcherState.PendingWebhook)) {
                     if ($null -eq $job) { continue }
                     try { [void]$job.PowerShell.BeginStop($null, $null) } catch { }
-                    try { $job.PowerShell.Dispose() } catch { }
+                    try { [Workbench.Native.Win32Api]::DisposeOnThreadPool($job.PowerShell) } catch { }
                 }
                 $st.TaskWatcherState.PendingWebhook = @()
             }
@@ -3501,7 +3513,9 @@ function Build-MasterTopBarContext {
         param([IntPtr]$movedHwnd)
         if ($null -eq $moveHookState -or $moveHookState.IsExiting -or $moveHookState.GroupMinimized -or $moveHookState.IsLaunchingSlot) { return }
         $cfgNow = $moveHookState.Config
-        if ($cfgNow.Mode -ne 'Focus1Plus2' -or $moveHookState.ZoomedSlot -ge 0) {
+        $dragSwapOk = $false
+        try { $dragSwapOk = ((Get-LayoutModeCanonical -Mode ([string]$cfgNow.Mode)) -in @('Focus1Plus2', 'Triple1Plus2')) } catch { $dragSwapOk = ($cfgNow.Mode -eq 'Focus1Plus2') }
+        if (-not $dragSwapOk -or $moveHookState.ZoomedSlot -ge 0) {
             $sHwnds = @(if ($null -ne $moveHookState.SlotHwnds) { $moveHookState.SlotHwnds })
             $srcSlot = -1
             for ($si = 0; $si -lt $sHwnds.Count; $si++) {

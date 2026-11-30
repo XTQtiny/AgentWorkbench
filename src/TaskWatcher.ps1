@@ -908,7 +908,8 @@ function Receive-TaskWatcherWebhook {
             # Stop() 会同步等待流水线结束，卡死的 HTTP 调用会把整条巡检线程拖住；
             # BeginStop 只是投递中止请求，立即返回。
             try { [void]$job.PowerShell.BeginStop($null, $null) } catch { }
-            try { $job.PowerShell.Dispose() } catch { }
+            # Dispose 可能同步等待流水线收尾：甩到线程池，绝不拖住巡检线程
+            try { [Workbench.Native.Win32Api]::DisposeOnThreadPool($job.PowerShell) } catch { }
             if ($null -ne $OnLog) { & $OnLog ("[TaskWatcher] webhook {0} -> FAIL hard-timeout" -f [string]$job.Provider) }
         } else {
             $still += $job

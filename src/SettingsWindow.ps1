@@ -1012,8 +1012,14 @@ function New-SettingsWindowContext {
         if ($null -ne $ctx.WebhookTestJob) {
             try {
                 $jb = $ctx.WebhookTestJob
-                try { if ([bool]$jb.Handle.IsCompleted) { [void]$jb.PowerShell.EndInvoke($jb.Handle) } } catch { }
-                try { $jb.PowerShell.Dispose() } catch { }
+                # 已完成：拿回结果后同步释放；未完成：先异步中止再甩线程池，关窗路径绝不等待
+                if ([bool]$jb.Handle.IsCompleted) {
+                    try { [void]$jb.PowerShell.EndInvoke($jb.Handle) } catch { }
+                    try { $jb.PowerShell.Dispose() } catch { }
+                } else {
+                    try { [void]$jb.PowerShell.BeginStop($null, $null) } catch { }
+                    try { [Workbench.Native.Win32Api]::DisposeOnThreadPool($jb.PowerShell) } catch { }
+                }
             } catch { }
             $ctx.WebhookTestJob = $null
         }
@@ -2642,7 +2648,7 @@ function New-SettingsWindowContext {
         param($s, $e)
         # 防连点泄漏：旧任务没结束就再点一次，先异步中止并回收，绝不并存两个后台实例
         if ($null -ne $ctx.WebhookTestJob) {
-            try { $oldJob = $ctx.WebhookTestJob; $ctx.WebhookTestJob = $null; [void]$oldJob.PowerShell.BeginStop($null, $null); $oldJob.PowerShell.Dispose() } catch { }
+            try { $oldJob = $ctx.WebhookTestJob; $ctx.WebhookTestJob = $null; [void]$oldJob.PowerShell.BeginStop($null, $null); [Workbench.Native.Win32Api]::DisposeOnThreadPool($oldJob.PowerShell) } catch { }
         }
         try {
             $appName = Get-WorkbenchDisplayName -Config $ctx.Config
@@ -2682,7 +2688,7 @@ function New-SettingsWindowContext {
                         # 改为异步中止 + 释放，并把状态标成超时。
                         $ts.Stop()
                         try { [void]$jb.PowerShell.BeginStop($null, $null) } catch { }
-                        try { $jb.PowerShell.Dispose() } catch { }
+                        try { [Workbench.Native.Win32Api]::DisposeOnThreadPool($jb.PowerShell) } catch { }
                         $c.WebhookTestJob = $null
                         if ($null -ne $c.WebhookTestStatus) {
                             $c.WebhookTestStatus.Text = '发送超时'
