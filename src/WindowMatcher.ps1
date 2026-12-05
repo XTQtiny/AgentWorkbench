@@ -131,7 +131,8 @@ function Test-GeminiIsolatedWindow {
 function Select-GeminiAppWindow {
     param(
         [AllowEmptyCollection()]
-        [array]$Windows = @()
+        [array]$Windows = @(),
+        [IntPtr]$PreferredHwnd = [IntPtr]::Zero
     )
 
     $candidates = @()
@@ -185,10 +186,24 @@ function Select-GeminiAppWindow {
     }
 
     if ($candidates.Count -eq 0) { return $null }
+    if ($PreferredHwnd -ne [IntPtr]::Zero) {
+        foreach ($c in $candidates) {
+            if ($null -ne $c -and $c.PSObject.Properties['Hwnd'] -and $null -ne $c.Hwnd) {
+                try {
+                    if ([IntPtr]$c.Hwnd -eq $PreferredHwnd) { return $c }
+                } catch { }
+            }
+        }
+    }
     return ($candidates | Sort-Object {
         $score = 0
+        $isIso = Test-GeminiIsolatedWindow -Win $_
         $t = ([string]$_.Title -replace '[\u200B-\u200F\uFEFF]', '').Trim()
-        if ($t -eq 'Google Gemini' -or $t -eq 'Gemini') { $score += 10000000 }
+        if ($isIso) {
+            if ($t -ne 'Google Gemini' -and $t -ne 'Gemini') { $score += 10000000 }
+        } else {
+            if ($t -eq 'Google Gemini' -or $t -eq 'Gemini') { $score += 10000000 }
+        }
         $score += [Math]::Min(5000000, (Get-WindowArea -Win $_))
         $score
     } -Descending | Select-Object -First 1)
@@ -199,7 +214,8 @@ function Select-ToolWindow {
         [Parameter(Mandatory = $true)] [string]$ToolId,
         [Parameter(Mandatory = $true)] $ToolConfig,
         [AllowEmptyCollection()]
-        [array]$Windows = @()
+        [array]$Windows = @(),
+        [IntPtr]$PreferredHwnd = [IntPtr]::Zero
     )
 
     # WebApp 槽位（独立隔离 Edge）：候选窗口的命令行必须包含该槽位专属 --user-data-dir，
@@ -213,7 +229,7 @@ function Select-ToolWindow {
     $hasClassCfg = ($ToolConfig.PSObject.Properties['WindowClass'] -and -not [string]::IsNullOrWhiteSpace([string]$ToolConfig.WindowClass))
     $hasKwCfg = ($ToolConfig.PSObject.Properties['TitleKeywords'] -and -not [string]::IsNullOrWhiteSpace([string]$ToolConfig.TitleKeywords))
     if ($ToolId -eq 'gemini' -and $isWebSlot -and -not $hasClassCfg -and -not $hasKwCfg -and $toolUrl -match '(?i)gemini\.google\.com') {
-        return Select-GeminiAppWindow -Windows $Windows
+        return Select-GeminiAppWindow -Windows $Windows -PreferredHwnd $PreferredHwnd
     }
 
     # 用户显式配置的窗口类名 / 标题关键词（非空时生效）
@@ -301,6 +317,15 @@ function Select-ToolWindow {
     }
 
     if ($matchedList.Count -eq 0) { return $null }
+    if ($PreferredHwnd -ne [IntPtr]::Zero) {
+        foreach ($m in $matchedList) {
+            if ($null -ne $m -and $m.PSObject.Properties['Hwnd'] -and $null -ne $m.Hwnd) {
+                try {
+                    if ([IntPtr]$m.Hwnd -eq $PreferredHwnd) { return $m }
+                } catch { }
+            }
+        }
+    }
     return ($matchedList | Sort-Object {
         $score = [Math]::Min(5000000, (Get-WindowArea -Win $_))
         if ([string]$_.ClassName -like 'Chrome_WidgetWin*') { $score += 2000000 }
@@ -419,6 +444,59 @@ function Test-SlotIsolatedWindow {
     if ([string]::IsNullOrWhiteSpace($dir)) { $dir = Get-SlotIsolatedProfileDir -Config $null -ToolId $(if ($ToolId) { $ToolId } else { 'gemini' }) }
     if ([string]::IsNullOrWhiteSpace($dir)) { return $false }
     return (Test-CommandLineUsesProfileDir -CommandLine $cmd -ProfileMarker $dir)
+}
+
+function Get-OrphanIsolatedWebAppWindows {
+    <#
+      筛选开启专属 IsolatedProfileDir 的 WebApp 槽位在同一隔离目录下遗留的冗余可见副窗，
+      跳过主选窗、已最小化/不可见窗口、小尺寸弹窗以及认证/DevTools 辅助窗口。
+    #>
+    param(
+        [Parameter(Mandatory = $true)] [string]$ToolId,
+        [Parameter(Mandatory = $true)] $ToolConfig,
+        [AllowEmptyCollection()]
+        [array]$Windows = @(),
+        [IntPtr]$PrimaryHwnd = [IntPtr]::Zero
+    )
+    if ($null -eq $ToolConfig -or $PrimaryHwnd -eq [IntPtr]::Zero) { return @() }
+    if (-not (Test-SlotIsWebApp -Tool $ToolConfig -ToolId $ToolId)) { return @() }
+    $isoDir = ''
+    if ($ToolConfig.PSObject.Properties['IsolatedProfileDir']) { $isoDir = ([string]$ToolConfig.IsolatedProfileDir).Trim() }
+    if ([string]::IsNullOrWhiteSpace($isoDir)) { return @() }
+
+    $orphans = @()
+    foreach ($w in @($Windows)) {
+        if ($null -eq $w) { continue }
+        $h = [IntPtr]::Zero
+        if ($w.PSObject.Properties['Hwnd'] -and $null -ne $w.Hwnd) {
+            try { $h = [IntPtr]$w.Hwnd } catch { $h = [IntPtr]::Zero }
+        }
+        if ($h -eq [IntPtr]::Zero -or $h -eq $PrimaryHwnd) { continue }
+        if (Test-IsConsoleClassWindow -Win $w) { continue }
+        if (-not (Test-SlotIsolatedWindow -Tool $ToolConfig -Window $w -ToolId $ToolId)) { continue }
+        if ($w.PSObject.Properties['IsMinimized'] -and [bool]$w.IsMinimized) { continue }
+        if ($w.PSObject.Properties['IsVisible'] -and -not [bool]$w.IsVisible) { continue }
+
+        $r = if ($w.PSObject.Properties['DwmFrameRect'] -and $null -ne $w.DwmFrameRect) {
+            $w.DwmFrameRect
+        } elseif ($w.PSObject.Properties['WindowRect'] -and $null -ne $w.WindowRect) {
+            $w.WindowRect
+        } else {
+            $null
+        }
+        if ($null -ne $r) {
+            $ww = [int]$r.Right - [int]$r.Left
+            $wh = [int]$r.Bottom - [int]$r.Top
+            if ($ww -lt 400 -or $wh -lt 300) { continue }
+        }
+
+        $rawTitle = if ($w.PSObject.Properties['Title']) { [string]$w.Title } else { '' }
+        $title = ($rawTitle -replace '[\u200B-\u200F\uFEFF]', '').Trim()
+        if ($title -match '(?i)(accounts\.google|Sign in|登录|DevTools|开发人员工具)') { continue }
+
+        $orphans += $w
+    }
+    return @($orphans)
 }
 
 function Get-CapturableWindows {

@@ -4,6 +4,15 @@ All notable changes to **AgentWorkbench** are documented in this file following 
 
 ## [Unreleased]
 
+## [v1.0.4] — 2026-12-05 隔离 WebApp 句柄黏性与孤儿副窗治理
+
+### Fixed
+- **隔离 WebApp 句柄黏性与评分修正**（[WindowMatcher.ps1](src/WindowMatcher.ps1)、[WindowController.ps1](src/WindowController.ps1)、[MasterTopBarUI.ps1](src/MasterTopBarUI.ps1)）：为 `Select-ToolWindow` / `Select-GeminiAppWindow` 增加 `PreferredHwnd` 句柄黏性保活，并通过 `LastKnownToolHwnds` 按 `ToolId -> Hwnd` 透传给 `Invoke-WorkbenchAlign`；取消隔离模式（如 `edge-gemini-profile`）下空白主页标题 `Google Gemini` 的压倒加分，无保活句柄时优先选择具体对话标题且面积更大的有效窗口，修复换位/升主格时抢选空白窗问题。
+- **孤儿副窗最小化治理**（[WindowMatcher.ps1](src/WindowMatcher.ps1)、[WindowController.ps1](src/WindowController.ps1)）：新增纯函数 `Get-OrphanIsolatedWebAppWindows`，在主选窗口归位后自动调用 `Hide-WindowsVerified` 最小化同隔离 profile 下的冗余可见副窗并输出 `[OrphanWebApp]` 日志；内置小尺寸弹窗保护（`Width < 400` 或 `Height < 300`）与登录/DevTools 标题过滤，杜绝副窗残留遮挡其他槽位且绝不误伤日常浏览器或其他槽位。
+
+### Tests
+- 新增 4 条隔离 WebApp 句柄黏性与孤儿副窗治理纯函数单测，全量 **169/169** 通过。
+
 ## [v1.0.3] — 2026-11-30 异步释放与单槽时序热修
 
 ### Fixed

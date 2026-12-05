@@ -144,6 +144,7 @@ function Build-MasterTopBarContext {
         ModeHiddenHwnds     = @()
         SlotHwnds           = @([IntPtr]::Zero, [IntPtr]::Zero, [IntPtr]::Zero, [IntPtr]::Zero)
         LastKnownSlotHwnds  = @([IntPtr]::Zero, [IntPtr]::Zero, [IntPtr]::Zero, [IntPtr]::Zero)
+        LastKnownToolHwnds  = @{}
         SlotOffline         = @($false, $false, $false, $false)
         SlotClaimCooldownTicks = @([long]0, [long]0, [long]0, [long]0)
         ScaleRepairAttempted   = @{}
@@ -749,6 +750,10 @@ function Build-MasterTopBarContext {
             $above = if ($null -ne $present) { [bool]$present.AboveBackdrop } else { $false }
             $lkArr = @(if ($null -ne $state.LastKnownSlotHwnds) { $state.LastKnownSlotHwnds } else { @() })
             if ($idx -lt $lkArr.Count) { $state.LastKnownSlotHwnds[$idx] = $vh }
+            $tidLk = [string]$vc.ToolId
+            if ($null -ne $state.LastKnownToolHwnds -and -not [string]::IsNullOrWhiteSpace($tidLk)) {
+                $state.LastKnownToolHwnds[$tidLk] = $vh
+            }
             & $writeWorkbenchLog ("[StartupSettle] visible slot={0} tool={1} restored={2} aboveBackdrop={3}" -f $idx, [string]$vc.ToolId, $restored, $above)
             try {
                 $tidClaim = [string]$vc.ToolId
@@ -1009,7 +1014,16 @@ function Build-MasterTopBarContext {
         try {
             $state.ZoomedSlot = -1
             $wa = if ($null -ne $CustomWorkArea) { $CustomWorkArea } else { ([Workbench.Native.Win32Api]::GetPrimaryMonitorMetrics()).WorkArea }
-            $res = Invoke-WorkbenchAlign -Config $state.Config -LaunchMissing:$LaunchMissing -TopBarHeight $state.BarHeightPx -CustomWindows $CustomWindows -CustomWorkArea $wa
+            $preferredToolMap = @{}
+            if ($null -ne $state.LastKnownToolHwnds) {
+                foreach ($tk in @($state.LastKnownToolHwnds.Keys)) {
+                    $th = ConvertTo-SafeWindowHandle -Value $state.LastKnownToolHwnds[$tk]
+                    if ($th -eq [IntPtr]::Zero) { continue }
+                    if ($null -eq $CustomWindows -and -not [Workbench.Native.Win32Api]::IsWindow($th)) { continue }
+                    $preferredToolMap[[string]$tk] = $th
+                }
+            }
+            $res = Invoke-WorkbenchAlign -Config $state.Config -LaunchMissing:$LaunchMissing -TopBarHeight $state.BarHeightPx -CustomWindows $CustomWindows -CustomWorkArea $wa -PreferredToolHwnds $preferredToolMap -Log $writeWorkbenchLog
             $state.HasAlignedOnce = $true
             # 启动护航期：首次归位后 12s 内把巡检提速到 600ms（迟到窗口立即认领/隐藏），到期自动回 2500ms
             if (-not [bool]$state.StartupSettleArmed) {
@@ -1040,6 +1054,9 @@ function Build-MasterTopBarContext {
                 }
                 if ($sh -ne [IntPtr]::Zero) {
                     $state.LastKnownSlotHwnds[$si] = $sh
+                    if ($null -ne $state.LastKnownToolHwnds -and $null -ne $slotObj -and -not [string]::IsNullOrWhiteSpace([string]$slotObj.ToolId)) {
+                        $state.LastKnownToolHwnds[[string]$slotObj.ToolId] = $sh
+                    }
                 }
                 $state.SlotHwnds[$si] = if ($slotPresent) { $sh } else { [IntPtr]::Zero }
                 $state.SlotOffline[$si] = ($null -eq $slotObj -or $slotObj.Status -eq 'MissingWindow' -or -not $slotPresent)

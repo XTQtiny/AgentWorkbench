@@ -8336,11 +8336,11 @@ Describe 'v1.0.2 final (监控重置签名对齐 / 文档条数一致)' {
     It 'reports the real regression count in README and CHANGELOG' {
         $rootDir = Split-Path -Parent $srcDir
         $readme = [System.IO.File]::ReadAllText((Join-Path $rootDir 'README.md'), [System.Text.Encoding]::UTF8)
-        $readme.Contains('165 条') | Should Be $true
+        $readme.Contains('169 条') | Should Be $true
         $readme.Contains('154 条') | Should Be $false
         $readme.Contains('144 条') | Should Be $false
         $log = [System.IO.File]::ReadAllText((Join-Path $rootDir 'CHANGELOG.md'), [System.Text.Encoding]::UTF8)
-        $log.Contains('165/165') | Should Be $true
+        $log.Contains('169/169') | Should Be $true
         $log.Contains('154/154') | Should Be $false
     }
 }
@@ -8497,5 +8497,172 @@ Describe 'v1.0.3 step3D (防误杀 / 时序门控 / 异步释放接线 / 三格�
             $blk = $ui.Substring($i, 240)
             $blk.Contains("('Focus1Plus2', 'Triple1Plus2')") | Should Be $true
         }
+    }
+}
+
+Describe 'Isolated WebApp Window Stickiness and Orphan Mitigation' {
+    It 'prefers active conversation window over blank home window within isolated edge-gemini-profile when no PreferredHwnd is given' {
+        . (Join-Path $srcDir 'ConfigManager.ps1')
+        . (Join-Path $srcDir 'LayoutEngine.ps1')
+        . (Join-Path $srcDir 'WindowMatcher.ps1')
+
+        $local = [Environment]::GetFolderPath('LocalApplicationData')
+        $gemDir = Join-Path $local 'WorkbenchData\edge-gemini-profile'
+        $edgeExe = 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe'
+        $gemCmd = '"' + $edgeExe + '" --app="https://gemini.google.com" --user-data-dir="' + $gemDir + '" --no-first-run --new-window'
+
+        $cfg = New-DefaultWorkbenchConfig
+        $cfg.Tools.gemini.IsolatedProfileDir = $gemDir
+
+        $blankLarge = [PSCustomObject]@{
+            Hwnd = [IntPtr]1101; ProcessName = 'msedge'; Title = 'Google Gemini'; ClassName = 'Chrome_WidgetWin_1'
+            ExePath = $edgeExe; CommandLine = $gemCmd; IsMinimized = $false
+            WindowRect = [PSCustomObject]@{ Left = 0; Top = 40; Right = 1400; Bottom = 1200 }
+            DwmFrameRect = [PSCustomObject]@{ Left = 0; Top = 40; Right = 1400; Bottom = 1200 }
+        }
+        $chatSmaller = [PSCustomObject]@{
+            Hwnd = [IntPtr]1102; ProcessName = 'msedge'; Title = 'QQ群关键信息提取插件搜索指令 - Google Gemini'; ClassName = 'Chrome_WidgetWin_1'
+            ExePath = $edgeExe; CommandLine = $gemCmd; IsMinimized = $false
+            WindowRect = [PSCustomObject]@{ Left = 1280; Top = 52; Right = 2554; Bottom = 819 }
+            DwmFrameRect = [PSCustomObject]@{ Left = 1280; Top = 52; Right = 2554; Bottom = 819 }
+        }
+
+        (Select-GeminiAppWindow -Windows @($blankLarge, $chatSmaller)).Hwnd | Should Be ([IntPtr]1102)
+        (Select-ToolWindow -ToolId 'gemini' -ToolConfig $cfg.Tools.gemini -Windows @($blankLarge, $chatSmaller)).Hwnd | Should Be ([IntPtr]1102)
+
+        $chatBigger = [PSCustomObject]@{
+            Hwnd = [IntPtr]1103; ProcessName = 'msedge'; Title = '主对话 - Google Gemini'; ClassName = 'Chrome_WidgetWin_1'
+            ExePath = $edgeExe; CommandLine = $gemCmd; IsMinimized = $false
+            WindowRect = [PSCustomObject]@{ Left = 6; Top = 52; Right = 1276; Bottom = 1594 }
+            DwmFrameRect = [PSCustomObject]@{ Left = 6; Top = 52; Right = 1276; Bottom = 1594 }
+        }
+        (Select-GeminiAppWindow -Windows @($blankLarge, $chatSmaller, $chatBigger)).Hwnd | Should Be ([IntPtr]1103)
+        (Select-ToolWindow -ToolId 'gemini' -ToolConfig $cfg.Tools.gemini -Windows @($blankLarge, $chatSmaller, $chatBigger)).Hwnd | Should Be ([IntPtr]1103)
+    }
+
+    It 'keeps PreferredHwnd sticky across Select-GeminiAppWindow and Select-ToolWindow when valid and falls back when absent' {
+        . (Join-Path $srcDir 'ConfigManager.ps1')
+        . (Join-Path $srcDir 'LayoutEngine.ps1')
+        . (Join-Path $srcDir 'WindowMatcher.ps1')
+
+        $local = [Environment]::GetFolderPath('LocalApplicationData')
+        $gemDir = Join-Path $local 'WorkbenchData\edge-gemini-profile'
+        $edgeExe = 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe'
+        $gemCmd = '"' + $edgeExe + '" --app="https://gemini.google.com" --user-data-dir="' + $gemDir + '"'
+
+        $cfg = New-DefaultWorkbenchConfig
+        $cfg.Tools.gemini.IsolatedProfileDir = $gemDir
+
+        $blankWin = [PSCustomObject]@{
+            Hwnd = [IntPtr]1111; ProcessName = 'msedge'; Title = 'Google Gemini'; ClassName = 'Chrome_WidgetWin_1'
+            ExePath = $edgeExe; CommandLine = $gemCmd
+            WindowRect = [PSCustomObject]@{ Left = 6; Top = 52; Right = 1276; Bottom = 1594 }
+            DwmFrameRect = [PSCustomObject]@{ Left = 6; Top = 52; Right = 1276; Bottom = 1594 }
+        }
+        $chatWin = [PSCustomObject]@{
+            Hwnd = [IntPtr]1112; ProcessName = 'msedge'; Title = '工作台维护 - Google Gemini'; ClassName = 'Chrome_WidgetWin_1'
+            ExePath = $edgeExe; CommandLine = $gemCmd
+            WindowRect = [PSCustomObject]@{ Left = 1284; Top = 52; Right = 2554; Bottom = 819 }
+            DwmFrameRect = [PSCustomObject]@{ Left = 1284; Top = 52; Right = 2554; Bottom = 819 }
+        }
+
+        # PreferredHwnd 仍在候选中：稳定保活（不因标题变化或换位发生切窗抖动）
+        (Select-GeminiAppWindow -Windows @($blankWin, $chatWin) -PreferredHwnd ([IntPtr]1111)).Hwnd | Should Be ([IntPtr]1111)
+        (Select-ToolWindow -ToolId 'gemini' -ToolConfig $cfg.Tools.gemini -Windows @($blankWin, $chatWin) -PreferredHwnd ([IntPtr]1111)).Hwnd | Should Be ([IntPtr]1111)
+
+        # PreferredHwnd 已关闭/不在候选中：安全回落到评分最高窗
+        (Select-GeminiAppWindow -Windows @($blankWin, $chatWin) -PreferredHwnd ([IntPtr]9999)).Hwnd | Should Be ([IntPtr]1112)
+        (Select-ToolWindow -ToolId 'gemini' -ToolConfig $cfg.Tools.gemini -Windows @($blankWin, $chatWin) -PreferredHwnd ([IntPtr]9999)).Hwnd | Should Be ([IntPtr]1112)
+
+        # 通用工具（Desktop）也支持 PreferredHwnd 保活与回落
+        $dshSmall = [PSCustomObject]@{
+            Hwnd = [IntPtr]1201; ProcessName = 'DeepSeek Harness'; Title = 'DSH-1'; ClassName = 'Chrome_WidgetWin_1'
+            WindowRect = [PSCustomObject]@{ Left = 0; Top = 0; Right = 800; Bottom = 600 }
+            DwmFrameRect = [PSCustomObject]@{ Left = 0; Top = 0; Right = 800; Bottom = 600 }
+        }
+        $dshLarge = [PSCustomObject]@{
+            Hwnd = [IntPtr]1202; ProcessName = 'DeepSeek Harness'; Title = 'DSH-2'; ClassName = 'Chrome_WidgetWin_1'
+            WindowRect = [PSCustomObject]@{ Left = 0; Top = 0; Right = 1400; Bottom = 900 }
+            DwmFrameRect = [PSCustomObject]@{ Left = 0; Top = 0; Right = 1400; Bottom = 900 }
+        }
+        (Select-ToolWindow -ToolId 'dsh' -ToolConfig $cfg.Tools.dsh -Windows @($dshSmall, $dshLarge) -PreferredHwnd ([IntPtr]1201)).Hwnd | Should Be ([IntPtr]1201)
+        (Select-ToolWindow -ToolId 'dsh' -ToolConfig $cfg.Tools.dsh -Windows @($dshSmall, $dshLarge) -PreferredHwnd ([IntPtr]9999)).Hwnd | Should Be ([IntPtr]1202)
+    }
+
+    It 'still rejects non-isolated daily Edge tabs matching chat title pattern even with PreferredHwnd' {
+        . (Join-Path $srcDir 'ConfigManager.ps1')
+        . (Join-Path $srcDir 'LayoutEngine.ps1')
+        . (Join-Path $srcDir 'WindowMatcher.ps1')
+
+        $cfg = New-DefaultWorkbenchConfig
+        $edgeExe = 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe'
+        $dailyCmd = '"' + $edgeExe + '" --profile-directory=Default'
+
+        $dailyChatTab = [PSCustomObject]@{
+            Hwnd = [IntPtr]1301; ProcessName = 'msedge'; Title = 'QQ群关键信息提取插件搜索指令 - Google Gemini'
+            ClassName = 'Chrome_WidgetWin_1'; ExePath = $edgeExe; CommandLine = $dailyCmd; HasBrowserTabBar = $false
+            WindowRect = [PSCustomObject]@{ Left = 0; Top = 0; Right = 1280; Bottom = 900 }
+            DwmFrameRect = [PSCustomObject]@{ Left = 0; Top = 0; Right = 1280; Bottom = 900 }
+        }
+        $dailyMultiTab = [PSCustomObject]@{
+            Hwnd = [IntPtr]1302; ProcessName = 'msedge'; Title = 'Google Gemini 和另外 3 个页面 - 个人 - Microsoft Edge'
+            ClassName = 'Chrome_WidgetWin_1'; ExePath = $edgeExe; CommandLine = $dailyCmd; HasBrowserTabBar = $true
+            WindowRect = [PSCustomObject]@{ Left = 0; Top = 0; Right = 1280; Bottom = 900 }
+            DwmFrameRect = [PSCustomObject]@{ Left = 0; Top = 0; Right = 1280; Bottom = 900 }
+        }
+
+        (Select-GeminiAppWindow -Windows @($dailyChatTab, $dailyMultiTab)) | Should BeNullOrEmpty
+        (Select-GeminiAppWindow -Windows @($dailyChatTab, $dailyMultiTab) -PreferredHwnd ([IntPtr]1301)) | Should BeNullOrEmpty
+        (Select-ToolWindow -ToolId 'gemini' -ToolConfig $cfg.Tools.gemini -Windows @($dailyChatTab, $dailyMultiTab) -PreferredHwnd ([IntPtr]1301)) | Should BeNullOrEmpty
+    }
+
+    It 'identifies only non-primary visible non-popup isolated orphan windows via Get-OrphanIsolatedWebAppWindows' {
+        . (Join-Path $srcDir 'ConfigManager.ps1')
+        . (Join-Path $srcDir 'LayoutEngine.ps1')
+        . (Join-Path $srcDir 'WindowMatcher.ps1')
+
+        $local = [Environment]::GetFolderPath('LocalApplicationData')
+        $gemDir = Join-Path $local 'WorkbenchData\edge-gemini-profile'
+        $wbDir = Join-Path $local 'WorkbenchData\edge-slot-workbuddy-profile'
+        $edgeExe = 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe'
+
+        $gemCmd = '"' + $edgeExe + '" --app="https://gemini.google.com" --user-data-dir="' + $gemDir + '"'
+        $wbCmd = '"' + $edgeExe + '" --app="https://example.com" --user-data-dir="' + $wbDir + '"'
+        $dailyCmd = '"' + $edgeExe + '" --profile-directory=Default'
+
+        $cfg = New-DefaultWorkbenchConfig
+        $cfg.Tools.gemini.IsolatedProfileDir = $gemDir
+
+        $mkRect = {
+            param([int]$w, [int]$h)
+            [PSCustomObject]@{ Left = 0; Top = 40; Right = $w; Bottom = (40 + $h) }
+        }
+
+        $wins = @(
+            [PSCustomObject]@{ Hwnd = [IntPtr]2001; ProcessName = 'msedge'; ClassName = 'Chrome_WidgetWin_1'; Title = '主对话 - Google Gemini'; CommandLine = $gemCmd; IsMinimized = $false; IsVisible = $true; DwmFrameRect = (& $mkRect 1270 1542) },
+            [PSCustomObject]@{ Hwnd = [IntPtr]2002; ProcessName = 'msedge'; ClassName = 'Chrome_WidgetWin_1'; Title = '旧对话 - Google Gemini'; CommandLine = $gemCmd; IsMinimized = $false; IsVisible = $true; DwmFrameRect = (& $mkRect 1270 767) },
+            [PSCustomObject]@{ Hwnd = [IntPtr]2003; ProcessName = 'msedge'; ClassName = 'Chrome_WidgetWin_1'; Title = 'Google Gemini'; CommandLine = $gemCmd; IsMinimized = $false; IsVisible = $true; DwmFrameRect = (& $mkRect 1270 767) },
+            [PSCustomObject]@{ Hwnd = [IntPtr]2004; ProcessName = 'msedge'; ClassName = 'Chrome_WidgetWin_1'; Title = '已最小化副窗 - Google Gemini'; CommandLine = $gemCmd; IsMinimized = $true; IsVisible = $true; DwmFrameRect = (& $mkRect 1270 767) },
+            [PSCustomObject]@{ Hwnd = [IntPtr]2005; ProcessName = 'msedge'; ClassName = 'Chrome_WidgetWin_1'; Title = '不可见副窗 - Google Gemini'; CommandLine = $gemCmd; IsMinimized = $false; IsVisible = $false; DwmFrameRect = (& $mkRect 1270 767) },
+            [PSCustomObject]@{ Hwnd = [IntPtr]2006; ProcessName = 'msedge'; ClassName = 'Chrome_WidgetWin_1'; Title = '窄弹窗'; CommandLine = $gemCmd; IsMinimized = $false; IsVisible = $true; DwmFrameRect = (& $mkRect 350 450) },
+            [PSCustomObject]@{ Hwnd = [IntPtr]2007; ProcessName = 'msedge'; ClassName = 'Chrome_WidgetWin_1'; Title = '矮弹窗'; CommandLine = $gemCmd; IsMinimized = $false; IsVisible = $true; DwmFrameRect = (& $mkRect 500 280) },
+            [PSCustomObject]@{ Hwnd = [IntPtr]2008; ProcessName = 'msedge'; ClassName = 'Chrome_WidgetWin_1'; Title = 'accounts.google.com - Google'; CommandLine = $gemCmd; IsMinimized = $false; IsVisible = $true; DwmFrameRect = (& $mkRect 600 700) },
+            [PSCustomObject]@{ Hwnd = [IntPtr]2009; ProcessName = 'msedge'; ClassName = 'Chrome_WidgetWin_1'; Title = 'Sign in - Google Accounts'; CommandLine = $gemCmd; IsMinimized = $false; IsVisible = $true; DwmFrameRect = (& $mkRect 600 700) },
+            [PSCustomObject]@{ Hwnd = [IntPtr]2010; ProcessName = 'msedge'; ClassName = 'Chrome_WidgetWin_1'; Title = '登录 - Google 账号'; CommandLine = $gemCmd; IsMinimized = $false; IsVisible = $true; DwmFrameRect = (& $mkRect 600 700) },
+            [PSCustomObject]@{ Hwnd = [IntPtr]2011; ProcessName = 'msedge'; ClassName = 'Chrome_WidgetWin_1'; Title = 'DevTools - gemini.google.com/'; CommandLine = $gemCmd; IsMinimized = $false; IsVisible = $true; DwmFrameRect = (& $mkRect 900 700) },
+            [PSCustomObject]@{ Hwnd = [IntPtr]2012; ProcessName = 'msedge'; ClassName = 'Chrome_WidgetWin_1'; Title = '开发人员工具 - gemini.google.com/'; CommandLine = $gemCmd; IsMinimized = $false; IsVisible = $true; DwmFrameRect = (& $mkRect 900 700) },
+            [PSCustomObject]@{ Hwnd = [IntPtr]2013; ProcessName = 'msedge'; ClassName = 'Chrome_WidgetWin_1'; Title = '日常浏览 - Microsoft Edge'; CommandLine = $dailyCmd; IsMinimized = $false; IsVisible = $true; DwmFrameRect = (& $mkRect 1270 767) },
+            [PSCustomObject]@{ Hwnd = [IntPtr]2014; ProcessName = 'msedge'; ClassName = 'Chrome_WidgetWin_1'; Title = 'Example Domain'; CommandLine = $wbCmd; IsMinimized = $false; IsVisible = $true; DwmFrameRect = (& $mkRect 1270 767) }
+        )
+
+        $orphans = @(Get-OrphanIsolatedWebAppWindows -ToolId 'gemini' -ToolConfig $cfg.Tools.gemini -Windows $wins -PrimaryHwnd ([IntPtr]2001))
+        $orphans.Count | Should Be 2
+        @($orphans | ForEach-Object { [int64]$_.Hwnd }) | Should Be @(2002, 2003)
+
+        # 未开启 IsolatedProfileDir 或非 WebApp 槽位一律返回空
+        $cfgNoIso = New-DefaultWorkbenchConfig
+        $cfgNoIso.Tools.gemini.IsolatedProfileDir = ''
+        (@(Get-OrphanIsolatedWebAppWindows -ToolId 'gemini' -ToolConfig $cfgNoIso.Tools.gemini -Windows $wins -PrimaryHwnd ([IntPtr]2001))).Count | Should Be 0
+        (@(Get-OrphanIsolatedWebAppWindows -ToolId 'dsh' -ToolConfig $cfg.Tools.dsh -Windows $wins -PrimaryHwnd ([IntPtr]2001))).Count | Should Be 0
     }
 }

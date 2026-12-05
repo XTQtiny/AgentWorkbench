@@ -956,7 +956,9 @@ function Invoke-WorkbenchAlign {
         [int]$WaitWindowTimeoutMs = 8000,
         [int]$TopBarHeight = 0,
         $CustomWindows = $null,
-        $CustomWorkArea = $null
+        $CustomWorkArea = $null,
+        [AllowNull()][hashtable]$PreferredToolHwnds = $null,
+        [AllowNull()][scriptblock]$Log = $null
     )
 
     Initialize-Win32Native
@@ -1022,7 +1024,11 @@ function Invoke-WorkbenchAlign {
         $toolId = $slotOrder[$i]
         $toolCfg = $Config.Tools.$toolId
         $rect = $layoutRects[$i]
-        $win = Select-ToolWindow -ToolId $toolId -ToolConfig $toolCfg -Windows $windows
+        $prefHwnd = [IntPtr]::Zero
+        if ($null -ne $PreferredToolHwnds -and $PreferredToolHwnds.ContainsKey($toolId)) {
+            $prefHwnd = ConvertTo-SafeWindowHandle -Value $PreferredToolHwnds[$toolId]
+        }
+        $win = Select-ToolWindow -ToolId $toolId -ToolConfig $toolCfg -Windows $windows -PreferredHwnd $prefHwnd
 
         if ($rect.PSObject.Properties['IsHidden'] -and [bool]$rect.IsHidden) {
             $minSizes += [PSCustomObject]@{ MinWidth = 0; MinHeight = 0 }
@@ -1142,6 +1148,28 @@ function Invoke-WorkbenchAlign {
         }
     }
 
+    $orphanEvents = @()
+    foreach ($slotRes in $results) {
+        if ($slotRes.Status -ne 'Aligned') { continue }
+        $primaryHwnd = ConvertTo-SafeWindowHandle -Value $slotRes.Hwnd
+        if ($primaryHwnd -eq [IntPtr]::Zero) { continue }
+        $tidOrphan = [string]$slotRes.ToolId
+        if ([string]::IsNullOrWhiteSpace($tidOrphan) -or -not $Config.Tools.PSObject.Properties[$tidOrphan]) { continue }
+        $orphans = @(Get-OrphanIsolatedWebAppWindows -ToolId $tidOrphan -ToolConfig $Config.Tools.$tidOrphan -Windows $windows -PrimaryHwnd $primaryHwnd)
+        if ($orphans.Count -eq 0) { continue }
+        $orphanHwnds = [IntPtr[]]@($orphans | ForEach-Object { [IntPtr]$_.Hwnd })
+        $hideOrphans = @(Hide-WindowsVerified -Hwnds $orphanHwnds)
+        $minHwnds = @($hideOrphans | Where-Object { $_.Hidden } | ForEach-Object { [string]$_.Hwnd })
+        $orphanEvents += [PSCustomObject]@{
+            ToolId    = $tidOrphan
+            Minimized = $minHwnds.Count
+            Hwnds     = @($minHwnds)
+        }
+        if ($null -ne $Log) {
+            try { & $Log ("[OrphanWebApp] tool={0} minimized={1} hwnds={2}" -f $tidOrphan, $minHwnds.Count, ($minHwnds -join ',')) } catch { }
+        }
+    }
+
     $alignedRects = @()
     foreach ($s in $results) {
         if ($s.Status -eq 'Aligned' -and $null -ne $s.ActualDwm) {
@@ -1170,6 +1198,7 @@ function Invoke-WorkbenchAlign {
         ManagedHwnds        = $managedHwnds
         HiddenHwnds         = $hiddenHwnds
         AllFoundHwnds       = @($managedHwnds + $hiddenHwnds)
+        OrphanEvents        = $orphanEvents
         FeasibleZeroOverlap = $feasibleZeroOverlap
         ConflictMessage     = $conflictMessage
         OverlapCheck        = $overlapCheck
