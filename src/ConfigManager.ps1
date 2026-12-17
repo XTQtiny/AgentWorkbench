@@ -39,6 +39,65 @@ function ConvertTo-StrictBool {
     }
     return $Default
 }
+function Resolve-ToolLaunchMode {
+    <# 工具启动方式归一化：仅支持 Native（默认）与 ExternalLauncher，其余一律回落 Native。 #>
+    param([AllowNull()][string]$Value = '')
+    if ([string]::IsNullOrWhiteSpace($Value)) { return 'Native' }
+    switch ($Value.Trim().ToLowerInvariant()) {
+        'externallauncher' { return 'ExternalLauncher' }
+        'external'         { return 'ExternalLauncher' }
+        'codexplusplus'    { return 'ExternalLauncher' }
+        'codex++'          { return 'ExternalLauncher' }
+        'native'           { return 'Native' }
+        default            { return 'Native' }
+    }
+}
+
+function Resolve-ExpandedEnvPath {
+    <# 展开路径中的环境变量（如 %LOCALAPPDATA% / %USERPROFILE%），原配置文本保持不改写。 #>
+    param([AllowNull()][string]$Path = '')
+    $raw = ([string]$Path).Trim()
+    if ([string]::IsNullOrWhiteSpace($raw)) { return '' }
+    try { return ([System.Environment]::ExpandEnvironmentVariables($raw)).Trim() } catch { return $raw }
+}
+
+function Test-ToolUsesExternalLauncher {
+    <# 槽位是否启用「外部启动器」模式（桌面槽位且 LaunchMode=ExternalLauncher）。 #>
+    param([AllowNull()] $Tool = $null)
+    if ($null -eq $Tool) { return $false }
+    if ($Tool.PSObject.Properties['AppType'] -and [string]$Tool.AppType -eq 'WebApp') { return $false }
+    if (-not $Tool.PSObject.Properties['LaunchMode']) { return $false }
+    return ((Resolve-ToolLaunchMode -Value ([string]$Tool.LaunchMode)) -eq 'ExternalLauncher')
+}
+
+function Get-ToolTargetProcessName {
+    <# 解析目标窗口进程名：优先 TargetProcessName，留空回落 ProcessName（绝不回落启动器进程名）。 #>
+    param([AllowNull()] $Tool = $null)
+    if ($null -eq $Tool) { return '' }
+    if ($Tool.PSObject.Properties['TargetProcessName']) {
+        $tp = ([string]$Tool.TargetProcessName).Trim()
+        if (-not [string]::IsNullOrWhiteSpace($tp)) {
+            if ($tp.EndsWith('.exe', [StringComparison]::OrdinalIgnoreCase)) { $tp = $tp.Substring(0, $tp.Length - 4) }
+            return $tp
+        }
+    }
+    if ($Tool.PSObject.Properties['ProcessName']) {
+        $pn = ([string]$Tool.ProcessName).Trim()
+        if ($pn.EndsWith('.exe', [StringComparison]::OrdinalIgnoreCase)) { $pn = $pn.Substring(0, $pn.Length - 4) }
+        return $pn
+    }
+    return ''
+}
+
+function Get-ToolLauncherProcessName {
+    <# 从 LauncherPath 推导外部启动器进程名（如 codex-plus-plus），用于运行态探测与目标窗排除。 #>
+    param([AllowNull()] $Tool = $null)
+    if ($null -eq $Tool -or -not $Tool.PSObject.Properties['LauncherPath']) { return '' }
+    $expanded = Resolve-ExpandedEnvPath -Path ([string]$Tool.LauncherPath)
+    if ([string]::IsNullOrWhiteSpace($expanded)) { return '' }
+    try { return ([System.IO.Path]::GetFileNameWithoutExtension($expanded)).Trim() } catch { return '' }
+}
+
 function Get-DefaultEdgeExePath {
     <# 动态探测本机 Edge：Program Files (x86) -> Program Files -> 标准回落路径（绝不写死某一台机器的布局）。 #>
     $rel = 'Microsoft\Edge\Application\msedge.exe'
@@ -89,6 +148,7 @@ function New-DefaultWorkbenchConfig {
         TaskNotifySound    = $false
         TaskNotifyToast    = $false
         TaskNotifyWebhook  = $false
+        TaskNotifyWebhookIncludePreview = $false
         WebhookProvider    = 'WeCom'
         WebhookUrl         = ''
         TaskNotifyFocusPolicy = 'SmartAfk'
@@ -137,6 +197,12 @@ function New-DefaultWorkbenchConfig {
                 TitleKeywords                 = ''
                 CloseOnExit             = $true
                 WatchTasks             = $true
+                LaunchMode              = 'Native'
+                LauncherPath            = ''
+                LauncherArguments       = ''
+                TargetProcessName       = ''
+                LauncherTimeoutMs       = 45000
+                RequireEnhancedMode     = $false
             }
             gemini      = [PSCustomObject]@{
                 Id                      = 'gemini'
@@ -157,6 +223,12 @@ function New-DefaultWorkbenchConfig {
                 TitleKeywords           = ''
                 CloseOnExit             = $true
                 WatchTasks             = $false
+                LaunchMode              = 'Native'
+                LauncherPath            = ''
+                LauncherArguments       = ''
+                TargetProcessName       = ''
+                LauncherTimeoutMs       = 45000
+                RequireEnhancedMode     = $false
             }
             dsh         = [PSCustomObject]@{
                 Id                      = 'dsh'
@@ -177,6 +249,12 @@ function New-DefaultWorkbenchConfig {
                 TitleKeywords                 = ''
                 CloseOnExit             = $true
                 WatchTasks             = $true
+                LaunchMode              = 'Native'
+                LauncherPath            = ''
+                LauncherArguments       = ''
+                TargetProcessName       = ''
+                LauncherTimeoutMs       = 45000
+                RequireEnhancedMode     = $false
             }
             workbuddy   = [PSCustomObject]@{
                 Id                      = 'workbuddy'
@@ -197,6 +275,12 @@ function New-DefaultWorkbenchConfig {
                 TitleKeywords                 = ''
                 CloseOnExit             = $true
                 WatchTasks             = $true
+                LaunchMode              = 'Native'
+                LauncherPath            = ''
+                LauncherArguments       = ''
+                TargetProcessName       = ''
+                LauncherTimeoutMs       = 45000
+                RequireEnhancedMode     = $false
             }
         }
     }
@@ -256,25 +340,119 @@ function Resolve-WebhookProvider {
     }
 }
 
+function Get-ConfigToolIds {
+    <# 返回配置中全部槽位 ToolId：先按内置 4 槽默认顺序，再保留配置中新增的自定义槽位（如 chatgpt）。 #>
+    param([AllowNull()] $Config = $null)
+    $builtin = @('antigravity', 'gemini', 'dsh', 'workbuddy')
+    if ($null -eq $Config -or -not $Config.PSObject.Properties['Tools'] -or $null -eq $Config.Tools) {
+        return @($builtin)
+    }
+    $out = @()
+    foreach ($b in $builtin) {
+        if ($Config.Tools.PSObject.Properties[$b] -and $null -ne $Config.Tools.$b) { $out += $b }
+    }
+    foreach ($prop in $Config.Tools.PSObject.Properties) {
+        $k = ([string]$prop.Name).Trim()
+        if ([string]::IsNullOrWhiteSpace($k)) { continue }
+        if ($null -eq $prop.Value) { continue }
+        if ($out -notcontains $k) { $out += $k }
+    }
+    if ($out.Count -eq 0) { return @($builtin) }
+    return @($out)
+}
+
 function Normalize-SlotArray {
     param(
         $Candidate,
-        [string[]]$Fallback
+        [string[]]$Fallback,
+        [AllowNull()][string[]]$ValidIds = $null
     )
-    $validIds = @('antigravity', 'gemini', 'dsh', 'workbuddy')
-    if ($null -eq $Candidate) { return @($Fallback) }
-    $arr = @($Candidate | ForEach-Object { [string]$_ })
-    if ($arr.Count -ne 4) { return @($Fallback) }
-    foreach ($id in $validIds) {
-        if ($arr -notcontains $id) { return @($Fallback) }
+    $validIds = if ($null -ne $ValidIds -and @($ValidIds).Count -gt 0) { @($ValidIds) } else { @('antigravity', 'gemini', 'dsh', 'workbuddy') }
+    $fb = @()
+    foreach ($f in @($Fallback)) {
+        $fs = ([string]$f).Trim()
+        if (-not [string]::IsNullOrWhiteSpace($fs) -and ($validIds -contains $fs) -and ($fb -notcontains $fs)) { $fb += $fs }
     }
-    return $arr
+    foreach ($vid in $validIds) { if ($fb -notcontains $vid) { $fb += $vid } }
+    if ($null -eq $Candidate) { return @($fb) }
+    $rawArr = @($Candidate | ForEach-Object { ([string]$_).Trim() })
+    if ($rawArr.Count -eq 0) { return @($fb) }
+    $seen = @()
+    foreach ($item in $rawArr) {
+        if ([string]::IsNullOrWhiteSpace($item)) { return @($fb) }
+        if ($validIds -notcontains $item) { return @($fb) }
+        if ($seen -contains $item) { return @($fb) }
+        $seen += $item
+    }
+    if ($seen.Count -eq $validIds.Count) { return @($seen) }
+    $builtin = @('antigravity', 'gemini', 'dsh', 'workbuddy')
+    $allBuiltinPresent = $true
+    foreach ($b in $builtin) {
+        if (($validIds -contains $b) -and ($seen -notcontains $b)) { $allBuiltinPresent = $false; break }
+    }
+    if ($allBuiltinPresent -and $validIds.Count -gt $builtin.Count) {
+        $upgraded = @($seen)
+        foreach ($vid in $validIds) { if ($upgraded -notcontains $vid) { $upgraded += $vid } }
+        return @($upgraded)
+    }
+    return @($fb)
 }
 
 function Merge-WorkbenchConfig {
     param($Raw)
     $def = New-DefaultWorkbenchConfig
     if ($null -eq $Raw) { return $def }
+
+    # 发现配置中新增的自定义槽位（如第 5 槽 chatgpt）：在不破坏默认 4 槽的前提下动态扩展工具表、布局与热键默认值
+    $builtinToolIds = @('antigravity', 'gemini', 'dsh', 'workbuddy')
+    $extraToolIds = @()
+    if ($Raw.PSObject.Properties['Tools'] -and $null -ne $Raw.Tools) {
+        foreach ($prop in $Raw.Tools.PSObject.Properties) {
+            $ek = ([string]$prop.Name).Trim()
+            if ([string]::IsNullOrWhiteSpace($ek)) { continue }
+            if ($builtinToolIds -contains $ek) { continue }
+            if ($ek -notmatch '^[A-Za-z0-9_-]{1,32}$') { continue }
+            if ($null -eq $prop.Value) { continue }
+            $extraToolIds += $ek
+            $def.Tools | Add-Member -NotePropertyName $ek -NotePropertyValue ([PSCustomObject]@{
+                Id                       = $ek
+                Enabled                  = $true
+                AccentColor              = '#10A37F'
+                UseProxyGate             = $false
+                DisplayName              = $ek
+                AppType                  = 'Desktop'
+                ExePath                  = ''
+                WorkingDirectory         = ''
+                Arguments                = ''
+                Url                      = ''
+                ProcessName              = ''
+                WindowClass              = ''
+                TitleKeywords            = ''
+                CloseOnExit              = $true
+                LaunchViaShortcut        = $false
+                AllowGhostProcessCleanup = $false
+                IsolatedProfileDir       = ''
+                WatchTasks               = $true
+                LaunchMode               = 'Native'
+                LauncherPath             = ''
+                LauncherArguments        = ''
+                TargetProcessName        = ''
+                LauncherTimeoutMs        = 45000
+                RequireEnhancedMode      = $false
+            }) -Force
+        }
+    }
+    $allToolIds = @($builtinToolIds + $extraToolIds)
+    $slotCount = $allToolIds.Count
+    if ($slotCount -gt 4) {
+        for ($sk = 4; $sk -lt $slotCount; $sk++) {
+            $def.SlotHotkeys = @($def.SlotHotkeys) + ("Alt+$($sk + 1)")
+            $def.SlotPasteHotkeys = @($def.SlotPasteHotkeys) + ("Alt+Shift+$($sk + 1)")
+        }
+        foreach ($lName in @('Grid2x2', 'Focus1Plus2', 'Split1x2', 'Triple1Plus2', 'Triple1x3')) {
+            $def.Layouts.$lName = @(@($def.Layouts.$lName) + $extraToolIds)
+        }
+    }
 
     if ($Raw.PSObject.Properties['AppDisplayName']) {
         $def.AppDisplayName = Resolve-AppDisplayName -Value ([string]$Raw.AppDisplayName)
@@ -317,8 +495,9 @@ function Merge-WorkbenchConfig {
     }
     if ($Raw.PSObject.Properties['SlotHotkeys'] -and $null -ne $Raw.SlotHotkeys) {
         $candKeys = @($Raw.SlotHotkeys | ForEach-Object { [string]$_ })
-        if ($candKeys.Count -eq 4) {
-            for ($k = 0; $k -lt 4; $k++) {
+        if ($candKeys.Count -eq $slotCount -or ($slotCount -gt 4 -and $candKeys.Count -eq 4)) {
+            $kLim = [Math]::Min($candKeys.Count, $slotCount)
+            for ($k = 0; $k -lt $kLim; $k++) {
                 if (-not [string]::IsNullOrWhiteSpace($candKeys[$k])) {
                     $def.SlotHotkeys[$k] = $candKeys[$k].Trim()
                 }
@@ -379,8 +558,9 @@ function Merge-WorkbenchConfig {
     if ($Raw.PSObject.Properties['SlotPasteHotkeys'] -and $null -ne $Raw.SlotPasteHotkeys) {
         # 支持「置空即关闭单个槽位」：空串代表该槽位不注册粘贴热键
         $candPaste = @($Raw.SlotPasteHotkeys | ForEach-Object { [string]$_ })
-        if ($candPaste.Count -eq 4) {
-            for ($k = 0; $k -lt 4; $k++) {
+        if ($candPaste.Count -eq $slotCount -or ($slotCount -gt 4 -and $candPaste.Count -eq 4)) {
+            $pLim = [Math]::Min($candPaste.Count, $slotCount)
+            for ($k = 0; $k -lt $pLim; $k++) {
                 $def.SlotPasteHotkeys[$k] = $candPaste[$k].Trim()
             }
         }
@@ -453,6 +633,9 @@ function Merge-WorkbenchConfig {
     if ($Raw.PSObject.Properties['TaskNotifyWebhook']) {
         $def.TaskNotifyWebhook = [bool]$Raw.TaskNotifyWebhook
     }
+    if ($Raw.PSObject.Properties['TaskNotifyWebhookIncludePreview']) {
+        $def.TaskNotifyWebhookIncludePreview = [bool]$Raw.TaskNotifyWebhookIncludePreview
+    }
     if ($Raw.PSObject.Properties['WebhookProvider']) {
         $def.WebhookProvider = Resolve-WebhookProvider -Value ([string]$Raw.WebhookProvider)
     }
@@ -488,27 +671,27 @@ function Merge-WorkbenchConfig {
 
     if ($Raw.PSObject.Properties['Layouts'] -and $null -ne $Raw.Layouts) {
         if ($Raw.Layouts.PSObject.Properties['Grid2x2']) {
-            $def.Layouts.Grid2x2 = Normalize-SlotArray -Candidate $Raw.Layouts.Grid2x2 -Fallback $def.Layouts.Grid2x2
+            $def.Layouts.Grid2x2 = Normalize-SlotArray -Candidate $Raw.Layouts.Grid2x2 -Fallback $def.Layouts.Grid2x2 -ValidIds $allToolIds
         }
         if ($Raw.Layouts.PSObject.Properties['Focus1Plus2']) {
-            $def.Layouts.Focus1Plus2 = Normalize-SlotArray -Candidate $Raw.Layouts.Focus1Plus2 -Fallback $def.Layouts.Focus1Plus2
+            $def.Layouts.Focus1Plus2 = Normalize-SlotArray -Candidate $Raw.Layouts.Focus1Plus2 -Fallback $def.Layouts.Focus1Plus2 -ValidIds $allToolIds
         } elseif ($Raw.Layouts.PSObject.Properties['Focus1Plus3']) {
-            $def.Layouts.Focus1Plus2 = Normalize-SlotArray -Candidate $Raw.Layouts.Focus1Plus3 -Fallback $def.Layouts.Focus1Plus2
+            $def.Layouts.Focus1Plus2 = Normalize-SlotArray -Candidate $Raw.Layouts.Focus1Plus3 -Fallback $def.Layouts.Focus1Plus2 -ValidIds $allToolIds
         }
         if ($Raw.Layouts.PSObject.Properties['Split1x2']) {
-            $def.Layouts.Split1x2 = Normalize-SlotArray -Candidate $Raw.Layouts.Split1x2 -Fallback $def.Layouts.Split1x2
+            $def.Layouts.Split1x2 = Normalize-SlotArray -Candidate $Raw.Layouts.Split1x2 -Fallback $def.Layouts.Split1x2 -ValidIds $allToolIds
         }
         # 三格布局同样要保真合并，否则用户在 Triple 布局下的换位结果会被默认顺序覆盖
         if ($Raw.Layouts.PSObject.Properties['Triple1Plus2']) {
-            $def.Layouts.Triple1Plus2 = Normalize-SlotArray -Candidate $Raw.Layouts.Triple1Plus2 -Fallback $def.Layouts.Triple1Plus2
+            $def.Layouts.Triple1Plus2 = Normalize-SlotArray -Candidate $Raw.Layouts.Triple1Plus2 -Fallback $def.Layouts.Triple1Plus2 -ValidIds $allToolIds
         }
         if ($Raw.Layouts.PSObject.Properties['Triple1x3']) {
-            $def.Layouts.Triple1x3 = Normalize-SlotArray -Candidate $Raw.Layouts.Triple1x3 -Fallback $def.Layouts.Triple1x3
+            $def.Layouts.Triple1x3 = Normalize-SlotArray -Candidate $Raw.Layouts.Triple1x3 -Fallback $def.Layouts.Triple1x3 -ValidIds $allToolIds
         }
     }
 
     if ($Raw.PSObject.Properties['Tools'] -and $null -ne $Raw.Tools) {
-        foreach ($toolId in @('antigravity', 'gemini', 'dsh', 'workbuddy')) {
+        foreach ($toolId in $allToolIds) {
             if ($Raw.Tools.PSObject.Properties[$toolId] -and $null -ne $Raw.Tools.$toolId) {
                 $srcTool = $Raw.Tools.$toolId
                 $dstTool = $def.Tools.$toolId
@@ -547,7 +730,7 @@ function Merge-WorkbenchConfig {
             if ($list2.Count -gt 0) { $def.EnabledLayouts = @($list2) }
         }
         if ($null -ne $Raw.Tools -and $Raw.PSObject.Properties['Tools']) {
-            foreach ($tid in @('antigravity', 'gemini', 'dsh', 'workbuddy')) {
+            foreach ($tid in $allToolIds) {
                 if (-not $def.Tools.PSObject.Properties[$tid]) { continue }
                 if (-not $Raw.Tools.PSObject.Properties[$tid]) { continue }
                 $rt = $Raw.Tools.$tid
@@ -555,16 +738,26 @@ function Merge-WorkbenchConfig {
                 if ($null -eq $rt) { continue }
                 # 槽位字段原子保真复制（不在 Merge 内推导 Mode、不碰无关字段）
                 # 可主动清空的字符串字段：允许显式写回空串（用户清空 ExePath/Arguments 等必须生效）
-                $clearableFields = @('ExePath', 'WorkingDirectory', 'Arguments', 'Url', 'ProcessName', 'WindowClass', 'TitleKeywords', 'IsolatedProfileDir')
-                foreach ($fld in @('DisplayName', 'AppType', 'ExePath', 'WorkingDirectory', 'Arguments', 'Url', 'ProcessName', 'WindowClass', 'TitleKeywords', 'CloseOnExit', 'LaunchViaShortcut', 'AllowGhostProcessCleanup', 'IsolatedProfileDir', 'WatchTasks')) {
+                $clearableFields = @('ExePath', 'WorkingDirectory', 'Arguments', 'Url', 'ProcessName', 'WindowClass', 'TitleKeywords', 'IsolatedProfileDir', 'LauncherPath', 'LauncherArguments', 'TargetProcessName')
+                foreach ($fld in @('DisplayName', 'AppType', 'ExePath', 'WorkingDirectory', 'Arguments', 'Url', 'ProcessName', 'WindowClass', 'TitleKeywords', 'CloseOnExit', 'LaunchViaShortcut', 'AllowGhostProcessCleanup', 'IsolatedProfileDir', 'WatchTasks', 'LaunchMode', 'LauncherPath', 'LauncherArguments', 'TargetProcessName', 'LauncherTimeoutMs', 'RequireEnhancedMode')) {
                     if (-not $rt.PSObject.Properties[$fld]) { continue }
                     $vv = $rt.$fld
                     if ($null -eq $vv) { continue }
-                    if ($fld -eq 'WatchTasks' -or $fld -eq 'CloseOnExit' -or $fld -eq 'LaunchViaShortcut' -or $fld -eq 'AllowGhostProcessCleanup') {
+                    if ($fld -eq 'WatchTasks' -or $fld -eq 'CloseOnExit' -or $fld -eq 'LaunchViaShortcut' -or $fld -eq 'AllowGhostProcessCleanup' -or $fld -eq 'RequireEnhancedMode') {
                         # 布尔字段一律严格解析：JSON 里写成字符串 "false" 时绝不能被 [bool] 变成 $true
                         $curBool = $false
                         if ($def.Tools.$tid.PSObject.Properties[$fld]) { $curBool = [bool]$def.Tools.$tid.$fld }
                         $def.Tools.$tid | Add-Member -NotePropertyName $fld -NotePropertyValue (ConvertTo-StrictBool -Value $vv -Default $curBool) -Force
+                        continue
+                    }
+                    if ($fld -eq 'LaunchMode') {
+                        $def.Tools.$tid | Add-Member -NotePropertyName LaunchMode -NotePropertyValue (Resolve-ToolLaunchMode -Value ([string]$vv)) -Force
+                        continue
+                    }
+                    if ($fld -eq 'LauncherTimeoutMs') {
+                        $tmo = 45000
+                        try { $tmo = Clamp-IntRange -Value ([double]$vv) -Min 5000 -Max 180000 -Fallback 45000 } catch { $tmo = 45000 }
+                        $def.Tools.$tid | Add-Member -NotePropertyName LauncherTimeoutMs -NotePropertyValue $tmo -Force
                         continue
                     }
                     if ($vv -is [string]) {
@@ -584,7 +777,7 @@ function Merge-WorkbenchConfig {
     # AppType / 隔离目录兜底：旧配置缺 AppType 时推断；新 WebApp 自动分配专属目录（gemini 红线：沿用 edge-gemini-profile）
     try {
         $localAppData2 = [Environment]::GetFolderPath('LocalApplicationData')
-        foreach ($tid in @('antigravity', 'gemini', 'dsh', 'workbuddy')) {
+        foreach ($tid in $allToolIds) {
             if (-not $def.Tools.PSObject.Properties[$tid]) { continue }
             $tool = $def.Tools.$tid
             if (-not $tool.PSObject.Properties['AppType'] -or [string]::IsNullOrWhiteSpace([string]$tool.AppType)) {
@@ -662,8 +855,9 @@ function Apply-WorkbenchSlotFlags {
     )
     if ($null -eq $Config) { return $Config }
     try {
+        $allIdsFlag = @(Get-ConfigToolIds -Config $Config)
         if ($null -ne $Raw -and $Raw.PSObject.Properties['Tools']) {
-            foreach ($tid in @('antigravity', 'gemini', 'dsh', 'workbuddy')) {
+            foreach ($tid in $allIdsFlag) {
                 if (-not $Config.Tools.PSObject.Properties[$tid]) { continue }
                 if (-not $Raw.Tools.PSObject.Properties[$tid]) { continue }
                 $rawTool = $Raw.Tools.$tid
@@ -674,11 +868,11 @@ function Apply-WorkbenchSlotFlags {
         }
         # 至少保留 1 个启用槽位：全关时全部回落为启用
         $any = $false
-        foreach ($tid in @('antigravity', 'gemini', 'dsh', 'workbuddy')) {
+        foreach ($tid in $allIdsFlag) {
             if ($Config.Tools.PSObject.Properties[$tid] -and [bool]$Config.Tools.$tid.Enabled) { $any = $true; break }
         }
         if (-not $any) {
-            foreach ($tid in @('antigravity', 'gemini', 'dsh', 'workbuddy')) {
+            foreach ($tid in $allIdsFlag) {
                 if ($Config.Tools.PSObject.Properties[$tid]) { $Config.Tools.$tid.Enabled = $true }
             }
         }
@@ -729,7 +923,7 @@ function Resolve-WorkbenchLayoutPolicy {
     $advanced = @('Focus1Plus2', 'Focus1Plus3')
     if (-not ($list -contains $mode) -and -not ($advanced -contains $mode)) {
         $enabled = 0
-        foreach ($tid in @('antigravity', 'gemini', 'dsh', 'workbuddy')) {
+        foreach ($tid in @(Get-ConfigToolIds -Config $Config)) {
             if ($null -ne $Config -and $Config.PSObject.Properties['Tools'] -and $Config.Tools.PSObject.Properties[$tid]) {
                 $tool = $Config.Tools.$tid
                 $on = if ($tool.PSObject.Properties['Enabled']) { [bool]$tool.Enabled } else { $true }
@@ -778,10 +972,12 @@ function Swap-WorkbenchSlots {
         [Parameter(Mandatory = $true)] [int]$IndexA,
         [Parameter(Mandatory = $true)] [int]$IndexB
     )
-    if ($IndexA -lt 0 -or $IndexA -gt 3 -or $IndexB -lt 0 -or $IndexB -gt 3) {
-        throw "Slot index out of range [0..3]: ($IndexA, $IndexB)"
-    }
     $clone = Merge-WorkbenchConfig -Raw $Config
+    $allIdsSwap = @(Get-ConfigToolIds -Config $clone)
+    $maxIdx = [Math]::Max(3, $allIdsSwap.Count - 1)
+    if ($IndexA -lt 0 -or $IndexA -gt $maxIdx -or $IndexB -lt 0 -or $IndexB -gt $maxIdx) {
+        throw "Slot index out of range [0..$maxIdx]: ($IndexA, $IndexB)"
+    }
     $active = @(Get-ActiveSlotOrder -Config $clone)
     if ($IndexA -ge $active.Count -or $IndexB -ge $active.Count) {
         throw "Slot index out of range for active order [0..$($active.Count - 1)]: ($IndexA, $IndexB)"
@@ -801,12 +997,12 @@ function Swap-WorkbenchSlots {
         '^(?i)focus1plus3$' { $modeProp = 'Focus1Plus2' }
         default { $modeProp = 'Grid2x2' }
     }
-    # 在「完整 4 元素」布局数组里按 id 定位再交换：
-    # 这样停用槽位不会被丢掉（Get-ActiveSlotOrder 会过滤停用槽位，长度可能不足 4）
+    # 在「完整 N 元素」布局数组里按 id 定位再交换：
+    # 这样停用槽位不会被丢掉（Get-ActiveSlotOrder 会过滤停用槽位，长度可能不足 N）
     $full = @($clone.Layouts.$modeProp)
-    if ($full.Count -lt 4) {
+    if ($full.Count -lt $allIdsSwap.Count) {
         $fallback = @($clone.Layouts.Grid2x2)
-        $full = @(Normalize-SlotArray -Candidate $full -Fallback $fallback)
+        $full = @(Normalize-SlotArray -Candidate $full -Fallback $fallback -ValidIds $allIdsSwap)
     }
     $fullIds = @([string[]]@($full | ForEach-Object { [string]$_ }))
     $posA = [array]::IndexOf($fullIds, $idA)
@@ -825,8 +1021,9 @@ function Promote-SlotToPrimary {
         [Parameter(Mandatory = $true)] $Config,
         [Parameter(Mandatory = $true)] [int]$SlotIndex
     )
-    if ($SlotIndex -lt 0 -or $SlotIndex -gt 3) {
-        throw "Slot index out of range [0..3]: $SlotIndex"
+    $maxIdxP = [Math]::Max(3, @(Get-ConfigToolIds -Config $Config).Count - 1)
+    if ($SlotIndex -lt 0 -or $SlotIndex -gt $maxIdxP) {
+        throw "Slot index out of range [0..$maxIdxP]: $SlotIndex"
     }
     if ($SlotIndex -eq 0) {
         return Merge-WorkbenchConfig -Raw $Config

@@ -4,6 +4,35 @@ All notable changes to **AgentWorkbench** are documented in this file following 
 
 ## [Unreleased]
 
+## [v1.1.0] — 2026-12-17 三态任务提醒、摘要预览、动态收件箱与三大原生会话追踪
+
+### Added — P0 三态任务语义与脱敏摘要预览
+- **三态状态流转与原生摘要提取**（[TaskWatcher.ps1](src/TaskWatcher.ps1)）：在进程树采样基础上引入 `Busy` / `NeedsInput`（等你确认）/ `Done`（已完成）三态，并在输出前对摘要做 40~60 字清洗（去除 Markdown 标题/引用、代码块、链接语法与多余空白）：
+  - **Antigravity**：识别 `ask_question` 工具调用（兼容对象数组与 JSON 字符串序列化）输出 `NeedsInput` 及提问摘要；正常 `PLANNER_RESPONSE` 输出 `Done` 及回复摘要；
+  - **DSH**：识别 `userQuestions.val.questions[].active` 活跃提问输出 `NeedsInput` 摘要（按活跃态去重）；`turnOutline.val.turns[-1].response` 提供 `Done` 摘要；
+  - **Codex**：识别 `request_user_input` / `exec_approval_request` / `apply_patch_approval_request` / `elicitation_request` 输出 `NeedsInput` 摘要（按 key 去重）；`task_complete.last_agent_message` 提供 `Done` 摘要。
+- **顶栏三态徽标与本地预览**（[MasterTopBarUI.ps1](src/MasterTopBarUI.ps1)）：槽位胶囊区分 `? ` + 2px 琥珀橙边框（`#F59E0B`，等你确认）与 `● ` + 2px 绿色边框（`#22C55E`，已完成）；胶囊 ToolTip 与 Windows 本地气泡通知默认展示事件类型与脱敏后摘要预览。
+- **Webhook 默认脱敏开关**（[ConfigManager.ps1](src/ConfigManager.ps1)、[SettingsWindow.ps1](src/SettingsWindow.ps1)、[config.example.json](config.example.json)、[TaskWatcher.ps1](src/TaskWatcher.ps1)）：新增 `TaskNotifyWebhookIncludePreview`（默认 `$false`）及设置页「Webhook 附带回复摘要」开关；公网 Webhook 默认只发送应用名、状态（如 `等你确认` / `任务已完成`）与耗时，不外发回复正文或提问内容。
+
+### Added — P1 顶栏动态收件箱、标回未读与单槽临时静音
+- **顶栏「通知」胶囊与动态收件箱**（[MasterTopBarUI.ps1](src/MasterTopBarUI.ps1)、[TaskWatcher.ps1](src/TaskWatcher.ps1)）：顶栏右侧新增 `BtnInbox` 按钮（实时显示未读计数及 `?` / `●` 状态）及深色主题同步的 `InboxPopup` 悬浮抽屉，按时间倒序保留最近 20 条动态，支持「仅未读」过滤、单条「标已读/标未读」、「全部已读」、「清空已读」与点击条目定位聚焦对应槽位。
+- **稍后处理与单槽临时静音**（[MasterTopBarUI.ps1](src/MasterTopBarUI.ps1)、[TaskWatcher.ps1](src/TaskWatcher.ps1)、[WindowController.ps1](src/WindowController.ps1)）：槽位右键菜单新增「标为未读（稍后处理）」（含当前已聚焦槽位保护 `ManualUnreadPinnedFocus`，切走后再回到该槽位才自动清未读）与「临时静音此槽位 / 取消槽位静音」（静音期间胶囊显示 `·静`，抑制声音/气泡/Webhook，仍保留顶栏未读徽标与收件箱记录）。
+
+### Added — 原生会话追踪器与 Codex++ 外部启动器
+- **三大原生追踪器与 5 槽位扩展**：内置 Antigravity / DSH / Codex 原生会话追踪器、Codex++ 外部启动器（`ExternalLauncher`）与只读增强连接检查、退出关闭确认保护及独立 `Tests/Smoke-ExternalLauncher.ps1` 冒烟测试（见提交 `a27b12a`）。
+
+### Tests
+- 新增 P0 三态语义/摘要清洗/Webhook 脱敏、P1 动态收件箱/标回未读/单槽静音，以及真实 WPF STA 顶栏与设置中心集成回归测试，全量 **212/212** 通过。
+
+## [v1.0.5] — 2026-12-11 最小化 ToolWindow 离屏停靠与收起防误拉回
+
+### Fixed
+- **最小化 `WS_EX_TOOLWINDOW` 离屏停靠**（[Win32Native.cs](src/Win32Native.cs)）：新增幂等辅助 `Win32Api.ParkMinimizedToolWindowOffscreen(IntPtr)`，将已最小化且带 `WS_EX_TOOLWINDOW` 标志的窗口停靠至屏幕外 `(-32000, -32000)`，彻底消除开启「单一 Alt+Tab 模式」后替补槽位或整组收起时桌面底边残留的黑/白标题栏药丸，同时保持 `IsIconic`、`IsWindowVisible` 与正常还原位置不变；在 `ApplySingleAltTabWindowFlags`、`ForceMinimize` 及 `MinimizeWindows`（新增 8×25ms 短轮询与 100ms `SC_MINIMIZE` 补发兜底，适配慢响应 Electron 窗口）全路径自动触发。
+- **收起状态防误拉回与巡检兜底**（[MasterTopBarUI.ps1](src/MasterTopBarUI.ps1)）：在 `$zOrderFix` 与启动护航结束后的 `post-settle` 延迟定时器中增加 `GroupMinimized` 守卫，彻底避免点击「收起」后被延迟校验把已最小化槽位拉回屏幕；`$toggleMinRestore` 改为合并去重 `ManagedHwnds` 与非隐藏 `SlotHwnds` 并在最小化前先置位 `GroupMinimized`；`$healthTimer` 在 `GroupMinimized` 早退前增加 2.5s 兜底巡检，覆盖手动点最小化与 `Win+D`。
+
+### Tests
+- 新增 `Minimized ToolWindow Off-Screen Parking` 2 条回归用例（真 WinForms STA 离屏停靠/还原验证 + `GroupMinimized` 防误拉回守卫），全量 **171/171** 通过。
+
 ## [v1.0.4] — 2026-12-05 隔离 WebApp 句柄黏性与孤儿副窗治理
 
 ### Fixed

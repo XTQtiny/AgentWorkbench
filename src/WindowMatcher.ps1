@@ -243,11 +243,56 @@ function Select-ToolWindow {
         }
     }
 
-    $targetProc = ([string]$ToolConfig.ProcessName).ToLowerInvariant()
-    $targetExe = ([string]$ToolConfig.ExePath).ToLowerInvariant()
+    $usesExtLauncher = $false
+    if (Get-Command Test-ToolUsesExternalLauncher -ErrorAction SilentlyContinue) {
+        $usesExtLauncher = [bool](Test-ToolUsesExternalLauncher -Tool $ToolConfig)
+    } elseif ($ToolConfig.PSObject.Properties['LaunchMode'] -and ([string]$ToolConfig.LaunchMode) -ieq 'ExternalLauncher' -and -not $isWebSlot) {
+        $usesExtLauncher = $true
+    }
+    $targetProcRaw = if (Get-Command Get-ToolTargetProcessName -ErrorAction SilentlyContinue) {
+        [string](Get-ToolTargetProcessName -Tool $ToolConfig)
+    } elseif ($ToolConfig.PSObject.Properties['TargetProcessName'] -and -not [string]::IsNullOrWhiteSpace([string]$ToolConfig.TargetProcessName)) {
+        ([string]$ToolConfig.TargetProcessName).Trim()
+    } else {
+        [string]$ToolConfig.ProcessName
+    }
+    $targetProc = $targetProcRaw.ToLowerInvariant()
+    $targetExe = if ($ToolConfig.PSObject.Properties['ExePath']) { ([string]$ToolConfig.ExePath).ToLowerInvariant() } else { '' }
     # 规范化进程名（去掉空格/连字符/下划线/点）：兼容 "DeepSeek Harness" / "DeepSeekHarness" / "deepseek-harness"
     $targetProcKey = ''
     if (-not [string]::IsNullOrWhiteSpace($targetProc)) { $targetProcKey = ($targetProc -replace '[\s\-_\.]', '') }
+
+    # 外部启动器隔离：绝不把 Codex++ 等启动器管理器窗口误认作最终目标窗口
+    $excludedLauncherProcs = @()
+    $excludedLauncherKeys = @()
+    $excludedLauncherExe = ''
+    if ($usesExtLauncher) {
+        $lpName = ''
+        if (Get-Command Get-ToolLauncherProcessName -ErrorAction SilentlyContinue) {
+            $lpName = ([string](Get-ToolLauncherProcessName -Tool $ToolConfig)).ToLowerInvariant()
+        } elseif ($ToolConfig.PSObject.Properties['LauncherPath'] -and -not [string]::IsNullOrWhiteSpace([string]$ToolConfig.LauncherPath)) {
+            try { $lpName = [System.IO.Path]::GetFileNameWithoutExtension([System.Environment]::ExpandEnvironmentVariables([string]$ToolConfig.LauncherPath)).ToLowerInvariant() } catch { $lpName = '' }
+        }
+        foreach ($exName in @($lpName, 'codex-plus-plus', 'codex-plus-plus-manager')) {
+            if (-not [string]::IsNullOrWhiteSpace($exName) -and $exName -ne $targetProc) {
+                if ($excludedLauncherProcs -notcontains $exName) { $excludedLauncherProcs += $exName }
+                $exKey = ($exName -replace '[\s\-_\.]', '')
+                if (-not [string]::IsNullOrWhiteSpace($exKey) -and $exKey -ne $targetProcKey -and $excludedLauncherKeys -notcontains $exKey) {
+                    $excludedLauncherKeys += $exKey
+                }
+            }
+        }
+        if ($ToolConfig.PSObject.Properties['LauncherPath'] -and -not [string]::IsNullOrWhiteSpace([string]$ToolConfig.LauncherPath)) {
+            try {
+                $expLp = if (Get-Command Resolve-ExpandedEnvPath -ErrorAction SilentlyContinue) {
+                    Resolve-ExpandedEnvPath -Path ([string]$ToolConfig.LauncherPath)
+                } else {
+                    [System.Environment]::ExpandEnvironmentVariables([string]$ToolConfig.LauncherPath)
+                }
+                $excludedLauncherExe = ([string]$expLp).Trim().ToLowerInvariant()
+            } catch { $excludedLauncherExe = '' }
+        }
+    }
 
     $matchedList = New-Object System.Collections.ArrayList
     foreach ($w in $Windows) {
@@ -270,6 +315,12 @@ function Select-ToolWindow {
         $t = [string]$w.Title
         $procKey = ''
         if (-not [string]::IsNullOrWhiteSpace($p)) { $procKey = ($p -replace '[\s\-_\.]', '') }
+
+        if ($usesExtLauncher) {
+            if ($excludedLauncherProcs -contains $p) { continue }
+            if (-not [string]::IsNullOrWhiteSpace($procKey) -and ($excludedLauncherKeys -contains $procKey)) { continue }
+            if (-not [string]::IsNullOrWhiteSpace($excludedLauncherExe) -and -not [string]::IsNullOrWhiteSpace($e) -and $e -eq $excludedLauncherExe) { continue }
+        }
 
         $procHit = $false
         if (-not [string]::IsNullOrWhiteSpace($targetProc)) {
@@ -630,7 +681,7 @@ function Resolve-ToolLaunchArguments {
             return (($parts -join ' ') + $tail).Trim()
         }
     }
-    if ([string]$ToolId -eq 'gemini') {
+    if ([string]$ToolId -eq 'gemini' -and (Test-SlotIsWebApp -Tool $toolObj -ToolId $ToolId)) {
         $profileDir = Get-GeminiIsolatedUserDataDir -Config $Config
         if (-not [string]::IsNullOrWhiteSpace($profileDir)) {
             $hasUserDataDir = $false
@@ -641,6 +692,252 @@ function Resolve-ToolLaunchArguments {
         }
     }
     return $resolved
+}
+
+function Get-ExternalLauncherStatusLabel {
+    <# 外部启动器状态码到中文展示标签的唯一映射。 #>
+    param([AllowNull()][string]$StatusCode = 'NotStarted')
+    switch ([string]$StatusCode) {
+        'NotStarted'          { return '未启动' }
+        'LaunchingLauncher'   { return '正在启动 Codex++' }
+        'WaitingTargetWindow' { return '等待 Codex 主窗口' }
+        'EnhancedConnected'   { return '增强已连接' }
+        'NativeMode'          { return '原生模式' }
+        'EnhancedFailed'      { return '增强连接失败' }
+        'EnhancedUnverified'  { return '增强未确认' }
+        'EnhancedLost'        { return '增强已断连' }
+        'LaunchTimeout'       { return '启动超时' }
+        default               { return '未启动' }
+    }
+}
+
+function Get-ToolLauncherTimeoutMs {
+    <#
+      读取单个槽位的 LauncherTimeoutMs（统一钳制 5000..180000，缺省 45000）。
+      所有外部启动路径（启动、重启、护航补拉、冷启动、状态文案）必须走这里，
+      禁止再各自硬编码 45000，否则调整配置后各路径等待时长会互相漂移。
+    #>
+    param(
+        [AllowNull()] $ToolConfig = $null,
+        [int]$Default = 45000
+    )
+    $fallback = Clamp-IntRange -Value $Default -Min 5000 -Max 180000 -Fallback 45000
+    if ($null -eq $ToolConfig -or -not $ToolConfig.PSObject.Properties['LauncherTimeoutMs']) { return $fallback }
+    return (Clamp-IntRange -Value ([double]$ToolConfig.LauncherTimeoutMs) -Min 5000 -Max 180000 -Fallback $fallback)
+}
+
+function Test-CodexPlusStartOnOpenEnabled {
+    <# 只读检查 Codex++ 标记文件 watcher.start-codex-on-open 是否存在（绝不修改 Codex++ 配置）。 #>
+    param([string]$StateDir = '')
+    $dir = $StateDir
+    if ([string]::IsNullOrWhiteSpace($dir)) {
+        $homeDir = $env:USERPROFILE
+        if ([string]::IsNullOrWhiteSpace($homeDir)) {
+            try { $homeDir = [Environment]::GetFolderPath('UserProfile') } catch { $homeDir = '' }
+        }
+        if ([string]::IsNullOrWhiteSpace($homeDir)) { return $false }
+        $dir = Join-Path $homeDir '.codex-session-delete'
+    }
+    try { return (Test-Path -LiteralPath (Join-Path $dir 'watcher.start-codex-on-open')) } catch { return $false }
+}
+
+function Test-ExternalLauncherInFlight {
+    <# 判断外部启动器是否处于在途等待窗口期内（未超时）。 #>
+    param(
+        [AllowNull()] $LaunchState = $null,
+        [datetime]$NowUtc = ([DateTime]::UtcNow)
+    )
+    if ($null -eq $LaunchState) { return $false }
+    $inFlight = $false
+    $deadline = $null
+    if ($LaunchState -is [System.Collections.IDictionary]) {
+        if ($LaunchState.Contains('InFlight')) { $inFlight = [bool]$LaunchState['InFlight'] }
+        if ($LaunchState.Contains('DeadlineUtc')) { $deadline = $LaunchState['DeadlineUtc'] }
+    } else {
+        if ($LaunchState.PSObject.Properties['InFlight']) { $inFlight = [bool]$LaunchState.InFlight }
+        if ($LaunchState.PSObject.Properties['DeadlineUtc']) { $deadline = $LaunchState.DeadlineUtc }
+    }
+    if (-not $inFlight) { return $false }
+    if ($null -eq $deadline) { return $true }
+    try { return ($NowUtc -lt [datetime]$deadline) } catch { return $false }
+}
+
+function Test-CommandLineHasCodexDebugPort {
+    <# 校验窗口所属进程命令行是否包含 Codex++ 注入所需的 --remote-debugging-port 参数；空串返回 $null（无法证伪）。 #>
+    param([AllowNull()][string]$CommandLine = '')
+    $s = [string]$CommandLine
+    if ([string]::IsNullOrWhiteSpace($s)) { return $null }
+    return ($s -match '(?i)(?:^|\s)--remote-debugging-port=\d+(?=\s|$)')
+}
+
+function Resolve-ExternalLauncherDecision {
+    <#
+      外部启动器统一决策引擎（纯函数，覆盖情况 A/B/C/D/E + 在途防重入 + 超时治理）：
+        - 情况 A（Codex++ 与 Codex 均未运行）  -> LaunchViaExternalLauncher（正常模式启动 Codex++，绝不加 --autostart）
+        - 情况 B（Codex++ 已运行，Codex 未运行）-> ActivateExistingManager（不创建多实例，唤起管理器并提示用户启动，不伪报成功、不降级原生）
+        - 情况 C（增强版 Codex 已运行）         -> ReuseOnly（直接复用现有主窗口，状态=增强已连接）
+        - 情况 D（原生 Codex 已运行未连增强）   -> NativeConflict（检查繁忙态，绝不静默杀进程，交由用户显式选择重启或保留）
+        - 情况 E（启动器路径失效或未安装）      -> ExternalLauncherFailed（明确报错；仅当用户显式授权才走 LaunchNativeFallback）
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string]$ToolId,
+        [Parameter(Mandatory = $true)] $ToolConfig,
+        [bool]$LauncherPathValid = $false,
+        [string]$ExpandedLauncherPath = '',
+        [bool]$ManagerRunning = $false,
+        [bool]$TargetProcessRunning = $false,
+        [AllowNull()] $MatchedWindow = $null,
+        [AllowNull()] $EnhancedConnected = $null,
+        [bool]$InFlight = $false,
+        [bool]$TimedOut = $false,
+        [bool]$TargetBusy = $false,
+        [bool]$UserKeptNative = $false,
+        [bool]$AllowExplicitNativeFallback = $false,
+        [bool]$HasStartCodexOnOpenFlag = $true,
+        # 此前是否确认过增强连接：用于区分「掉线」与「从未确认」
+        [bool]$PreviouslyConnected = $false,
+        # 连续明确「未连接」的探测次数：单次 false 绝不判定为原生
+        [int]$FalseStreak = 0
+    )
+
+    $requireEnhanced = $true
+    if ($ToolConfig.PSObject.Properties['RequireEnhancedMode']) {
+        $requireEnhanced = [bool]$ToolConfig.RequireEnhancedMode
+    }
+    $launcherArgs = if ($ToolConfig.PSObject.Properties['LauncherArguments']) { ([string]$ToolConfig.LauncherArguments).Trim() } else { '' }
+    # 防误配：正常拉起 Codex++ 时不注入 --autostart（--autostart 会抑制打开管理器时启动 Codex）
+    $launcherArgs = ([regex]::Replace($launcherArgs, '(?i)(^|\s)--autostart(?=\s|$)', ' ') -replace '\s+', ' ').Trim()
+    $nativeExe = if ($ToolConfig.PSObject.Properties['ExePath']) { ([string]$ToolConfig.ExePath).Trim() } else { '' }
+    $nativeArgs = if ($ToolConfig.PSObject.Properties['Arguments']) { [string]$ToolConfig.Arguments } else { '' }
+    $hasWindow = ($null -ne $MatchedWindow -and $MatchedWindow.PSObject.Properties['Hwnd'] -and [IntPtr]$MatchedWindow.Hwnd -ne [IntPtr]::Zero)
+    $bgEnhancedConnected = ($EnhancedConnected -is [bool] -and $EnhancedConnected)
+    if (-not $hasWindow -or $EnhancedConnected -isnot [bool]) { $EnhancedConnected = $null }
+    $hasTarget = ($hasWindow -or $TargetProcessRunning)
+
+    $makeResult = {
+        param(
+            [string]$Action,
+            [string]$FilePath,
+            [string]$Arguments,
+            [string]$StatusCode,
+            [string]$Reason,
+            [bool]$NeedsUserChoice = $false,
+            [bool]$NeedsManualStart = $false
+        )
+        return [PSCustomObject]@{
+            ToolId                      = $ToolId
+            Action                      = $Action
+            FilePath                    = $FilePath
+            Arguments                   = $Arguments
+            Reason                      = $Reason
+            MatchedWindow               = $MatchedWindow
+            LaunchMode                  = 'ExternalLauncher'
+            LauncherPath                = $ExpandedLauncherPath
+            ManagerRunning              = $ManagerRunning
+            TargetWindowExists          = $hasWindow
+            TargetProcessRunning        = $TargetProcessRunning
+            CodexConnected              = $EnhancedConnected
+            StatusCode                  = $StatusCode
+            StatusLabel                 = (Get-ExternalLauncherStatusLabel -StatusCode $StatusCode)
+            NeedsUserChoice             = $NeedsUserChoice
+            NeedsManualStartFromManager = $NeedsManualStart
+            IsTargetBusy                = $TargetBusy
+            RequireEnhancedMode         = $requireEnhanced
+            HasStartCodexOnOpenFlag     = $HasStartCodexOnOpenFlag
+        }
+    }
+
+    # 情况 C：已有有效窗口，且已验证增强连接（或配置不要求增强模式）-> 直接复用，不重复启动、不重启
+    if ($hasWindow -and (($EnhancedConnected -eq $true) -or (-not $requireEnhanced))) {
+        $sc = if ($EnhancedConnected -eq $true) { 'EnhancedConnected' } else { 'NativeMode' }
+        $rs = if ($EnhancedConnected -eq $true) {
+            '增强版 Codex 主窗口已在运行，直接复用现有窗口。'
+        } else {
+            'Codex 主窗口已在运行（未强制要求增强模式），直接复用现有窗口。'
+        }
+        return (& $makeResult 'ReuseOnly' '' '' $sc $rs $false $false)
+    }
+
+    # 已有目标窗口或目标进程：区分「在途等待增强注入 / 超时未确认 / 掉线 / 用户保留原生 / 情况 D 原生冲突」
+    if ($hasTarget) {
+        if ($UserKeptNative -and $hasWindow) {
+            return (& $makeResult 'ReuseOnly' '' '' 'NativeMode' '用户已选择暂时保留当前原生 Codex 窗口。' $false $false)
+        }
+        if (-not $hasWindow) {
+            # 没有主窗口时，哪怕 Codex++/Codex 后台进程都还在跑，超时也只能报「启动超时」：
+            # 绝不声称「主窗口已出现」，也绝不报「增强连接失败」——那是 20:46:38 的误报根源。
+            if ($TimedOut) {
+                return (& $makeResult 'LaunchTimedOut' '' '' 'LaunchTimeout' '等待 Codex++ 拉起 Codex 主窗口已超时（未检测到 Codex 主窗口，仅有后台进程），已停止自动重试；请检查 Codex++ 管理器或右键手动重试/切换原生备用启动。' $true $false)
+            }
+            if (-not $InFlight -and $ManagerRunning -and $bgEnhancedConnected) {
+                return (& $makeResult 'ActivateExistingManager' $ExpandedLauncherPath '' 'WaitingTargetWindow' '检测到已连 Codex++ 的后台 Codex 进程（可能在系统托盘且无可见主窗口）。为避免执行别名误启重复的原生实例，已唤起 Codex++ 管理器：请从系统托盘恢复 Codex，或右键槽位选择「通过 Codex++ 重启」。' $true $true)
+            }
+            return (& $makeResult 'VerifyEnhanced' '' '' 'WaitingTargetWindow' '检测到后台进程，等待 Codex 主窗口出现后验证增强连接。' $false $false)
+        }
+        # 窗口已在，但增强连接未确认：先分「掉线」「未确认」，只有连续多次明确未连接才认定真实原生。
+        # 单次 false 不作为原生/自动重启的依据，且不吞掉迟到的恢复。
+        if ($TimedOut -or -not $InFlight) {
+            if ($PreviouslyConnected -and -not $InFlight) {
+                return (& $makeResult 'AwaitUserChoice' '' '' 'EnhancedLost' '增强连接已掉线：先前已确认连接，掉线后本轮探测为未连接。不会自动重启或杀窗口；可右键手动重试或暂保留，迟到的恢复会自动认回（增强已连接）。' $true $false)
+            }
+            if ($FalseStreak -ge 2 -and -not $InFlight) {
+                # 连续两次明确未连接，且历史从未连接过：认定为真实原生启动
+                $busyNoteNative = if ($TargetBusy) {
+                    '检测到原生 Codex 正在运行且疑似有执行中的任务，严禁静默结束；请先确认任务状态后再手动选择「通过 Codex++ 重启」或「暂保留原生窗口」。'
+                } else {
+                    '检测到原生 Codex 正在运行但未连接 Codex++；请选择「通过 Codex++ 重启」或「暂保留原生窗口」。'
+                }
+                return (& $makeResult 'NativeConflict' '' '' 'NativeMode' $busyNoteNative $true $false)
+            }
+            if ($TimedOut -or $EnhancedConnected -eq $false) {
+                return (& $makeResult 'AwaitUserChoice' '' '' 'EnhancedUnverified' 'Codex 主窗口已出现但增强连接未确认（单次未连接不作为原生判定），已停止自动重试；不会自动重启，可右键手动重试或暂保留，迟到的恢复会自动认回。' $true $false)
+            }
+        }
+        if ($InFlight) {
+            return (& $makeResult 'VerifyEnhanced' '' '' 'WaitingTargetWindow' '已检测到 Codex，正在验证 Codex++ 增强连接状态。' $false $false)
+        }
+        if ($null -eq $EnhancedConnected -and $requireEnhanced) {
+            return (& $makeResult 'VerifyEnhanced' '' '' 'WaitingTargetWindow' '已检测到 Codex，正在通过 Codex++ 只读接口验证增强状态。' $false $false)
+        }
+        # 情况 D：原生 Codex 已运行，但 Codex++ 未连接（严禁静默杀进程）
+        $busyNote = if ($TargetBusy) {
+            '检测到原生 Codex 正在运行且疑似有执行中的任务，严禁静默结束；请先确认任务状态后再手动选择「通过 Codex++ 重启」或「暂保留原生窗口」。'
+        } else {
+            '检测到原生 Codex 正在运行但未连接 Codex++；请选择「通过 Codex++ 重启」或「暂保留原生窗口」。'
+        }
+        return (& $makeResult 'NativeConflict' '' '' 'NativeMode' $busyNote $true $false)
+    }
+
+    # 目标进程与窗口均不存在：先检查是否已在途或已超时（禁止并发重复拉起与无限重试）
+    if ($TimedOut) {
+        return (& $makeResult 'LaunchTimedOut' '' '' 'LaunchTimeout' '等待 Codex++ 拉起 Codex 主窗口已超时（未检测到 Codex 主窗口），已停止自动重试；请检查 Codex++ 管理器或手动重试。' $true $false)
+    }
+    if ($InFlight) {
+        $waitCode = if ($ManagerRunning) { 'WaitingTargetWindow' } else { 'LaunchingLauncher' }
+        return (& $makeResult 'WaitInFlight' '' '' $waitCode 'Codex++ 正在启动流程中，已阻止重复拉起与自动补启动绕过。' $false $false)
+    }
+
+    # 情况 E：Codex++ 未安装或启动器路径失效（未经用户明确选择，严禁自动降级为原生启动）
+    if (-not $LauncherPathValid) {
+        if ($AllowExplicitNativeFallback -and -not [string]::IsNullOrWhiteSpace($nativeExe)) {
+            return (& $makeResult 'LaunchNativeFallback' $nativeExe $nativeArgs 'NativeMode' '用户已明确选择原生备用方式启动 ChatGPT 客户端。' $false $false)
+        }
+        $missingDisplay = if ([string]::IsNullOrWhiteSpace($ExpandedLauncherPath)) { '（未配置 LauncherPath）' } else { $ExpandedLauncherPath }
+        return (& $makeResult 'ExternalLauncherFailed' '' '' 'EnhancedFailed' ("外部启动器路径失效或未安装：{0}。未自动降级为原生启动，请在设置中重选路径或手动选择原生备用启动。" -f $missingDisplay) $true $false)
+    }
+
+    # 情况 B：Codex++ 管理器已在运行，但 Codex 未运行（v2.9.12 无外部自动拉起接口：唤起现有管理器并提示，绝不创建多实例或降级原生）
+    if ($ManagerRunning) {
+        return (& $makeResult 'ActivateExistingManager' $ExpandedLauncherPath '' 'WaitingTargetWindow' '请在已运行的 Codex++ 管理器中点击启动 Codex。若未弹出窗口，请从托盘打开管理器（适用版本 2.9.12）。' $true $true)
+    }
+
+    # 情况 A：Codex++ 与 Codex 均未运行 -> 正常模式启动 Codex++
+    $aReason = if ($HasStartCodexOnOpenFlag) {
+        'Codex++ 与 Codex 均未运行；以正常模式启动 Codex++（已检测到 watcher.start-codex-on-open），随后等待增强版主窗口。'
+    } else {
+        'Codex++ 与 Codex 均未运行；已以正常模式启动 Codex++（未检测到 watcher.start-codex-on-open，若未自动拉起请在管理器中点击启动 Codex）。'
+    }
+    return (& $makeResult 'LaunchViaExternalLauncher' $ExpandedLauncherPath $launcherArgs 'LaunchingLauncher' $aReason $false (-not $HasStartCodexOnOpenFlag))
 }
 
 function Get-LaunchPlan {
@@ -654,13 +951,35 @@ function Get-LaunchPlan {
         # 视为「Antigravity 启动中」，绝不再发第二次 ProxyGate（否则第二次会弹 "already running" 确认框）。
         [bool]$ProxyGateInFlight = $false,
         # 进程表快照（@{Pid;ParentPid;Name;CommandLine}）；供进程内单测注入，真实路径传 $null 走实时枚举
-        [AllowNull()] $ProcessTable = $null
+        [AllowNull()] $ProcessTable = $null,
+        # 外部启动器在途/已探测状态表（toolId -> @{ InFlight; DeadlineUtc; TimedOut; EnhancedConnected; UserKeptNative }）
+        [AllowNull()][hashtable]$ExternalLaunchStates = $null,
+        # 注入探测/校验回调（供单测与异步链路使用，避免 UI 线程阻塞）
+        [AllowNull()][scriptblock]$EnhancedProbe = $null,
+        [AllowNull()][scriptblock]$LauncherExistsResolver = $null,
+        [AllowNull()][scriptblock]$StartOnOpenResolver = $null,
+        [AllowNull()][scriptblock]$TargetBusyResolver = $null,
+        [AllowNull()][string[]]$AllowNativeFallbackTools = @(),
+        [datetime]$NowUtc = ([DateTime]::UtcNow)
     )
 
     $procSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
     foreach ($pn in $RunningProcessNames) {
         if (-not [string]::IsNullOrWhiteSpace($pn)) {
             [void]$procSet.Add($pn)
+        }
+    }
+    if ($null -ne $ProcessTable) {
+        foreach ($rowP in @($ProcessTable)) {
+            if ($null -eq $rowP) { continue }
+            $rn = ''
+            try {
+                if ($rowP.PSObject.Properties['Name']) { $rn = [string]$rowP.Name }
+                elseif ($rowP.PSObject.Properties['ProcessName']) { $rn = [string]$rowP.ProcessName }
+            } catch { $rn = '' }
+            $rn = $rn.Trim()
+            if ($rn.EndsWith('.exe', [StringComparison]::OrdinalIgnoreCase)) { $rn = $rn.Substring(0, $rn.Length - 4) }
+            if (-not [string]::IsNullOrWhiteSpace($rn)) { [void]$procSet.Add($rn) }
         }
     }
 
@@ -676,6 +995,142 @@ function Get-LaunchPlan {
         $isWebSlot = Test-SlotIsWebApp -Tool $tool -ToolId $toolId
         $useGate = $false
         if ($tool.PSObject.Properties['UseProxyGate']) { $useGate = [bool]$tool.UseProxyGate }
+
+        # 外部启动器策略分支（如 chatgpt -> Codex++）：独立于原生/ProxyGate/WebApp，严禁回退直接启动官方客户端
+        $usesExternal = $false
+        if (Get-Command Test-ToolUsesExternalLauncher -ErrorAction SilentlyContinue) {
+            $usesExternal = [bool](Test-ToolUsesExternalLauncher -Tool $tool)
+        } elseif (-not $isWebSlot -and $tool.PSObject.Properties['LaunchMode'] -and ([string]$tool.LaunchMode) -ieq 'ExternalLauncher') {
+            $usesExternal = $true
+        }
+        if ($usesExternal) {
+            $rawLauncherPath = if ($tool.PSObject.Properties['LauncherPath']) { ([string]$tool.LauncherPath).Trim() } else { '' }
+            $expLauncherPath = if (Get-Command Resolve-ExpandedEnvPath -ErrorAction SilentlyContinue) {
+                Resolve-ExpandedEnvPath -Path $rawLauncherPath
+            } else {
+                try { [System.Environment]::ExpandEnvironmentVariables($rawLauncherPath).Trim() } catch { $rawLauncherPath }
+            }
+            $launcherValid = $false
+            if (-not [string]::IsNullOrWhiteSpace($expLauncherPath)) {
+                if ($null -ne $LauncherExistsResolver) {
+                    try { $launcherValid = [bool](& $LauncherExistsResolver $expLauncherPath $toolId) } catch { $launcherValid = $false }
+                } else {
+                    try { $launcherValid = (Test-Path -LiteralPath $expLauncherPath) } catch { $launcherValid = $false }
+                }
+            }
+            $launcherProcName = if (Get-Command Get-ToolLauncherProcessName -ErrorAction SilentlyContinue) {
+                Get-ToolLauncherProcessName -Tool $tool
+            } elseif (-not [string]::IsNullOrWhiteSpace($expLauncherPath)) {
+                try { [System.IO.Path]::GetFileNameWithoutExtension($expLauncherPath) } catch { '' }
+            } else { '' }
+            $targetProcNameExt = if (Get-Command Get-ToolTargetProcessName -ErrorAction SilentlyContinue) {
+                Get-ToolTargetProcessName -Tool $tool
+            } else { [string]$tool.ProcessName }
+
+            $managerRunning = $false
+            foreach ($mp in @($launcherProcName, 'codex-plus-plus', 'codex-plus-plus-manager')) {
+                if (-not [string]::IsNullOrWhiteSpace($mp) -and $procSet.Contains($mp)) { $managerRunning = $true; break }
+            }
+            $targetProcRunning = $hasWindow -or (-not [string]::IsNullOrWhiteSpace($targetProcNameExt) -and $procSet.Contains($targetProcNameExt))
+
+            $extSt = $null
+            if ($null -ne $ExternalLaunchStates -and $ExternalLaunchStates.ContainsKey($toolId)) {
+                $extSt = $ExternalLaunchStates[$toolId]
+            }
+            $inFlight = Test-ExternalLauncherInFlight -LaunchState $extSt -NowUtc $NowUtc
+            $timedOut = $false
+            $enhancedConn = $null
+            $userKeptNative = $false
+            # 掉线判定只认「此前确实确认过连接」；连续未连接次数只认显式 false 探测
+            $wasConnectedBefore = $false
+            $falseStreak = 0
+            if ($null -ne $extSt) {
+                $wasInFlight = $false
+                $dlUtc = $null
+                if ($extSt -is [System.Collections.IDictionary]) {
+                    if ($extSt.Contains('TimedOut')) { $timedOut = [bool]$extSt['TimedOut'] }
+                    if ($extSt.Contains('InFlight')) { $wasInFlight = [bool]$extSt['InFlight'] }
+                    if ($extSt.Contains('DeadlineUtc')) { $dlUtc = $extSt['DeadlineUtc'] }
+                    if ($extSt.Contains('EnhancedConnected')) { $enhancedConn = $extSt['EnhancedConnected'] }
+                    if ($extSt.Contains('UserKeptNative')) { $userKeptNative = [bool]$extSt['UserKeptNative'] }
+                    if ($extSt.Contains('WasConnected')) { $wasConnectedBefore = [bool]$extSt['WasConnected'] }
+                    if ($extSt.Contains('FalseStreak')) { $falseStreak = [int]$extSt['FalseStreak'] }
+                } else {
+                    if ($extSt.PSObject.Properties['TimedOut']) { $timedOut = [bool]$extSt.TimedOut }
+                    if ($extSt.PSObject.Properties['InFlight']) { $wasInFlight = [bool]$extSt.InFlight }
+                    if ($extSt.PSObject.Properties['DeadlineUtc']) { $dlUtc = $extSt.DeadlineUtc }
+                    if ($extSt.PSObject.Properties['EnhancedConnected']) { $enhancedConn = $extSt.EnhancedConnected }
+                    if ($extSt.PSObject.Properties['UserKeptNative']) { $userKeptNative = [bool]$extSt.UserKeptNative }
+                    if ($extSt.PSObject.Properties['WasConnected']) { $wasConnectedBefore = [bool]$extSt.WasConnected }
+                    if ($extSt.PSObject.Properties['FalseStreak']) { $falseStreak = [int]$extSt.FalseStreak }
+                }
+                if (-not $timedOut -and $wasInFlight -and $null -ne $dlUtc) {
+                    try { if ($NowUtc -ge [datetime]$dlUtc) { $timedOut = $true; $inFlight = $false } } catch { }
+                }
+            }
+            # 上一次已确认连接也算「连接过」：掉线不能因为本次探测把历史抹掉
+            if ($enhancedConn -eq $true) { $wasConnectedBefore = $true }
+
+            if ($null -ne $EnhancedProbe -and ($hasWindow -or ($targetProcRunning -and $managerRunning -and -not $inFlight -and -not $timedOut))) {
+                # 本次探测没有有效布尔结果时，不沿用上次连接成功的缓存。
+                $enhancedConn = $null
+                try {
+                    $probeRes = & $EnhancedProbe $expLauncherPath $toolId
+                    if ($probeRes -is [bool]) { $enhancedConn = $probeRes }
+                    elseif ($null -ne $probeRes -and (-not $probeRes.PSObject.Properties['Probed'] -or
+                            ($probeRes.Probed -is [bool] -and $probeRes.Probed))) {
+                        foreach ($field in @('Connected', 'CodexConnected')) {
+                            if ($probeRes.PSObject.Properties[$field] -and $probeRes.$field -is [bool]) {
+                                $enhancedConn = $probeRes.$field
+                                break
+                            }
+                        }
+                    }
+                } catch { $enhancedConn = $null }
+            }
+            if ($hasWindow -and $enhancedConn -eq $true -and $null -ne $matchedWindow -and $matchedWindow.PSObject.Properties['CommandLine']) {
+                $hasCdp = Test-CommandLineHasCodexDebugPort -CommandLine ([string]$matchedWindow.CommandLine)
+                if ($hasCdp -eq $false) { $enhancedConn = $false }
+            }
+
+            $targetBusy = $false
+            if ($null -ne $TargetBusyResolver -and ($hasWindow -or $targetProcRunning)) {
+                try {
+                    $bRes = & $TargetBusyResolver $toolId
+                    if ($bRes -is [bool]) { $targetBusy = $bRes }
+                    elseif ($null -ne $bRes -and $bRes.PSObject.Properties['IsBusy']) { $targetBusy = [bool]$bRes.IsBusy }
+                } catch { $targetBusy = $false }
+            }
+
+            $hasStartOnOpen = $true
+            if ($null -ne $StartOnOpenResolver) {
+                try { $hasStartOnOpen = [bool](& $StartOnOpenResolver $toolId) } catch { $hasStartOnOpen = $false }
+            } else {
+                $hasStartOnOpen = Test-CodexPlusStartOnOpenEnabled
+            }
+            $allowNativeFb = ($null -ne $AllowNativeFallbackTools -and (@($AllowNativeFallbackTools) -contains $toolId))
+
+            $extDecision = Resolve-ExternalLauncherDecision `
+                -ToolId $toolId `
+                -ToolConfig $tool `
+                -LauncherPathValid $launcherValid `
+                -ExpandedLauncherPath $expLauncherPath `
+                -ManagerRunning $managerRunning `
+                -TargetProcessRunning $targetProcRunning `
+                -MatchedWindow $matchedWindow `
+                -EnhancedConnected $enhancedConn `
+                -InFlight $inFlight `
+                -TimedOut $timedOut `
+                -TargetBusy $targetBusy `
+                -UserKeptNative $userKeptNative `
+                -AllowExplicitNativeFallback $allowNativeFb `
+                -HasStartCodexOnOpenFlag $hasStartOnOpen `
+                -PreviouslyConnected $wasConnectedBefore `
+                -FalseStreak $falseStreak
+
+            $plan += $extDecision
+            continue
+        }
 
         # 1 号槽只有在「显式 UseProxyGate=true 且仍是桌面软件」时才走 ProxyGate 专属路径；
         # 关掉代理开关或改配成独立网页应用后，按普通桌面 / 隔离网页应用生成计划。
@@ -783,19 +1238,24 @@ function Get-LaunchPlan {
         }
     }
 
-    # 为每个计划步骤补上工作目录（WorkBuddy 等 Electron 客户端缺 cwd 会直接退出不建窗）
+    # 为每个计划步骤补上工作目录（WorkBuddy 等 Electron 客户端缺 cwd 会直接退出不建窗；外部启动器用启动器所在目录）
     foreach ($step in $plan) {
         $wd = ''
-        $tid = [string]$step.ToolId
-        if (-not [string]::IsNullOrWhiteSpace($tid) -and $Config.Tools.PSObject.Properties[$tid]) {
-            $wd = Get-ToolLaunchWorkingDirectory -ToolConfig $Config.Tools.$tid
-        }
-        [void]($step | Add-Member -NotePropertyName WorkingDirectory -NotePropertyValue $wd -Force -PassThru)
         $viaSc = $false
-        if (-not [string]::IsNullOrWhiteSpace($tid) -and $Config.Tools.PSObject.Properties[$tid]) {
+        $tid = [string]$step.ToolId
+        $actName = if ($step.PSObject.Properties['Action']) { [string]$step.Action } else { '' }
+        if ($actName -eq 'LaunchViaExternalLauncher' -or $actName -eq 'ActivateExistingManager') {
+            $fpExt = if ($step.PSObject.Properties['FilePath']) { [string]$step.FilePath } else { '' }
+            if (-not [string]::IsNullOrWhiteSpace($fpExt)) {
+                try { $wd = Split-Path -Parent $fpExt } catch { $wd = '' }
+            }
+            $viaSc = $false
+        } elseif (-not [string]::IsNullOrWhiteSpace($tid) -and $Config.Tools.PSObject.Properties[$tid]) {
+            $wd = Get-ToolLaunchWorkingDirectory -ToolConfig $Config.Tools.$tid
             $toolSc = $Config.Tools.$tid
             if ($toolSc.PSObject.Properties['LaunchViaShortcut']) { $viaSc = [bool]$toolSc.LaunchViaShortcut }
         }
+        [void]($step | Add-Member -NotePropertyName WorkingDirectory -NotePropertyValue $wd -Force -PassThru)
         [void]($step | Add-Member -NotePropertyName LaunchViaShortcut -NotePropertyValue $viaSc -Force -PassThru)
     }
 

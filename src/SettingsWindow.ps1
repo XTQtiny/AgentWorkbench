@@ -867,6 +867,19 @@ function New-SettingsWindowContext {
         SlotEditorStatus     = $null
         DesktopPanel         = $null
         WebPanel             = $null
+        SlotLaunchModeSeg    = $null
+        ExternalLauncherPanel = $null
+        SlotLauncherPathBox  = $null
+        SlotLauncherBrowseBtn = $null
+        SlotLauncherArgsBox  = $null
+        SlotTargetProcBox    = $null
+        SlotLauncherTimeoutBox = $null
+        SlotRequireEnhancedCheck = $null
+        SlotRestoreNativeBtn = $null
+        SlotValidateLauncherBtn = $null
+        SlotLauncherHint     = $null
+        GetSlotEditorLaunchMode = $null
+        SetSlotEditorLaunchMode = $null
         SlotNameBox          = $null
         SlotExeBox           = $null
         SlotWorkDirBox       = $null
@@ -1447,11 +1460,11 @@ function New-SettingsWindowContext {
     # ── 槽位软件配置编辑器（替换软件 / 独立网页应用 / 一键抓取窗口）──
     # 全部控件真实挂到卡片 Body 上；切换槽位/切换类型/窗口加载期间只回填表单，绝不触发 Persist。
     $ctx.EditSlotId = 'antigravity'
-    $ctx.SlotToolIds = @('antigravity', 'gemini', 'dsh', 'workbuddy')
+    $ctx.SlotToolIds = @(Get-ConfigToolIds -Config $ctx.Config)
 
-    # 4 个槽位按钮的高亮 + 文案（当前编辑对象用强调色实心高亮）
+    # 全部槽位按钮的高亮 + 文案（当前编辑对象用强调色实心高亮）
     $ctx.RefreshSlotEditorButtons = {
-        $ids = @('antigravity', 'gemini', 'dsh', 'workbuddy')
+        $ids = @(Get-ConfigToolIds -Config $ctx.Config)
         for ($i = 0; $i -lt $ids.Count; $i++) {
             $tid = [string]$ids[$i]
             if (-not $ctx.EditSlotButtons.ContainsKey($tid)) { continue }
@@ -1514,6 +1527,28 @@ function New-SettingsWindowContext {
         return 'Desktop'
     }.GetNewClosure()
 
+    $ctx.GetSlotEditorLaunchMode = {
+        if (-not $ctx.Segs.ContainsKey('SlotLaunchMode')) { return 'Native' }
+        foreach ($rb in @($ctx.Segs['SlotLaunchMode'].Items)) {
+            if ([bool]$rb.IsChecked) { return (Resolve-ToolLaunchMode -Value ([string]$rb.Tag)) }
+        }
+        return 'Native'
+    }.GetNewClosure()
+
+    $ctx.SetSlotEditorLaunchMode = {
+        param([string]$LaunchMode)
+        $isExt = ((Resolve-ToolLaunchMode -Value $LaunchMode) -eq 'ExternalLauncher')
+        if ($null -ne $ctx.ExternalLauncherPanel) {
+            $ctx.ExternalLauncherPanel.Visibility = if ($isExt) { [System.Windows.Visibility]::Visible } else { [System.Windows.Visibility]::Collapsed }
+        }
+        if ($isExt -and $null -ne $ctx.SlotLauncherPathBox -and [string]::IsNullOrWhiteSpace([string]$ctx.SlotLauncherPathBox.Text)) {
+            $ctx.SlotLauncherPathBox.Text = '%LOCALAPPDATA%\Programs\Codex++\codex-plus-plus.exe'
+        }
+        if ($isExt -and $null -ne $ctx.SlotTargetProcBox -and [string]::IsNullOrWhiteSpace([string]$ctx.SlotTargetProcBox.Text) -and $null -ne $ctx.SlotProcBox) {
+            $ctx.SlotTargetProcBox.Text = ([string]$ctx.SlotProcBox.Text).Trim()
+        }
+    }.GetNewClosure()
+
     # 回填：把槽位真实配置灌进真实控件（不写盘）
     $ctx.LoadSlotEditor = {
         param([string]$ToolId = '')
@@ -1529,6 +1564,11 @@ function New-SettingsWindowContext {
             $disp = Get-SlotFieldText -Tool $tool -Name 'DisplayName'
             $appType = Get-SlotFieldText -Tool $tool -Name 'AppType'
             if ([string]::IsNullOrWhiteSpace($appType)) { $appType = if ($tid -eq 'gemini') { 'WebApp' } else { 'Desktop' } }
+            $launchMode = Resolve-ToolLaunchMode -Value (Get-SlotFieldText -Tool $tool -Name 'LaunchMode')
+            $launcherTimeout = 45000
+            if ($tool.PSObject.Properties['LauncherTimeoutMs']) {
+                try { $launcherTimeout = Clamp-IntRange -Value ([double]$tool.LauncherTimeoutMs) -Min 5000 -Max 180000 -Fallback 45000 } catch { $launcherTimeout = 45000 }
+            }
 
             $ctx.SlotNameBox.Text = $disp
             $ctx.SlotExeBox.Text = Get-SlotFieldText -Tool $tool -Name 'ExePath'
@@ -1546,6 +1586,21 @@ function New-SettingsWindowContext {
             $ctx.SlotWatchCheck.IsChecked = $watchOn
             $ctx.WebWatchCheck.IsChecked = $watchOn
 
+            if ($null -ne $ctx.SlotLauncherPathBox) { $ctx.SlotLauncherPathBox.Text = Get-SlotFieldText -Tool $tool -Name 'LauncherPath' }
+            if ($null -ne $ctx.SlotLauncherArgsBox) { $ctx.SlotLauncherArgsBox.Text = Get-SlotFieldText -Tool $tool -Name 'LauncherArguments' }
+            if ($null -ne $ctx.SlotTargetProcBox) {
+                $tpVal = Get-SlotFieldText -Tool $tool -Name 'TargetProcessName'
+                $ctx.SlotTargetProcBox.Text = $tpVal
+            }
+            if ($null -ne $ctx.SlotLauncherTimeoutBox) { $ctx.SlotLauncherTimeoutBox.Text = [string]$launcherTimeout }
+            if ($null -ne $ctx.SlotRequireEnhancedCheck) {
+                $ctx.SlotRequireEnhancedCheck.IsChecked = Get-SlotFieldBool -Tool $tool -Name 'RequireEnhancedMode' -Default $false
+            }
+            if ($null -ne $ctx.SlotLauncherHint) {
+                $ctx.SlotLauncherHint.Text = '支持环境变量（如 %LOCALAPPDATA%\Programs\Codex++\codex-plus-plus.exe），保留原始 ExePath 随时可切回原生启动。'
+                $ctx.SlotLauncherHint.Foreground = New-SettingsBrush $ctx.Theme.TextSecondary
+            }
+
             $ctx.WebNameBox.Text = $disp
             $ctx.WebUrlBox.Text = Get-SlotFieldText -Tool $tool -Name 'Url'
 
@@ -1555,10 +1610,17 @@ function New-SettingsWindowContext {
                 }
                 & $ctx.RefreshSegState 'SlotAppType'
             }
+            if ($ctx.Segs.ContainsKey('SlotLaunchMode')) {
+                foreach ($rb in @($ctx.Segs['SlotLaunchMode'].Items)) {
+                    $rb.IsChecked = ([string]$rb.Tag -eq [string]$launchMode)
+                }
+                & $ctx.RefreshSegState 'SlotLaunchMode'
+            }
             & $ctx.SetSlotEditorAppType $appType
+            & $ctx.SetSlotEditorLaunchMode $launchMode
             $ctx.SlotCaptureList.SelectedIndex = -1
             & $ctx.RefreshSlotEditorButtons
-            $typeLabel = if ([string]$appType -eq 'WebApp') { '独立网页应用' } else { '桌面软件' }
+            $typeLabel = if ([string]$appType -eq 'WebApp') { '独立网页应用' } elseif ($launchMode -eq 'ExternalLauncher') { '桌面软件 · 外部启动器' } else { '桌面软件 · 原生启动' }
             $ctx.SlotEditorStatus.Text = ('正在编辑 {0}：{1}（{2}）—— 未改动前不会写盘' -f $tid, $disp, $typeLabel)
             $ctx.SlotEditorStatus.Foreground = New-SettingsBrush $ctx.Theme.TextSecondary
         } finally {
@@ -1640,10 +1702,32 @@ function New-SettingsWindowContext {
             }
             $patch.LaunchViaShortcut = $false
             $patch.WatchTasks = [bool]$ctx.WebWatchCheck.IsChecked
-            # 互斥字段：网页槽位不可能需要幽灵清理或 ProxyGate
+            # 互斥字段：网页槽位不可能需要幽灵清理、ProxyGate 或外部启动器
             $patch.AllowGhostProcessCleanup = $false
             $patch.UseProxyGate = $false
+            $patch.LaunchMode = 'Native'
+            $patch.RequireEnhancedMode = $false
         } else {
+            $launchMode = & $ctx.GetSlotEditorLaunchMode
+            $lpText = if ($null -ne $ctx.SlotLauncherPathBox) { ([string]$ctx.SlotLauncherPathBox.Text).Trim() } else { '' }
+            $laText = if ($null -ne $ctx.SlotLauncherArgsBox) { ([string]$ctx.SlotLauncherArgsBox.Text).Trim() } else { '' }
+            $tpText = if ($null -ne $ctx.SlotTargetProcBox) { ([string]$ctx.SlotTargetProcBox.Text).Trim() } else { '' }
+            $tmoVal = 45000
+            if ($null -ne $ctx.SlotLauncherTimeoutBox -and -not [string]::IsNullOrWhiteSpace([string]$ctx.SlotLauncherTimeoutBox.Text)) {
+                $parsedTmo = 0
+                if ([int]::TryParse(([string]$ctx.SlotLauncherTimeoutBox.Text).Trim(), [ref]$parsedTmo)) {
+                    $tmoVal = Clamp-IntRange -Value $parsedTmo -Min 5000 -Max 180000 -Fallback 45000
+                } else {
+                    $ctx.SlotEditorStatus.Text = '等待超时必须是整数毫秒（5000~180000），未保存'
+                    $ctx.SlotEditorStatus.Foreground = New-SettingsBrush '#F87171'
+                    return $false
+                }
+            }
+            if ($launchMode -eq 'ExternalLauncher' -and [string]::IsNullOrWhiteSpace($lpText)) {
+                $ctx.SlotEditorStatus.Text = '外部启动器模式下启动器路径不能为空，未保存'
+                $ctx.SlotEditorStatus.Foreground = New-SettingsBrush '#F87171'
+                return $false
+            }
             $patch.ExePath = ([string]$ctx.SlotExeBox.Text).Trim()
             $patch.WorkingDirectory = ([string]$ctx.SlotWorkDirBox.Text).Trim()
             $patch.Arguments = ([string]$ctx.SlotArgsBox.Text).Trim()
@@ -1654,6 +1738,12 @@ function New-SettingsWindowContext {
             $patch.LaunchViaShortcut = [bool]$ctx.SlotShortcutCheck.IsChecked
             $patch.AllowGhostProcessCleanup = [bool]$ctx.SlotGhostCheck.IsChecked
             $patch.WatchTasks = [bool]$ctx.SlotWatchCheck.IsChecked
+            $patch.LaunchMode = $launchMode
+            $patch.LauncherPath = $lpText
+            $patch.LauncherArguments = $laText
+            $patch.TargetProcessName = $tpText
+            $patch.LauncherTimeoutMs = $tmoVal
+            $patch.RequireEnhancedMode = if ($null -ne $ctx.SlotRequireEnhancedCheck) { [bool]$ctx.SlotRequireEnhancedCheck.IsChecked } else { $false }
             # 互斥字段：桌面槽位不继承旧的网址 / 隔离目录
             $patch.Url = ''
             $patch.IsolatedProfileDir = ''
@@ -1719,7 +1809,7 @@ function New-SettingsWindowContext {
         return $count
     }.GetNewClosure()
 
-    $cardSlotEdit = New-SettingsCard -Ctx $ctx -Parent $p0 -Title '槽位软件配置' -Keywords '软件 替换 应用 网页 网址 抓取 窗口 路径 Exe lnk WebApp 槽位 类型 桌面 浏览 进程 窗口类名 标题关键词 工作目录 启动参数 退出跟随 快捷方式 幽灵 残留 隔离目录'
+    $cardSlotEdit = New-SettingsCard -Ctx $ctx -Parent $p0 -Title '槽位软件配置' -Keywords '软件 替换 应用 网页 网址 抓取 窗口 路径 Exe lnk WebApp 槽位 类型 桌面 浏览 进程 窗口类名 标题关键词 工作目录 启动参数 退出跟随 快捷方式 幽灵 残留 隔离目录 启动方式 外部启动器 Codex++ LaunchMode LauncherPath 增强模式'
     $cardSlotEdit.Page = 0
 
     $ctx.SlotEditorHint = New-SettingsText -Text '选槽位 → 改表单 → 点「应用」；切换只回填不落盘，保存后顶栏立即热刷新。' -Size 10 -Color $ctx.Theme.TextSecondary -Role 'TextSecondary'
@@ -1732,16 +1822,16 @@ function New-SettingsWindowContext {
     $ctx.SlotEditorStatus.TextWrapping = [System.Windows.TextWrapping]::Wrap
     [void]$cardSlotEdit.Body.Children.Add($ctx.SlotEditorStatus)
 
-    # ① 4 个槽位切换按钮（高亮 = 当前编辑对象）
+    # ① 全部槽位切换按钮（高亮 = 当前编辑对象；5+ 槽自动换行不裁切）
     $rowSlotSel = New-SettingsFormRow -Ctx $ctx -Parent $cardSlotEdit.Body -Label '编辑槽位' -Hint '高亮即当前编辑对象'
-    $slotSelPanel = New-Object System.Windows.Controls.StackPanel
-    $slotSelPanel.Orientation = [System.Windows.Controls.Orientation]::Horizontal
+    $slotSelPanel = New-Object System.Windows.Controls.WrapPanel
     $ctx.EditSlotButtons = @{}
-    for ($ei = 0; $ei -lt 4; $ei++) {
-        $tidE = [string]@('antigravity', 'gemini', 'dsh', 'workbuddy')[$ei]
+    $editIds = @(Get-ConfigToolIds -Config $ctx.Config)
+    for ($ei = 0; $ei -lt $editIds.Count; $ei++) {
+        $tidE = [string]$editIds[$ei]
         $btnE = New-SettingsButton -Ctx $ctx -Text ([string]($ei + 1)) -StyleKey 'FlatBtn' -Role ('SlotEdit_' + $tidE)
         $btnE.Tag = $tidE
-        $btnE.Margin = New-Object System.Windows.Thickness(0, 0, 6, 0)
+        $btnE.Margin = New-Object System.Windows.Thickness(0, 0, 6, 4)
         $btnE.Add_Click({
             param($s, $e)
             [void](& $ctx.SelectEditSlot ([string]$s.Tag))
@@ -1839,6 +1929,115 @@ function New-SettingsWindowContext {
     $ctx.SlotWatchCheck = New-SettingsCheck -Ctx $ctx -Text '任务完成提醒' -Tag 'SlotWatchTasks' -Checked $true
     $ctx.SlotWatchCheck.ToolTip = '关闭后本槽位不采样、不亮绿点、不推送（适合长时间挂着的网页/聊天窗）'
     foreach ($slotCb in @($ctx.SlotCloseOnExitCheck, $ctx.SlotShortcutCheck, $ctx.SlotGhostCheck, $ctx.SlotWatchCheck)) { [void]$rowSlotFlags.Host.Children.Add($slotCb) }
+
+    # ③-B 启动方式（原生启动 vs 外部启动器如 Codex++）：保留原始 ExePath，随时可切换恢复
+    $rowLaunchMode = New-SettingsFormRow -Ctx $ctx -Parent $ctx.DesktopPanel -Label '启动方式' -Hint 'Codex++ 走外部启动器'
+    $ctx.SlotLaunchModeSeg = New-SettingsSeg -Ctx $ctx -Parent $rowLaunchMode.Host -GroupName 'SlotLaunchMode' -Labels @('原生启动', '外部启动器 (Codex++)') -Values @('Native', 'ExternalLauncher') -Current 'Native' -OnChanged {
+        param([string]$v)
+        & $ctx.SetSlotEditorLaunchMode $v
+        if (-not [bool]$ctx.Suppress) {
+            $ctx.SlotEditorStatus.Text = if ($v -eq 'ExternalLauncher') { '已切换为外部启动器模式：请确认启动器路径后点「应用」保存' } else { '已切换为原生启动模式：原 ExePath 已保留，点「应用」保存生效' }
+            $ctx.SlotEditorStatus.Foreground = New-SettingsBrush $ctx.Theme.TextSecondary
+        }
+    }.GetNewClosure()
+
+    $extBorder = New-Object System.Windows.Controls.Border
+    $extBorder.BorderBrush = New-SettingsBrush $ctx.Theme.CardBorder
+    $extBorder.BorderThickness = New-Object System.Windows.Thickness(2, 0, 0, 0)
+    $extBorder.Padding = New-Object System.Windows.Thickness(10, 4, 0, 2)
+    $extBorder.Margin = New-Object System.Windows.Thickness(0, 2, 0, 6)
+    $extInner = New-Object System.Windows.Controls.StackPanel
+    $extBorder.Child = $extInner
+    $extBorder.Visibility = [System.Windows.Visibility]::Collapsed
+    $ctx.ExternalLauncherPanel = $extBorder
+    [void]$ctx.DesktopPanel.Children.Add($extBorder)
+
+    $rowLp = New-SettingsFormRow -Ctx $ctx -Parent $extInner -Label '启动器路径' -Hint '支持 %LOCALAPPDATA%' -LabelWidth 138
+    $ctx.SlotLauncherPathBox = New-SettingsInputBox -Ctx $ctx -Width 210 -Tag 'SlotLauncherPathInput'
+    [void]$rowLp.Host.Children.Add($ctx.SlotLauncherPathBox)
+    $ctx.SlotLauncherBrowseBtn = New-SettingsButton -Ctx $ctx -Text '浏览…' -StyleKey 'FlatBtn' -Width 62 -Role 'SlotLauncherBrowseBtn'
+    $ctx.SlotLauncherBrowseBtn.Margin = New-Object System.Windows.Thickness(6, 0, 0, 0)
+    $ctx.SlotLauncherBrowseBtn.ToolTip = '选择外部启动器（如 codex-plus-plus.exe）'
+    $ctx.SlotLauncherBrowseBtn.Add_Click({
+        param($s, $e)
+        if ($null -eq $ctx.SlotLauncherPathBox) { return }
+        $dlg = New-Object Microsoft.Win32.OpenFileDialog
+        $dlg.Title = '选择外部启动器程序（如 codex-plus-plus.exe）'
+        $dlg.Filter = '可执行文件 (*.exe)|*.exe|所有文件 (*.*)|*.*'
+        $dlg.CheckFileExists = $true
+        $dlg.Multiselect = $false
+        $curLp = Resolve-ExpandedEnvPath -Path ([string]$ctx.SlotLauncherPathBox.Text)
+        if (-not [string]::IsNullOrWhiteSpace($curLp)) {
+            $curDir = ''
+            try { $curDir = [System.IO.Path]::GetDirectoryName($curLp) } catch { $curDir = '' }
+            if (-not [string]::IsNullOrWhiteSpace($curDir) -and (Test-Path -LiteralPath $curDir)) { $dlg.InitialDirectory = $curDir }
+        }
+        if ($dlg.ShowDialog($ctx.Window) -ne $true) { return }
+        $pickedPath = [string]$dlg.FileName
+        if ([string]::IsNullOrWhiteSpace($pickedPath)) { return }
+        $localBase = [Environment]::GetFolderPath('LocalApplicationData')
+        if (-not [string]::IsNullOrWhiteSpace($localBase) -and $pickedPath.StartsWith($localBase + '\', [StringComparison]::OrdinalIgnoreCase)) {
+            $pickedPath = '%LOCALAPPDATA%' + $pickedPath.Substring($localBase.Length)
+        }
+        $ctx.SlotLauncherPathBox.Text = $pickedPath
+        $ctx.SlotEditorStatus.Text = ('已选启动器：{0}（点「应用」保存）' -f $pickedPath)
+        $ctx.SlotEditorStatus.Foreground = New-SettingsBrush $ctx.Theme.TextSecondary
+    }.GetNewClosure())
+    [void]$rowLp.Host.Children.Add($ctx.SlotLauncherBrowseBtn)
+
+    $rowLa = New-SettingsFormRow -Ctx $ctx -Parent $extInner -Label '启动器参数' -Hint '正常模式留空，勿加 --autostart' -LabelWidth 138
+    $ctx.SlotLauncherArgsBox = New-SettingsInputBox -Ctx $ctx -Width 278 -Tag 'SlotLauncherArgsInput'
+    [void]$rowLa.Host.Children.Add($ctx.SlotLauncherArgsBox)
+
+    $rowTp = New-SettingsFormRow -Ctx $ctx -Parent $extInner -Label '目标进程名' -Hint '空=沿用进程名（如 ChatGPT）' -LabelWidth 138
+    $ctx.SlotTargetProcBox = New-SettingsInputBox -Ctx $ctx -Width 160 -Tag 'SlotTargetProcessInput'
+    [void]$rowTp.Host.Children.Add($ctx.SlotTargetProcBox)
+    $tmoLbl = New-SettingsText -Text '超时(ms)' -Size 10.5 -Color $ctx.Theme.TextSecondary -Role 'TextSecondary'
+    $tmoLbl.Margin = New-Object System.Windows.Thickness(10, 0, 5, 0)
+    $tmoLbl.VerticalAlignment = [System.Windows.VerticalAlignment]::Center
+    [void]$rowTp.Host.Children.Add($tmoLbl)
+    $ctx.SlotLauncherTimeoutBox = New-SettingsInputBox -Ctx $ctx -Text '45000' -Width 64 -Tag 'SlotLauncherTimeoutInput'
+    [void]$rowTp.Host.Children.Add($ctx.SlotLauncherTimeoutBox)
+
+    $rowEnh = New-SettingsFormRow -Ctx $ctx -Parent $extInner -Label '增强与恢复' -Hint '不会自动降级原生' -LabelWidth 138
+    $ctx.SlotRequireEnhancedCheck = New-SettingsCheck -Ctx $ctx -Text '要求增强模式已连接' -Tag 'SlotRequireEnhanced' -Checked $true
+    [void]$rowEnh.Host.Children.Add($ctx.SlotRequireEnhancedCheck)
+    $ctx.SlotValidateLauncherBtn = New-SettingsButton -Ctx $ctx -Text '检测路径' -StyleKey 'FlatBtn' -Width 68 -Role 'SlotValidateLauncherBtn'
+    $ctx.SlotValidateLauncherBtn.Add_Click({
+        param($s, $e)
+        $rawLp = if ($null -ne $ctx.SlotLauncherPathBox) { ([string]$ctx.SlotLauncherPathBox.Text).Trim() } else { '' }
+        $expLp = Resolve-ExpandedEnvPath -Path $rawLp
+        $exists = (-not [string]::IsNullOrWhiteSpace($expLp) -and (Test-Path -LiteralPath $expLp))
+        $hasFlag = Test-CodexPlusStartOnOpenEnabled
+        if ($exists) {
+            $flagNote = if ($hasFlag) { '；已检测到 watcher.start-codex-on-open' } else { '；未检测到 watcher.start-codex-on-open（打开管理器后需手动点启动）' }
+            $ctx.SlotLauncherHint.Text = ('启动器路径有效：{0}{1}' -f $expLp, $flagNote)
+            $ctx.SlotLauncherHint.Foreground = New-SettingsBrush '#34D399'
+        } else {
+            $ctx.SlotLauncherHint.Text = ('启动器路径不存在：{0}（请点「浏览…」重新选择或恢复原生启动）' -f $expLp)
+            $ctx.SlotLauncherHint.Foreground = New-SettingsBrush '#F87171'
+        }
+    }.GetNewClosure())
+    [void]$rowEnh.Host.Children.Add($ctx.SlotValidateLauncherBtn)
+    $ctx.SlotRestoreNativeBtn = New-SettingsButton -Ctx $ctx -Text '恢复原生' -StyleKey 'GhostBtn' -Width 68 -Role 'SlotRestoreNativeBtn'
+    $ctx.SlotRestoreNativeBtn.ToolTip = '将当前槽位切回原生启动模式（保留原 ExePath；点「应用」保存）'
+    $ctx.SlotRestoreNativeBtn.Add_Click({
+        param($s, $e)
+        if ($ctx.Segs.ContainsKey('SlotLaunchMode')) {
+            foreach ($rb in @($ctx.Segs['SlotLaunchMode'].Items)) {
+                $rb.IsChecked = ([string]$rb.Tag -eq 'Native')
+            }
+            & $ctx.RefreshSegState 'SlotLaunchMode'
+        }
+        & $ctx.SetSlotEditorLaunchMode 'Native'
+        $ctx.SlotEditorStatus.Text = '已切换回原生启动模式（原 ExePath 未改动；点「应用」保存生效）'
+        $ctx.SlotEditorStatus.Foreground = New-SettingsBrush '#34D399'
+    }.GetNewClosure())
+    [void]$rowEnh.Host.Children.Add($ctx.SlotRestoreNativeBtn)
+
+    $ctx.SlotLauncherHint = New-SettingsText -Text '支持环境变量（如 %LOCALAPPDATA%\Programs\Codex++\codex-plus-plus.exe），保留原始 ExePath 随时可切回原生启动。' -Size 9.5 -Color $ctx.Theme.TextSecondary -Role 'TextSecondary'
+    $ctx.SlotLauncherHint.Margin = New-Object System.Windows.Thickness(0, 0, 0, 4)
+    [void]$extInner.Children.Add($ctx.SlotLauncherHint)
 
     # ④ 一键抓取当前窗口（非模态下拉框，选中即回填真实输入框）
     $rowSlotCapture = New-SettingsFormRow -Ctx $ctx -Parent $ctx.DesktopPanel -Label '抓取当前窗口' -Hint '选中即回填'
@@ -1956,7 +2155,7 @@ function New-SettingsWindowContext {
         param([string]$ToolId, [bool]$On)
         if (-not $ctx.Config.Tools.PSObject.Properties[$ToolId]) { return $false }
         $count = 0
-        foreach ($k in @('antigravity', 'gemini', 'dsh', 'workbuddy')) {
+        foreach ($k in @(Get-ConfigToolIds -Config $ctx.Config)) {
             if (-not $ctx.Config.Tools.PSObject.Properties[$k]) { continue }
             $tk = $ctx.Config.Tools.$k
             $val = if ($k -eq $ToolId) { $On } elseif ($tk.PSObject.Properties['Enabled']) { [bool]$tk.Enabled } else { $true }
@@ -2021,7 +2220,7 @@ function New-SettingsWindowContext {
     $ctx.SlotHint.Margin = New-Object System.Windows.Thickness(0, 2, 0, 6)
     [void]$cardSlots.Body.Children.Add($ctx.SlotHint)
     $ctx.SlotChecks = @{}
-    $slotIdsUi = @('antigravity', 'gemini', 'dsh', 'workbuddy')
+    $slotIdsUi = @(Get-ConfigToolIds -Config $ctx.Config)
     for ($ui2 = 0; $ui2 -lt $slotIdsUi.Count; $ui2++) {
         $tidUi = [string]$slotIdsUi[$ui2]
         if (-not $ctx.Config.Tools.PSObject.Properties[$tidUi]) { continue }
@@ -2093,7 +2292,7 @@ function New-SettingsWindowContext {
     }.GetNewClosure())
     $ctx.SegBinders += @{ Field = 'CloseAction'; Seg = 'CloseAction'; MapOn = $null; MapOff = $null }
 
-    $rowExitApps = New-SettingsRow -Ctx $ctx -Card $cardBoot -Label '退出时同时关闭 4 个 AI' -Hint '先发关闭请求；独立客户端仍存活才强制结束，不结束共享 Edge'
+    $rowExitApps = New-SettingsRow -Ctx $ctx -Card $cardBoot -Label '退出时询问是否关闭应用' -Hint '默认取消。确认后仅请求关闭跟随退出的应用，不强制结束进程'
     [void](New-SettingsSeg -Ctx $ctx -Parent $rowExitApps.Host -GroupName 'ExitCloseApps' -Labels @('开启', '关闭') -Values @('on', 'off') -Current $(if ($ctx.Config.PSObject.Properties['ExitCloseApps'] -and [bool]$ctx.Config.ExitCloseApps) { 'on' } else { 'off' }) -OnChanged {
         param([string]$v)
         $ctx.Config.ExitCloseApps = ($v -eq 'on')
@@ -2279,7 +2478,8 @@ function New-SettingsWindowContext {
     }.GetNewClosure())
 
     $ctx.AvatarSlots = @()
-    for ($ai = 0; $ai -lt 4; $ai++) {
+    $avatarSlotCount = @(Get-ConfigToolIds -Config $ctx.Config).Count
+    for ($ai = 0; $ai -lt $avatarSlotCount; $ai++) {
         $aRow = New-Object System.Windows.Controls.DockPanel
         $aRow.Margin = New-Object System.Windows.Thickness(0, 0, 0, 8)
         $aRow.LastChildFill = $true
@@ -2367,7 +2567,8 @@ function New-SettingsWindowContext {
         @{ Name = '单格全屏切换'; Conf = [string]$ctx.Config.ZoomHotkey; Live = [string]$State.ActiveZoomHotkey },
         @{ Name = 'Agent工作台/外部互切'; Conf = [string]$ctx.Config.AltTabToggleHotkey; Live = [string]$State.ActiveAltTabHotkey }
     )
-    for ($ki = 0; $ki -lt 4; $ki++) {
+    $hkSlotCount = [Math]::Max(@(Get-ConfigToolIds -Config $ctx.Config).Count, [Math]::Max($slotKeysConf.Count, $slotKeysLive.Count))
+    for ($ki = 0; $ki -lt $hkSlotCount; $ki++) {
         $c = if ($ki -lt $slotKeysConf.Count) { [string]$slotKeysConf[$ki] } else { '' }
         $l = if ($ki -lt $slotKeysLive.Count) { [string]$slotKeysLive[$ki] } else { '' }
         $hkRows += @{ Name = ('槽位 {0} 聚焦' -f ($ki + 1)); Conf = $c; Live = $l }
@@ -2448,7 +2649,7 @@ function New-SettingsWindowContext {
     $ctx.SegBinders += @{ Field = 'EnableLogRotation'; Seg = 'LogRotation'; MapOn = 'on'; MapOff = 'off' }
 
     # ── 任务完成提醒（AI 任务完成提示 + 手机 Webhook 推送）────────
-    $cardTask = New-SettingsCard -Ctx $ctx -Parent $p4 -Title '任务完成提醒' -Keywords '任务 完成 提醒 通知 绿点 提示音 气泡 Webhook 手机 推送 企业微信 Server酱 PushPlus 自定义 EnableTaskWatcher TaskNotifyBadge TaskNotifySound TaskNotifyToast TaskNotifyWebhook WebhookProvider WebhookUrl TaskBusyMinSeconds TaskIdleConfirmSeconds GeminiIsolatedProfile Gemini 隔离 独立浏览器 user-data-dir 误报'
+    $cardTask = New-SettingsCard -Ctx $ctx -Parent $p4 -Title '任务完成提醒' -Keywords '任务 完成 提醒 通知 绿点 提示音 气泡 Webhook 手机 推送 企业微信 Server酱 PushPlus 自定义 摘要 预览 待确认 收件箱 静音 NeedsInput Inbox EnableTaskWatcher TaskNotifyBadge TaskNotifySound TaskNotifyToast TaskNotifyWebhook TaskNotifyWebhookIncludePreview WebhookProvider WebhookUrl TaskBusyMinSeconds TaskIdleConfirmSeconds GeminiIsolatedProfile Gemini 隔离 独立浏览器 user-data-dir 误报'
     $cardTask.Page = 4
 
     $rowTaskOn = New-SettingsRow -Ctx $ctx -Card $cardTask -Label '任务完成提醒' -Hint '总开关：关闭后不亮灯、不响铃、不推送'
@@ -2517,6 +2718,16 @@ function New-SettingsWindowContext {
         & $ctx.Persist
     }.GetNewClosure())
     $ctx.SegBinders += @{ Field = 'TaskNotifyWebhook'; Seg = 'TaskWebhook'; MapOn = 'on'; MapOff = 'off' }
+
+    $rowHookPreview = New-SettingsRow -Ctx $ctx -Card $cardTask -Label 'Webhook 附带回复摘要' -Hint '默认关闭以防敏感内容走公网；本机顶栏与收件箱始终显示摘要'
+    [void](New-SettingsSeg -Ctx $ctx -Parent $rowHookPreview.Host -GroupName 'TaskWebhookPreview' -Labels @('开启', '关闭') -Values @('on', 'off') -Current $(if ($ctx.Config.PSObject.Properties['TaskNotifyWebhookIncludePreview'] -and [bool]$ctx.Config.TaskNotifyWebhookIncludePreview) { 'on' } else { 'off' }) -OnChanged {
+        param([string]$v)
+        $on = ($v -eq 'on')
+        $ctx.Config.TaskNotifyWebhookIncludePreview = $on
+        if ($null -ne $ctx.State -and $null -ne $ctx.State.Config) { $ctx.State.Config.TaskNotifyWebhookIncludePreview = $on }
+        & $ctx.Persist
+    }.GetNewClosure())
+    $ctx.SegBinders += @{ Field = 'TaskNotifyWebhookIncludePreview'; Seg = 'TaskWebhookPreview'; MapOn = 'on'; MapOff = 'off' }
 
     # 前台防打扰策略（三选一 + 实时说明）
     $rowTaskFocus = New-SettingsRow -Ctx $ctx -Card $cardTask -Label '前台防打扰' -Hint '窗口在前台时是否还提醒（挂机 AFK 自动放行）'
@@ -2731,7 +2942,8 @@ function New-SettingsWindowContext {
     [void]$cardDiag.Body.Children.Add($ctx.Diag.ModeText)
 
     $ctx.Diag.Rows = @()
-    for ($di = 0; $di -lt 4; $di++) {
+    $diagSlotCount = @(Get-ConfigToolIds -Config $ctx.Config).Count
+    for ($di = 0; $di -lt $diagSlotCount; $di++) {
         $dRow = New-Object System.Windows.Controls.DockPanel
         $dRow.Margin = New-Object System.Windows.Thickness(0, 0, 0, 4)
         $dName = New-SettingsText -Text ('槽位 {0}' -f ($di + 1)) -Size 11 -Color $ctx.Theme.TextPrimary -Role 'TextPrimary'

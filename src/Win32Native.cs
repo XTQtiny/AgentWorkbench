@@ -346,6 +346,63 @@ namespace Workbench.Native
             [PreserveSig] int Commit();
         }
 
+        // Windows Shell ITaskbarList：仅靠 SetWindowLongPtr(WS_EX_TOOLWINDOW) 无法让 Windows 11 任务栏
+        // 立刻移除已创建/已可见窗口的图标（尤其是 Electron / Chromium / MSIX 窗口），必须同步 DeleteTab/AddTab。
+        [ComImport]
+        [Guid("56FDF342-FD6D-11d0-958A-006097C9A090")]
+        [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface ITaskbarList
+        {
+            [PreserveSig] int HrInit();
+            [PreserveSig] int AddTab(IntPtr hwnd);
+            [PreserveSig] int DeleteTab(IntPtr hwnd);
+            [PreserveSig] int ActivateTab(IntPtr hwnd);
+            [PreserveSig] int SetActiveAlt(IntPtr hwnd);
+        }
+
+        private static readonly Guid CLSID_TaskbarList = new Guid("56FDF344-FD6D-11d0-958A-006097C9A090");
+
+        [ThreadStatic]
+        private static ITaskbarList _threadTaskbarList;
+
+        public static bool TrySetTaskbarTabVisible(IntPtr hWnd, bool visible)
+        {
+            if (hWnd == IntPtr.Zero || !IsWindow(hWnd)) return false;
+            for (int attempt = 0; attempt < 2; attempt++)
+            {
+                try
+                {
+                    if (_threadTaskbarList == null)
+                    {
+                        Type tbType = Type.GetTypeFromCLSID(CLSID_TaskbarList, false);
+                        if (tbType == null) return false;
+                        object inst = Activator.CreateInstance(tbType);
+                        ITaskbarList tb = inst as ITaskbarList;
+                        if (tb == null)
+                        {
+                            if (inst != null) { try { Marshal.ReleaseComObject(inst); } catch { } }
+                            return false;
+                        }
+                        if (tb.HrInit() < 0)
+                        {
+                            try { Marshal.ReleaseComObject(tb); } catch { }
+                            return false;
+                        }
+                        _threadTaskbarList = tb;
+                    }
+                    int hr = visible ? _threadTaskbarList.AddTab(hWnd) : _threadTaskbarList.DeleteTab(hWnd);
+                    if (hr >= 0) return true;
+                }
+                catch { }
+                if (_threadTaskbarList != null)
+                {
+                    try { Marshal.ReleaseComObject(_threadTaskbarList); } catch { }
+                    _threadTaskbarList = null;
+                }
+            }
+            return false;
+        }
+
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, uint dwProcessId);
 
@@ -963,6 +1020,18 @@ namespace Workbench.Native
             {
                 SetWindowExStyle(hWnd, next);
             }
+            if (!isHostTopBar)
+            {
+                TrySetTaskbarTabVisible(hWnd, false);
+                if (IsIconic(hWnd))
+                {
+                    ParkMinimizedToolWindowOffscreen(hWnd);
+                }
+            }
+            else if (IsWindowVisible(hWnd))
+            {
+                TrySetTaskbarTabVisible(hWnd, true);
+            }
         }
 
         public static void RestoreNormalAppWindowFlags(IntPtr hWnd)
@@ -973,6 +1042,10 @@ namespace Workbench.Native
             if (next != cur)
             {
                 SetWindowExStyle(hWnd, next);
+            }
+            if (IsWindowVisible(hWnd))
+            {
+                TrySetTaskbarTabVisible(hWnd, true);
             }
         }
 
@@ -1245,10 +1318,16 @@ namespace Workbench.Native
                 return new MoveResultDto { Success = false, Hwnd = hwnd, RequestedTarget = target, Message = "Invalid HWND" };
             }
 
+            bool wasIconicOrZoomed = false;
             if (IsIconic(hwnd) || IsZoomed(hwnd))
             {
+                wasIconicOrZoomed = true;
                 ShowWindowAsync(hwnd, SW_RESTORE);
-                Thread.Sleep(60);
+                for (int waitIdx = 0; waitIdx < 12; waitIdx++)
+                {
+                    Thread.Sleep(20);
+                    if (!IsIconic(hwnd) && !IsZoomed(hwnd)) break;
+                }
             }
 
             RECT wr, dwm;
@@ -1313,6 +1392,11 @@ namespace Workbench.Native
                 }
             }
 
+            if (wasIconicOrZoomed)
+            {
+                RedrawWindow(hwnd, IntPtr.Zero, IntPtr.Zero, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_FRAME);
+            }
+
             RECT finalWr, finalDwm;
             GetWindowRect(hwnd, out finalWr);
             if (!TryGetDwmFrame(hwnd, out finalDwm)) finalDwm = finalWr;
@@ -1373,27 +1457,58 @@ namespace Workbench.Native
             return found;
         }
 
+        /// <summary>
+        /// 带有 WS_EX_TOOLWINDOW 的窗口在最小化后会被 Windows 停靠在桌面底边（形如黑/白药丸残影）。
+        /// 将已最小化的工具窗移到 (-32000, -32000)，既彻底消除底边残影，又保持 IsIconic/IsWindowVisible 与还原坐标不受影响。
+        /// </summary>
+        public static bool ParkMinimizedToolWindowOffscreen(IntPtr hWnd)
+        {
+            if (hWnd == IntPtr.Zero || !IsWindow(hWnd) || !IsIconic(hWnd)) return false;
+            long exStyle = GetExStyle(hWnd);
+            if ((exStyle & WS_EX_TOOLWINDOW) == 0) return false;
+            RECT r;
+            if (GetWindowRect(hWnd, out r) && r.Left <= -30000 && r.Top <= -30000) return true;
+            return SetWindowPos(hWnd, IntPtr.Zero, -32000, -32000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+
         // 同步最小化 + 校验 + 补发 WM_SYSCOMMAND，确保 ·藏 槽位绝不留在桌面遮挡
         public static bool ForceMinimize(IntPtr hWnd)
         {
             if (hWnd == IntPtr.Zero || !IsWindow(hWnd)) return false;
             try
             {
-                if (IsIconic(hWnd)) return true;
+                if (IsIconic(hWnd))
+                {
+                    ParkMinimizedToolWindowOffscreen(hWnd);
+                    return true;
+                }
                 // 只用异步 ShowWindow / 投递消息：对繁忙的 Electron 窗口，同步 ShowWindow 可能阻塞数分钟
                 ShowWindowAsync(hWnd, SW_MINIMIZE);
                 for (int i = 0; i < 6; i++)
                 {
                     Thread.Sleep(25);
-                    if (IsIconic(hWnd)) return true;
+                    if (IsIconic(hWnd))
+                    {
+                        ParkMinimizedToolWindowOffscreen(hWnd);
+                        return true;
+                    }
                 }
                 PostMessage(hWnd, (uint)WM_SYSCOMMAND, (IntPtr)SC_MINIMIZE, IntPtr.Zero);
                 for (int i = 0; i < 8; i++)
                 {
                     Thread.Sleep(25);
-                    if (IsIconic(hWnd)) return true;
+                    if (IsIconic(hWnd))
+                    {
+                        ParkMinimizedToolWindowOffscreen(hWnd);
+                        return true;
+                    }
                 }
-                return IsIconic(hWnd);
+                if (IsIconic(hWnd))
+                {
+                    ParkMinimizedToolWindowOffscreen(hWnd);
+                    return true;
+                }
+                return false;
             }
             catch
             {
@@ -1404,12 +1519,42 @@ namespace Workbench.Native
         public static void MinimizeWindows(IntPtr[] hwnds)
         {
             if (hwnds == null) return;
+            bool anyPending = false;
             foreach (IntPtr h in hwnds)
             {
-                if (h != IntPtr.Zero && IsWindow(h) && !IsIconic(h))
+                if (h == IntPtr.Zero || !IsWindow(h)) continue;
+                if (IsIconic(h))
+                {
+                    ParkMinimizedToolWindowOffscreen(h);
+                }
+                else
                 {
                     ShowWindowAsync(h, SW_MINIMIZE);
+                    anyPending = true;
                 }
+            }
+            if (!anyPending) return;
+            for (int i = 0; i < 8; i++)
+            {
+                Thread.Sleep(25);
+                bool allIconic = true;
+                foreach (IntPtr h in hwnds)
+                {
+                    if (h == IntPtr.Zero || !IsWindow(h)) continue;
+                    if (IsIconic(h))
+                    {
+                        ParkMinimizedToolWindowOffscreen(h);
+                    }
+                    else
+                    {
+                        if (i == 3)
+                        {
+                            PostMessage(h, (uint)WM_SYSCOMMAND, (IntPtr)SC_MINIMIZE, IntPtr.Zero);
+                        }
+                        allIconic = false;
+                    }
+                }
+                if (allIconic) break;
             }
         }
 
@@ -1421,6 +1566,11 @@ namespace Workbench.Native
                 if (h != IntPtr.Zero && IsWindow(h) && (IsIconic(h) || IsZoomed(h)))
                 {
                     ShowWindowAsync(h, SW_RESTORE);
+                    if ((GetExStyle(h) & WS_EX_TOOLWINDOW) != 0)
+                    {
+                        TrySetTaskbarTabVisible(h, false);
+                    }
+                    RedrawWindow(h, IntPtr.Zero, IntPtr.Zero, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_FRAME);
                 }
             }
         }
@@ -1434,6 +1584,11 @@ namespace Workbench.Native
                 if (h != IntPtr.Zero && IsWindow(h) && IsIconic(h))
                 {
                     ShowWindowAsync(h, SW_SHOWNOACTIVATE);
+                    if ((GetExStyle(h) & WS_EX_TOOLWINDOW) != 0)
+                    {
+                        TrySetTaskbarTabVisible(h, false);
+                    }
+                    RedrawWindow(h, IntPtr.Zero, IntPtr.Zero, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_FRAME);
                 }
             }
         }
@@ -1876,6 +2031,15 @@ namespace Workbench.Native
             return list;
         }
 
+        public void EnsureTrackedHiddenFromTaskbar(IntPtr topBarHwnd)
+        {
+            foreach (IntPtr h in _savedExStyles.Keys)
+            {
+                if (h == IntPtr.Zero || h == topBarHwnd || !Win32Api.IsWindow(h)) continue;
+                Win32Api.ApplySingleAltTabWindowFlags(h, false);
+            }
+        }
+
         public int RestoreAllStyles()
         {
             int count = 0;
@@ -1885,6 +2049,10 @@ namespace Workbench.Native
                 if (_savedExStyles.TryRemove(h, out orig) && Win32Api.IsWindow(h))
                 {
                     Win32Api.SetWindowExStyle(h, orig);
+                    if (Win32Api.IsWindowVisible(h))
+                    {
+                        Win32Api.TrySetTaskbarTabVisible(h, true);
+                    }
                     Win32Api.TrySetWindowCornerPreference(h, 0);
                     Win32Api.SetWindowMoveResizeLocked(h, false);
                     count++;

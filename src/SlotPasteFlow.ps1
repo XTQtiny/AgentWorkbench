@@ -18,9 +18,23 @@ function Test-SlotPasteHotkeyEnabled {
 }
 
 function Get-ConfigSlotPasteHotkeys {
-    <# 读取 4 个槽位的粘贴热键：数组长度不足补空串（空串 = 该槽不注册）。 #>
+    <# 读取全部槽位的粘贴热键（默认 4 槽，配置新增槽位时自动按槽位数扩展）：数组长度不足补空串（空串 = 该槽不注册）。 #>
     param([AllowNull()] $Config = $null)
-    $result = @('', '', '', '')
+    $slotCount = 4
+    if ($null -ne $Config) {
+        try {
+            if ($Config.PSObject.Properties['Tools'] -and $null -ne $Config.Tools) {
+                $tCount = @($Config.Tools.PSObject.Properties | Where-Object { $null -ne $_.Value }).Count
+                if ($tCount -gt $slotCount) { $slotCount = $tCount }
+            }
+            if ($Config.PSObject.Properties['SlotPasteHotkeys'] -and $null -ne $Config.SlotPasteHotkeys) {
+                $kCount = @($Config.SlotPasteHotkeys).Count
+                if ($kCount -gt $slotCount) { $slotCount = $kCount }
+            }
+        } catch { }
+    }
+    $result = @()
+    for ($i = 0; $i -lt $slotCount; $i++) { $result += '' }
     if ($null -eq $Config) { return $result }
     $arr = @()
     try {
@@ -28,7 +42,7 @@ function Get-ConfigSlotPasteHotkeys {
             $arr = @($Config.SlotPasteHotkeys)
         }
     } catch { $arr = @() }
-    for ($i = 0; $i -lt 4; $i++) {
+    for ($i = 0; $i -lt $slotCount; $i++) {
         if ($i -lt $arr.Count) { $result[$i] = ([string]$arr[$i]).Trim() }
     }
     return $result
@@ -36,13 +50,27 @@ function Get-ConfigSlotPasteHotkeys {
 
 function Get-SlotPasteRegistrations {
     <#
-      算出 4 个槽位该注册哪些粘贴热键：
+      算出全部槽位该注册哪些粘贴热键：
         - EnableSlotPasteHotkeys=false -> 全部不注册；
         - SlotPasteHotkeys 里某一项置空 -> 仅该槽不注册（可单独关闭）；
-        - 缺字段的旧配置 -> 回落到默认 Alt+Shift+1~4。
+        - 缺字段的旧配置 -> 回落到默认 Alt+Shift+1~N。
     #>
     param([AllowNull()] $Config = $null)
-    $defaults = @('Alt+Shift+1', 'Alt+Shift+2', 'Alt+Shift+3', 'Alt+Shift+4')
+    $slotCount = 4
+    if ($null -ne $Config) {
+        try {
+            if ($Config.PSObject.Properties['Tools'] -and $null -ne $Config.Tools) {
+                $tCount = @($Config.Tools.PSObject.Properties | Where-Object { $null -ne $_.Value }).Count
+                if ($tCount -gt $slotCount) { $slotCount = $tCount }
+            }
+            if ($Config.PSObject.Properties['SlotPasteHotkeys'] -and $null -ne $Config.SlotPasteHotkeys) {
+                $kCount = @($Config.SlotPasteHotkeys).Count
+                if ($kCount -gt $slotCount) { $slotCount = $kCount }
+            }
+        } catch { }
+    }
+    $defaults = @()
+    for ($i = 0; $i -lt $slotCount; $i++) { $defaults += ("Alt+Shift+$($i + 1)") }
     $hasField = $false
     if ($null -ne $Config) {
         try { $hasField = [bool]($Config.PSObject.Properties['SlotPasteHotkeys'] -and $null -ne $Config.SlotPasteHotkeys) } catch { $hasField = $false }
@@ -51,8 +79,8 @@ function Get-SlotPasteRegistrations {
     $enabled = Test-SlotPasteHotkeyEnabled -Config $Config
 
     $registrations = @()
-    for ($i = 0; $i -lt 4; $i++) {
-        $key = ([string]$configured[$i]).Trim()
+    for ($i = 0; $i -lt $slotCount; $i++) {
+        $key = if ($i -lt $configured.Count) { ([string]$configured[$i]).Trim() } else { '' }
         $isOn = ($enabled -and -not [string]::IsNullOrWhiteSpace($key))
         $registrations += [PSCustomObject]@{
             SlotIndex = $i

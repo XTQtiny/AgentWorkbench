@@ -141,7 +141,7 @@ function Test-StartupSettleSettled {
     $offArr = @(if ($null -ne $SlotOffline) { $SlotOffline } else { @() })
     $hwArr = @(if ($null -ne $SlotHwnds) { $SlotHwnds } else { @() })
     $hiddenArr = @(if ($null -ne $ModeHiddenHwnds) { $ModeHiddenHwnds } else { @() })
-    $limit = [Math]::Min(4, $order.Count)
+    $limit = $order.Count
 
     for ($i = 0; $i -lt $limit; $i++) {
         $h = [IntPtr]::Zero
@@ -210,7 +210,7 @@ function Resolve-StartupSettlePlan {
     $hwArr = @(if ($null -ne $SlotHwnds) { $SlotHwnds } else { @() })
     $hiddenArr = @(if ($null -ne $ModeHiddenHwnds) { $ModeHiddenHwnds } else { @() })
     $mode = [string]$Config.Mode
-    $limit = [Math]::Min(4, $order.Count)
+    $limit = $order.Count
 
     for ($i = 0; $i -lt $limit; $i++) {
         $tid = [string]$order[$i]
@@ -348,7 +348,7 @@ function Invoke-StartupSettleApply {
 
     foreach ($claim in @($Plan.HiddenClaims)) {
         $slotIdx = [int]$claim.SlotIndex
-        if ($slotIdx -lt 0 -or $slotIdx -gt 3) { continue }
+        if ($slotIdx -lt 0 -or $slotIdx -ge @($State.SlotHwnds).Count) { continue }
         $hwnd = [IntPtr]$claim.Hwnd
         $hiddenOk = $true
         if ([bool]$claim.NeedHide) {
@@ -376,7 +376,7 @@ function Invoke-StartupSettleApply {
 
     foreach ($claim in @($Plan.VisibleClaims)) {
         $slotIdx = [int]$claim.SlotIndex
-        if ($slotIdx -lt 0 -or $slotIdx -gt 3) { continue }
+        if ($slotIdx -lt 0 -or $slotIdx -ge @($State.SlotHwnds).Count) { continue }
         $hwnd = [IntPtr]$claim.Hwnd
         if ($slotIdx -lt @($State.SlotHwnds).Count) { $State.SlotHwnds[$slotIdx] = $hwnd }
         if ($slotIdx -lt @($State.SlotOffline).Count) { $State.SlotOffline[$slotIdx] = $false }

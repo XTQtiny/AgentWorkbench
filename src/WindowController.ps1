@@ -294,10 +294,439 @@ function Invoke-ToolShellLaunch {
     }
 }
 
+function Remove-SensitiveLogText {
+    <# 日志脱敏：确保外部启动器日志绝不泄露 Token / API Key / Cookie / 密码。 #>
+    param([AllowNull()][string]$Text = '')
+    $s = [string]$Text
+    if ([string]::IsNullOrWhiteSpace($s)) { return '' }
+    $s = [regex]::Replace($s, '(?i)(token|api[_-]?key|password|passwd|secret|cookie|authorization|bearer)\s*([:=])\s*([^\s;,&"'']+)', '$1$2***')
+    return $s
+}
+
+function Write-ExternalLauncherLog {
+    <# 写入结构化外部启动器日志（不含敏感凭据）。 #>
+    param(
+        [string]$LogPath = '',
+        [AllowNull()][scriptblock]$Log = $null,
+        [string]$ToolId = '',
+        [string]$LaunchMode = 'ExternalLauncher',
+        [string]$LauncherPath = '',
+        [bool]$ManagerRunning = $false,
+        [bool]$TargetWindowExists = $false,
+        [int]$ElapsedMs = 0,
+        [string]$MatchResult = 'none',
+        [string]$AutoRelaunch = 'none',
+        [AllowNull()] $CodexConnected = $null,
+        [string]$Status = '',
+        [string]$Reason = ''
+    )
+    $connText = if ($null -eq $CodexConnected) { 'unknown' } elseif ([bool]$CodexConnected) { 'true' } else { 'false' }
+    $safePath = Remove-SensitiveLogText -Text $LauncherPath
+    $safeReason = Remove-SensitiveLogText -Text $Reason
+    $lineBody = ("[ExternalLauncher] tool={0} mode={1} launcher=`"{2}`" managerRunning={3} targetWindow={4} elapsedMs={5} match={6} autoRelaunch={7} codexConnected={8} status={9} reason=`"{10}`"" -f `
+        $ToolId, $LaunchMode, $safePath, $ManagerRunning, $TargetWindowExists, $ElapsedMs, $MatchResult, $AutoRelaunch, $connText, $Status, $safeReason)
+    if ($null -ne $Log) {
+        try { & $Log $lineBody } catch { }
+    }
+    if (-not [string]::IsNullOrWhiteSpace($LogPath)) {
+        try {
+            $entry = "{0} {1}" -f (Get-Date).ToString('o'), $lineBody
+            [System.IO.File]::AppendAllText($LogPath, $entry + [Environment]::NewLine, (New-Object System.Text.UTF8Encoding($false)))
+        } catch { }
+    }
+    return $lineBody
+}
+
+function New-ExternalLauncherTrackState {
+    <# 创建单工具外部启动器追踪状态（非阻塞异步等待与超时控制）。 #>
+    param(
+        [string]$ToolId = '',
+        [string]$LauncherPath = '',
+        [int]$TimeoutMs = 45000,
+        [bool]$InFlight = $false,
+        [bool]$ManagerExisted = $false,
+        [bool]$TargetExisted = $false,
+        [AllowNull()] $EnhancedConnected = $null,
+        [string]$StatusCode = 'NotStarted',
+        [string]$Reason = '',
+        [string]$Action = '',
+        [bool]$TimedOut = $false,
+        [bool]$UserKeptNative = $false,
+        [bool]$NeedsUserChoice = $false,
+        [bool]$NeedsManualStart = $false,
+        [bool]$IsTargetBusy = $false,
+        # 是否曾经确认过增强连接（掉线 vs 从未确认 的判定依据，永不被单次 false 覆盖）
+        [bool]$WasConnected = $false,
+        # 连续明确「未连接」次数（单次 false 不作原生判定）
+        [int]$FalseStreak = 0,
+        [datetime]$NowUtc = ([DateTime]::UtcNow)
+    )
+    $clampedTimeout = Clamp-IntRange -Value $TimeoutMs -Min 5000 -Max 180000 -Fallback 45000
+    $deadline = if ($InFlight) { $NowUtc.AddMilliseconds($clampedTimeout) } else { $null }
+    return @{
+        ToolId              = $ToolId
+        LauncherPath        = $LauncherPath
+        TimeoutMs           = $clampedTimeout
+        InFlight            = $InFlight
+        StartedUtc          = $NowUtc
+        DeadlineUtc         = $deadline
+        TimedOut            = $TimedOut
+        ManagerExisted      = $ManagerExisted
+        TargetExisted       = $TargetExisted
+        EnhancedConnected   = $EnhancedConnected
+        WasConnected        = $WasConnected
+        FalseStreak         = $FalseStreak
+        StatusCode          = $StatusCode
+        StatusLabel         = (Get-ExternalLauncherStatusLabel -StatusCode $StatusCode)
+        Reason              = $Reason
+        Action              = $Action
+        UserKeptNative      = $UserKeptNative
+        NeedsUserChoice     = $NeedsUserChoice
+        NeedsManualStart    = $NeedsManualStart
+        IsTargetBusy        = $IsTargetBusy
+        LastProbeUtc        = $null
+        LastError           = ''
+    }
+}
+
+function Resolve-ExternalTimeoutReport {
+    <#
+      截止时间用尽后的唯一收口口径（状态码+文案），供巡检/决策共用：
+        - 没有主窗口（哪怕后台进程还在）      -> LaunchTimeout「启动超时」，绝不说窗口已出现、绝不说增强失败
+        - 有主窗口且此前确认过连接            -> EnhancedLost「增强已断连」，不自动重启
+        - 有主窗口但从未确认过连接            -> EnhancedUnverified「增强未确认」，单次 false 不作原生判定
+    #>
+    param(
+        [bool]$HasWindow = $false,
+        [bool]$WasConnected = $false
+    )
+    if (-not $HasWindow) {
+        return [PSCustomObject]@{
+            StatusCode  = 'LaunchTimeout'
+            StatusLabel = (Get-ExternalLauncherStatusLabel -StatusCode 'LaunchTimeout')
+            Reason      = '等待 Codex++ 拉起 Codex 主窗口已超时（未检测到 Codex 主窗口，仅有后台进程），已停止自动重试；请检查 Codex++ 管理器或右键手动重试/切换原生备用启动。'
+        }
+    }
+    if ($WasConnected) {
+        return [PSCustomObject]@{
+            StatusCode  = 'EnhancedLost'
+            StatusLabel = (Get-ExternalLauncherStatusLabel -StatusCode 'EnhancedLost')
+            Reason      = '增强连接已掉线：先前已确认连接，掉线后本轮探测未连接。不会自动重启或杀窗口；可右键手动重试或暂保留，迟到的恢复会自动认回（增强已连接）。'
+        }
+    }
+    return [PSCustomObject]@{
+        StatusCode  = 'EnhancedUnverified'
+        StatusLabel = (Get-ExternalLauncherStatusLabel -StatusCode 'EnhancedUnverified')
+        Reason      = 'Codex 主窗口已出现但增强连接未确认（单次未连接不作为原生判定），已停止自动重试；不会自动重启，可右键手动重试或暂保留原生窗口。'
+    }
+}
+
+function Test-ExternalProbeDue {
+    # 只决定是否读取状态。超时后允许发现迟到的连接，绝不重发启动请求。
+    param([AllowNull()][hashtable]$Track, [datetime]$NowUtc = [datetime]::UtcNow)
+    if ($null -eq $Track) { return $true }
+    if ($Track.UserKeptNative) { return $false }
+    if ($null -eq $Track.LastProbeUtc) { return $true }
+    $interval = if ($Track.EnhancedConnected -eq $true) { 120 } elseif ($Track.InFlight) { 4.5 } else { 20 }
+    return (($NowUtc - [datetime]$Track.LastProbeUtc).TotalSeconds -ge $interval)
+}
+
+function Test-CodexPlusEnhancedConnection {
+    <#
+      调用 Codex++ 官方只读 MCP 入口（codex-plus-plus.exe --codex-plus-extension-mcp），
+      执行 codexpp_extension_list 并解析 codexConnected 字段，验证当前 Codex 是否处于增强连接态。
+      绝不修改客户端文件、绝不读取账号凭据、绝不在 UI 线程同步调用。
+    #>
+    param(
+        [AllowNull()][string]$LauncherPath = '',
+        [int]$TimeoutMs = 8000,
+        [AllowNull()][scriptblock]$ProbeOverride = $null
+    )
+    $expanded = Resolve-ExpandedEnvPath -Path $LauncherPath
+    if ($null -ne $ProbeOverride) {
+        $swO = [System.Diagnostics.Stopwatch]::StartNew()
+        try {
+            $ov = & $ProbeOverride $expanded
+            $swO.Stop()
+            if ($ov -is [bool]) {
+                return [PSCustomObject]@{ Probed = $true; Connected = $ov; ExtensionCount = 0; ElapsedMs = [int]$swO.ElapsedMilliseconds; Error = '' }
+            }
+            if ($null -ne $ov) {
+                $pOk = if ($ov.PSObject.Properties['Probed']) { [bool]$ov.Probed } else { $true }
+                $pConn = if ($ov.PSObject.Properties['Connected']) { [bool]$ov.Connected } elseif ($ov.PSObject.Properties['CodexConnected']) { [bool]$ov.CodexConnected } else { $false }
+                $pCnt = if ($ov.PSObject.Properties['ExtensionCount']) { [int]$ov.ExtensionCount } else { 0 }
+                $pErr = if ($ov.PSObject.Properties['Error']) { [string]$ov.Error } else { '' }
+                return [PSCustomObject]@{ Probed = $pOk; Connected = $pConn; ExtensionCount = $pCnt; ElapsedMs = [int]$swO.ElapsedMilliseconds; Error = $pErr }
+            }
+        } catch {
+            $swO.Stop()
+            return [PSCustomObject]@{ Probed = $false; Connected = $false; ExtensionCount = 0; ElapsedMs = [int]$swO.ElapsedMilliseconds; Error = $_.Exception.Message }
+        }
+    }
+
+    if ([string]::IsNullOrWhiteSpace($expanded) -or -not (Test-Path -LiteralPath $expanded)) {
+        return [PSCustomObject]@{
+            Probed         = $false
+            Connected      = $false
+            ExtensionCount = 0
+            ElapsedMs      = 0
+            Error          = ("Launcher not found: {0}" -f $expanded)
+        }
+    }
+
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $expanded
+    $psi.Arguments = '--codex-plus-extension-mcp'
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardInput = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+    $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
+
+    $proc = $null
+    try {
+        $proc = [System.Diagnostics.Process]::Start($psi)
+        $outTask = $proc.StandardOutput.ReadToEndAsync()
+        $errTask = $proc.StandardError.ReadToEndAsync()
+        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+        $writer = New-Object System.IO.StreamWriter($proc.StandardInput.BaseStream, $utf8NoBom)
+        $writer.NewLine = "`n"
+        $writer.WriteLine('{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"AgentWorkbench","version":"1.0"}}}')
+        $writer.WriteLine('{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}')
+        $writer.WriteLine('{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"codexpp_extension_list","arguments":{}}}')
+        $writer.Flush()
+        $writer.Close()
+
+        $waitLimit = Clamp-IntRange -Value $TimeoutMs -Min 1500 -Max 20000 -Fallback 8000
+        if (-not $proc.WaitForExit($waitLimit)) {
+            try { $proc.Kill() } catch { }
+            $sw.Stop()
+            return [PSCustomObject]@{
+                Probed         = $false
+                Connected      = $false
+                ExtensionCount = 0
+                ElapsedMs      = [int]$sw.ElapsedMilliseconds
+                Error          = ("Codex++ MCP probe timed out (>{0}ms)" -f $waitLimit)
+            }
+        }
+        $stdout = $outTask.Result
+        $stderr = $errTask.Result
+        $sw.Stop()
+
+        $foundResp = $false
+        $connected = $false
+        $extCount = 0
+        foreach ($rawLine in ($stdout -split "`r?`n")) {
+            $ln = ([string]$rawLine).Trim()
+            if ([string]::IsNullOrWhiteSpace($ln) -or -not $ln.StartsWith('{')) { continue }
+            $obj = $null
+            try { $obj = $ln | ConvertFrom-Json } catch { $obj = $null }
+            if ($null -eq $obj) { continue }
+            if (-not $obj.PSObject.Properties['id'] -or [int]$obj.id -ne 2) { continue }
+            if ($obj.PSObject.Properties['result'] -and $null -ne $obj.result) {
+                $resObj = $obj.result
+                if ($resObj.PSObject.Properties['isError'] -and $resObj.isError) { continue }
+                if ($resObj.PSObject.Properties['structuredContent'] -and $null -ne $resObj.structuredContent) {
+                    $sc = $resObj.structuredContent
+                    if ($sc.PSObject.Properties['codexConnected'] -and $sc.codexConnected -is [bool]) {
+                        $connected = [bool]$sc.codexConnected
+                        $foundResp = $true
+                    }
+                    if ($sc.PSObject.Properties['items'] -and $null -ne $sc.items) {
+                        $extCount = @($sc.items).Count
+                    }
+                }
+                if (-not $foundResp -and $resObj.PSObject.Properties['content'] -and $null -ne $resObj.content) {
+                    foreach ($cItem in @($resObj.content)) {
+                        if ($null -ne $cItem -and $cItem.PSObject.Properties['text']) {
+                            $inner = $null
+                            try { $inner = ([string]$cItem.text) | ConvertFrom-Json } catch { $inner = $null }
+                            if ($null -ne $inner -and $inner.PSObject.Properties['codexConnected'] -and $inner.codexConnected -is [bool]) {
+                                $connected = [bool]$inner.codexConnected
+                                $foundResp = $true
+                                if ($inner.PSObject.Properties['items'] -and $null -ne $inner.items) { $extCount = @($inner.items).Count }
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (-not $foundResp) {
+            $errMsg = if (-not [string]::IsNullOrWhiteSpace($stderr)) { ($stderr -split "`r?`n")[0] } else { "MCP response missing codexConnected (exit=$($proc.ExitCode))" }
+            return [PSCustomObject]@{
+                Probed         = $false
+                Connected      = $false
+                ExtensionCount = 0
+                ElapsedMs      = [int]$sw.ElapsedMilliseconds
+                Error          = (Remove-SensitiveLogText -Text $errMsg)
+            }
+        }
+        return [PSCustomObject]@{
+            Probed         = $true
+            Connected      = $connected
+            ExtensionCount = $extCount
+            ElapsedMs      = [int]$sw.ElapsedMilliseconds
+            Error          = ''
+        }
+    } catch {
+        $sw.Stop()
+        return [PSCustomObject]@{
+            Probed         = $false
+            Connected      = $false
+            ExtensionCount = 0
+            ElapsedMs      = [int]$sw.ElapsedMilliseconds
+            Error          = (Remove-SensitiveLogText -Text $_.Exception.Message)
+        }
+    } finally {
+        if ($null -ne $proc) { try { $proc.Dispose() } catch { } }
+    }
+}
+
+function Invoke-ActivateExistingCodexPlusManager {
+    <#
+      情况 B：Codex++ 管理器已在运行时，使用 Codex++ 2.9.12 官方单实例唤醒通道
+      （%USERPROFILE%\.codex-session-delete\window-activation-57574.request）唤起现有管理器窗口，
+      绝不重复创建新的管理器实例。
+    #>
+    param(
+        [string]$StateDir = '',
+        [string]$LogPath = '',
+        [AllowNull()][scriptblock]$ActivateAction = $null
+    )
+    if ($null -ne $ActivateAction) {
+        try { return [bool](& $ActivateAction) } catch { return $false }
+    }
+    $dir = $StateDir
+    if ([string]::IsNullOrWhiteSpace($dir)) {
+        $homeDir = $env:USERPROFILE
+        if ([string]::IsNullOrWhiteSpace($homeDir)) {
+            try { $homeDir = [Environment]::GetFolderPath('UserProfile') } catch { $homeDir = '' }
+        }
+        if (-not [string]::IsNullOrWhiteSpace($homeDir)) {
+            $dir = Join-Path $homeDir '.codex-session-delete'
+        }
+    }
+    $signaled = $false
+    if (-not [string]::IsNullOrWhiteSpace($dir)) {
+        try {
+            if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+            $reqFile = Join-Path $dir 'window-activation-57574.request'
+            $epochNs = [string]([int64](([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()) * 1000000))
+            [System.IO.File]::WriteAllText($reqFile, $epochNs, (New-Object System.Text.UTF8Encoding($false)))
+            $signaled = $true
+        } catch { $signaled = $false }
+    }
+    # 若管理器已有可见顶层窗口，顺手前台聚焦（绝不强制显示隐藏托盘面板，隐藏态交由上面官方请求文件由主进程 show_main_window 处理）
+    try {
+        if (-not $StateDir -and ('Workbench.Native.Win32Api' -as [type])) {
+            $visWins = @([Workbench.Native.Win32Api]::EnumVisibleWindows())
+            $mgrWin = $visWins | Where-Object {
+                $null -ne $_ -and ([string]$_.ProcessName -ieq 'codex-plus-plus' -or [string]$_.ProcessName -ieq 'codex-plus-plus-manager') -and -not [bool]$_.IsMinimized
+            } | Select-Object -First 1
+            if ($null -ne $mgrWin -and [IntPtr]$mgrWin.Hwnd -ne [IntPtr]::Zero) {
+                [void][Workbench.Native.Win32Api]::FocusWindow([IntPtr]$mgrWin.Hwnd)
+                $signaled = $true
+            }
+        }
+    } catch { }
+    if (-not [string]::IsNullOrWhiteSpace($LogPath)) {
+        try {
+            $line = "{0} [ExternalLauncher] activate-existing-manager signaled={1}" -f (Get-Date).ToString('o'), $signaled
+            [System.IO.File]::AppendAllText($LogPath, $line + [Environment]::NewLine, (New-Object System.Text.UTF8Encoding($false)))
+        } catch { }
+    }
+    return $signaled
+}
+
+function Test-ExternalTargetBusy {
+    <#
+      情况 D 重启前繁忙检测（只读，绝不读取凭据）：
+        1) 优先查 TaskWatcherState 中对应槽位是否处于 Busy；
+        2) 检查 %USERPROFILE%\.codex\sessions 下近期是否有活跃写入（15 秒内）；
+        3) 支持注入 -BusyProbe 便于回归测试。
+    #>
+    param(
+        [string]$ToolId = 'chatgpt',
+        [AllowNull()] $TaskWatcherState = $null,
+        [int]$SlotIndex = -1,
+        [int]$RecentSessionSeconds = 15,
+        [string]$CodexSessionsDir = '',
+        [AllowNull()][scriptblock]$BusyProbe = $null
+    )
+    if ($null -ne $BusyProbe) {
+        try {
+            $r = & $BusyProbe $ToolId
+            if ($r -is [bool]) { return [PSCustomObject]@{ IsBusy = $r; Reason = $(if ($r) { 'busy-probe' } else { '' }) } }
+            if ($null -ne $r -and $r.PSObject.Properties['IsBusy']) {
+                return [PSCustomObject]@{ IsBusy = [bool]$r.IsBusy; Reason = $(if ($r.PSObject.Properties['Reason']) { [string]$r.Reason } else { '' }) }
+            }
+        } catch { }
+    }
+    if ($null -ne $TaskWatcherState -and $TaskWatcherState.PSObject.Properties['Slots']) {
+        $slots = @($TaskWatcherState.Slots)
+        for ($i = 0; $i -lt $slots.Count; $i++) {
+            $sl = $slots[$i]
+            if ($null -eq $sl) { continue }
+            $matchSlot = ($SlotIndex -ge 0 -and $i -eq $SlotIndex) -or ($sl.PSObject.Properties['ToolId'] -and [string]$sl.ToolId -ieq $ToolId)
+            if ($matchSlot -and $sl.PSObject.Properties['Phase'] -and [string]$sl.Phase -eq 'Busy') {
+                return [PSCustomObject]@{ IsBusy = $true; Reason = 'task-watcher-busy' }
+            }
+        }
+    }
+    $sessDir = $CodexSessionsDir
+    if ([string]::IsNullOrWhiteSpace($sessDir)) {
+        $homeDir = $env:USERPROFILE
+        if ([string]::IsNullOrWhiteSpace($homeDir)) {
+            try { $homeDir = [Environment]::GetFolderPath('UserProfile') } catch { $homeDir = '' }
+        }
+        if (-not [string]::IsNullOrWhiteSpace($homeDir)) {
+            $sessDir = Join-Path $homeDir '.codex\sessions'
+        }
+    }
+    if (-not [string]::IsNullOrWhiteSpace($sessDir) -and (Test-Path -LiteralPath $sessDir)) {
+        try {
+            $cutoff = (Get-Date).AddSeconds(-[Math]::Max(5, $RecentSessionSeconds))
+            $recent = Get-ChildItem -LiteralPath $sessDir -Recurse -File -ErrorAction SilentlyContinue |
+                Where-Object { $_.LastWriteTime -ge $cutoff } | Select-Object -First 1
+            if ($null -ne $recent) {
+                return [PSCustomObject]@{ IsBusy = $true; Reason = 'recent-codex-session-activity' }
+            }
+        } catch { }
+    }
+    return [PSCustomObject]@{ IsBusy = $false; Reason = '' }
+}
+
+function Test-IsProtectedLauncherProcess {
+    <# 退出/关闭/幽灵清理红线：绝不误杀 Codex++ 等外部启动器进程。 #>
+    param(
+        [AllowNull()][string]$ProcessName = '',
+        [AllowNull()] $Config = $null
+    )
+    $pn = ([string]$ProcessName).Trim()
+    if ([string]::IsNullOrWhiteSpace($pn)) { return $false }
+    if ($pn.EndsWith('.exe', [StringComparison]::OrdinalIgnoreCase)) { $pn = $pn.Substring(0, $pn.Length - 4) }
+    $low = $pn.ToLowerInvariant()
+    if ($low -in @('codex-plus-plus', 'codex-plus-plus-manager')) { return $true }
+    if ($null -ne $Config -and $Config.PSObject.Properties['Tools'] -and $null -ne $Config.Tools) {
+        foreach ($prop in $Config.Tools.PSObject.Properties) {
+            $t = $prop.Value
+            if ($null -eq $t -or -not (Test-ToolUsesExternalLauncher -Tool $t)) { continue }
+            $lp = (Get-ToolLauncherProcessName -Tool $t).ToLowerInvariant()
+            if (-not [string]::IsNullOrWhiteSpace($lp) -and $low -eq $lp) { return $true }
+        }
+    }
+    return $false
+}
+
 function Get-StartupRelaunchDecision {
     <#
       启动护航期「漏拉起」兜底判定（纯函数）：
         - 只看当前布局应显示的槽位；离线且未处理过才考虑；
+        - 外部启动器槽位（LaunchMode=ExternalLauncher）：启动在途 / 超时 / 管理器已在跑 / 目标进程已存在时一律禁止 Wake 或原生补拉；
         - 目标进程不存在：启动满 RelaunchAfterMs（默认 4s）后补拉一次（Antigravity 还需 !ProxyGateInFlight）；
         - 进程存在但无可见窗口（托盘/僵尸）：启动满 WakeAfterMs（默认 6s）后唤醒一次；
           允许幽灵清理的独立客户端（AllowGhostProcessCleanup）先按 ExePath 精确结束残留再拉起；
@@ -318,14 +747,38 @@ function Get-StartupRelaunchDecision {
         [bool]$IsWebApp = $false,
         [bool]$IsolatedInstanceRunning = $false,
         [int]$RelaunchAfterMs = 4000,
-        [int]$WakeAfterMs = 6000
+        [int]$WakeAfterMs = 6000,
+        [string]$LaunchMode = 'Native',
+        [bool]$ExternalLaunchInFlight = $false,
+        [bool]$ExternalLaunchTimedOut = $false,
+        [bool]$ExternalLauncherRunning = $false
     )
     $tid = if ([string]::IsNullOrWhiteSpace($ToolId)) { '' } else { $ToolId.Trim().ToLowerInvariant() }
-    $none = [PSCustomObject]@{ Action = 'None'; Reason = ''; KillFirst = $false }
     if ($tid -eq '') { return ([PSCustomObject]@{ Action = 'None'; Reason = 'unknown-tool'; KillFirst = $false }) }
     if (Test-SlotModeHidden -Mode $Mode -SlotIndex $SlotIndex) { return ([PSCustomObject]@{ Action = 'None'; Reason = 'mode-hidden'; KillFirst = $false }) }
     if (-not $SlotOffline) { return ([PSCustomObject]@{ Action = 'None'; Reason = 'online'; KillFirst = $false }) }
     if ($AlreadyHandled) { return ([PSCustomObject]@{ Action = 'None'; Reason = 'already-handled'; KillFirst = $false }) }
+
+    # 外部启动器防绕过护栏：启动未结束前严禁重复触发 Wake / Relaunch，也绝不绕过 Codex++ 拉起原生客户端
+    if ((Resolve-ToolLaunchMode -Value $LaunchMode) -eq 'ExternalLauncher') {
+        if ($ExternalLaunchInFlight) {
+            return ([PSCustomObject]@{ Action = 'None'; Reason = 'external-launcher-in-flight'; KillFirst = $false })
+        }
+        if ($ExternalLaunchTimedOut) {
+            return ([PSCustomObject]@{ Action = 'None'; Reason = 'external-launcher-timed-out'; KillFirst = $false })
+        }
+        if ($ExternalLauncherRunning) {
+            return ([PSCustomObject]@{ Action = 'None'; Reason = 'external-manager-already-running'; KillFirst = $false })
+        }
+        if ($ProcessExists) {
+            return ([PSCustomObject]@{ Action = 'None'; Reason = 'external-target-present'; KillFirst = $false })
+        }
+        if ($BootAgeMs -lt $RelaunchAfterMs) {
+            return ([PSCustomObject]@{ Action = 'None'; Reason = 'too-early'; KillFirst = $false })
+        }
+        return ([PSCustomObject]@{ Action = 'Relaunch'; Reason = 'external-launcher-missing'; KillFirst = $false })
+    }
+
     $effectiveExists = $ProcessExists
     if ($IsWebApp) { $effectiveExists = $IsolatedInstanceRunning }
     if (-not $effectiveExists) {
@@ -350,13 +803,24 @@ function Get-StartupRelaunchDecision {
 }
 
 function New-ToolLaunchStep {
-    <# 按工具配置构造一条可交给 Start-PlannedProcess 的启动步骤（用于护航期补拉/唤醒）。 #>
+    <# 按工具配置构造一条可交给 Start-PlannedProcess 的启动步骤（用于护航期补拉/唤醒；外部启动器槽位绝不绕回原生 ExePath）。 #>
     param(
         [Parameter(Mandatory = $true)] $Config,
-        [Parameter(Mandatory = $true)][string]$ToolId
+        [Parameter(Mandatory = $true)][string]$ToolId,
+        [AllowNull()][array]$Windows = @(),
+        [AllowNull()][string[]]$RunningProcessNames = $null,
+        [AllowNull()][hashtable]$ExternalLaunchStates = $null,
+        [AllowNull()][scriptblock]$LauncherExistsResolver = $null,
+        [AllowNull()][scriptblock]$StartOnOpenResolver = $null
     )
     if ($null -eq $Config -or -not $Config.Tools.PSObject.Properties[$ToolId]) { return $null }
     $tool = $Config.Tools.$ToolId
+    if (Test-ToolUsesExternalLauncher -Tool $tool) {
+        $procsUse = @(if ($null -ne $RunningProcessNames) { $RunningProcessNames } else { @(Get-Process -ErrorAction SilentlyContinue | Select-Object -ExpandProperty ProcessName -Unique) })
+        $extPlan = @(Get-LaunchPlan -Config $Config -Windows $Windows -RunningProcessNames $procsUse -ExternalLaunchStates $ExternalLaunchStates -LauncherExistsResolver $LauncherExistsResolver -StartOnOpenResolver $StartOnOpenResolver)
+        $extStep = @($extPlan | Where-Object { [string]$_.ToolId -eq $ToolId }) | Select-Object -First 1
+        return $extStep
+    }
     $exe = if ($tool.PSObject.Properties['ExePath']) { [string]$tool.ExePath } else { '' }
     if ([string]::IsNullOrWhiteSpace($exe)) { return $null }
     $arguments = if ($tool.PSObject.Properties['Arguments']) { [string]$tool.Arguments } else { '' }
@@ -381,11 +845,22 @@ function New-ToolLaunchStep {
 function Start-PlannedProcess {
     param(
         [Parameter(Mandatory = $true)] $PlanStep,
-        [string]$LogPath = ''
+        [string]$LogPath = '',
+        [AllowNull()][scriptblock]$ActivateManagerAction = $null
     )
+    $actName = if ($PlanStep.PSObject.Properties['Action']) { [string]$PlanStep.Action } else { 'Launch' }
+    if ($actName -in @('ReuseOnly', 'WaitInFlight', 'VerifyEnhanced', 'NativeConflict', 'ExternalLauncherFailed', 'LaunchTimedOut', 'AwaitUserChoice')) {
+        return
+    }
+    if ($actName -eq 'ActivateExistingManager') {
+        if (-not (Invoke-ActivateExistingCodexPlusManager -LogPath $LogPath -ActivateAction $ActivateManagerAction)) {
+            $PlanStep.Reason = '无法唤起 Codex++。请从系统托盘打开管理器并点击启动 Codex。'
+        }
+        return
+    }
     # 开箱兜底：配置的绝对路径在本机不存在时静默跳过（不弹框、不抛异常），
     # 由顶栏状态栏引导用户去「⚙ → 槽位软件配置」替换成自己电脑上的程序。
-    $targetPath = [string]$PlanStep.FilePath
+    $targetPath = Resolve-ExpandedEnvPath -Path ([string]$PlanStep.FilePath)
     if ([string]::IsNullOrWhiteSpace($targetPath)) { return }
     if ([System.IO.Path]::IsPathRooted($targetPath) -and -not (Test-Path -LiteralPath $targetPath)) {
         if (-not [string]::IsNullOrWhiteSpace($LogPath)) {
@@ -393,26 +868,26 @@ function Start-PlannedProcess {
         }
         return
     }
-    # 快捷方式启动模式：等价双击，能绕过秒退状态并携带配置参数
+    # 快捷方式启动模式：等价双击，能绕过秒退状态并携带配置参数（外部启动器绝不走临时 .lnk）
     $viaShortcut = $false
-    if ($PlanStep.PSObject.Properties['LaunchViaShortcut']) { $viaShortcut = [bool]$PlanStep.LaunchViaShortcut }
-    if ($viaShortcut -and -not [string]::IsNullOrWhiteSpace([string]$PlanStep.FilePath)) {
+    if ($actName -ne 'LaunchViaExternalLauncher' -and $PlanStep.PSObject.Properties['LaunchViaShortcut']) { $viaShortcut = [bool]$PlanStep.LaunchViaShortcut }
+    if ($viaShortcut -and -not [string]::IsNullOrWhiteSpace($targetPath)) {
         $wdS = ''
-        if ($PlanStep.PSObject.Properties['WorkingDirectory']) { $wdS = [string]$PlanStep.WorkingDirectory }
-        $okLaunch = Invoke-ToolShellLaunch -ToolId ([string]$PlanStep.ToolId) -TargetPath ([string]$PlanStep.FilePath) -Arguments ([string]$PlanStep.Arguments) -WorkingDirectory $wdS -LogPath $LogPath
+        if ($PlanStep.PSObject.Properties['WorkingDirectory']) { $wdS = Resolve-ExpandedEnvPath -Path ([string]$PlanStep.WorkingDirectory) }
+        $okLaunch = Invoke-ToolShellLaunch -ToolId ([string]$PlanStep.ToolId) -TargetPath $targetPath -Arguments ([string]$PlanStep.Arguments) -WorkingDirectory $wdS -LogPath $LogPath
         if ($okLaunch) { return }
     }
     $psi = New-Object System.Diagnostics.ProcessStartInfo
-    $psi.FileName = $PlanStep.FilePath
-    $psi.Arguments = $PlanStep.Arguments
+    $psi.FileName = $targetPath
+    $psi.Arguments = if ($PlanStep.PSObject.Properties['Arguments']) { [string]$PlanStep.Arguments } else { '' }
     # 工作目录：优先取计划步骤里的 WorkingDirectory；缺省回退 exe 所在目录。
     # 实测：WorkBuddy 缺少正确的工作目录（cwd）会直接退出、不建窗。
     $workDir = ''
-    if ($PlanStep.PSObject.Properties['WorkingDirectory']) { $workDir = [string]$PlanStep.WorkingDirectory }
-    if ([string]::IsNullOrWhiteSpace($workDir) -and -not [string]::IsNullOrWhiteSpace([string]$PlanStep.FilePath)) {
+    if ($PlanStep.PSObject.Properties['WorkingDirectory']) { $workDir = Resolve-ExpandedEnvPath -Path ([string]$PlanStep.WorkingDirectory) }
+    if ([string]::IsNullOrWhiteSpace($workDir) -and -not [string]::IsNullOrWhiteSpace($targetPath)) {
         try {
-            if ([System.IO.Path]::IsPathRooted([string]$PlanStep.FilePath)) {
-                $workDir = [System.IO.Path]::GetDirectoryName([string]$PlanStep.FilePath)
+            if ([System.IO.Path]::IsPathRooted($targetPath)) {
+                $workDir = [System.IO.Path]::GetDirectoryName($targetPath)
             }
         } catch { $workDir = '' }
     }
@@ -420,7 +895,7 @@ function Start-PlannedProcess {
         $psi.WorkingDirectory = $workDir
     }
     $psi.UseShellExecute = $true
-    if ($PlanStep.Action -eq 'LaunchViaProxyGate') {
+    if ($actName -eq 'LaunchViaProxyGate') {
         $psi.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Hidden
     } else {
         $psi.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Normal
@@ -525,11 +1000,16 @@ function Resolve-SlotHealth {
 
     $order = @(Get-ActiveSlotOrder -Config $Config)
     $wins = @(if ($null -ne $Windows) { $Windows } else { @() })
-    $off = @($false, $false, $false, $false)
-    $hw = @([IntPtr]::Zero, [IntPtr]::Zero, [IntPtr]::Zero, [IntPtr]::Zero)
+    $slotTotal = [Math]::Max(4, $order.Count)
+    $off = @()
+    $hw = @()
+    for ($si0 = 0; $si0 -lt $slotTotal; $si0++) {
+        $off += $false
+        $hw += [IntPtr]::Zero
+    }
     $offlineArr = @(if ($null -ne $SlotOffline) { $SlotOffline } else { @() })
     $hwndsArr = @(if ($null -ne $SlotHwnds) { $SlotHwnds } else { @() })
-    for ($i = 0; $i -lt 4; $i++) {
+    for ($i = 0; $i -lt $slotTotal; $i++) {
         if ($i -lt $offlineArr.Count) { $off[$i] = [bool]$offlineArr[$i] }
         if ($i -lt $hwndsArr.Count) { $hw[$i] = [IntPtr]$hwndsArr[$i] }
     }
@@ -538,7 +1018,7 @@ function Resolve-SlotHealth {
     $changed = @()
     $claimed = @()
     $dropped = @()
-    $limit = [Math]::Min(4, $order.Count)
+    $limit = $order.Count
 
     for ($i = 0; $i -lt $limit; $i++) {
         $tid = [string]$order[$i]
@@ -883,6 +1363,7 @@ function Test-ToolNeedsScaleRepair {
     if ($null -eq $Config -or $null -eq $Config.Tools -or -not $Config.Tools.PSObject.Properties[$ToolId]) { return $false }
     if ($ToolId -eq 'dsh') { return $false }   # 会话宿主，绝不做自动重启
     $tool = $Config.Tools.$ToolId
+    if (Test-ToolUsesExternalLauncher -Tool $tool) { return $false }   # 外部启动器（如 Codex++）由启动器自身透传缩放参数，绝不绕过重开原生版
     if (-not $tool.PSObject.Properties['Arguments']) { return $false }
     $wantArgs = [string]$tool.Arguments
     if ($wantArgs -notmatch 'force-device-scale-factor') { return $false }
@@ -908,6 +1389,7 @@ function Invoke-ToolScaleRepair {
     )
     if ($null -eq $Config -or $null -eq $Config.Tools -or -not $Config.Tools.PSObject.Properties[$ToolId]) { return $false }
     $tool = $Config.Tools.$ToolId
+    if (Test-ToolUsesExternalLauncher -Tool $tool) { return $false }
     $exe = [string]$tool.ExePath
     $procName = [string]$tool.ProcessName
     if ([string]::IsNullOrWhiteSpace($exe) -or [string]::IsNullOrWhiteSpace($procName)) { return $false }
@@ -958,7 +1440,8 @@ function Invoke-WorkbenchAlign {
         $CustomWindows = $null,
         $CustomWorkArea = $null,
         [AllowNull()][hashtable]$PreferredToolHwnds = $null,
-        [AllowNull()][scriptblock]$Log = $null
+        [AllowNull()][scriptblock]$Log = $null,
+        [AllowNull()][hashtable]$ExternalLaunchStates = $null
     )
 
     Initialize-Win32Native
@@ -977,21 +1460,59 @@ function Invoke-WorkbenchAlign {
         # 已有 ProxyGate 在跑（网络探测/正在拉起）时绝不再发第二次，避免 "already running" 弹窗
         $pgInFlight = $false
         try { $pgInFlight = [bool](Test-ProxyGateInFlight -Config $Config) } catch { $pgInFlight = $false }
-        $plan = Get-LaunchPlan -Config $Config -Windows $windows -RunningProcessNames $runningProcs -ProxyGateInFlight $pgInFlight
+        $plan = Get-LaunchPlan -Config $Config -Windows $windows -RunningProcessNames $runningProcs -ProxyGateInFlight $pgInFlight -ExternalLaunchStates $ExternalLaunchStates
         $launchedIds = @()
         foreach ($step in $plan) {
-            if ($step.Action -eq 'Launch' -or $step.Action -eq 'LaunchViaProxyGate') {
-                if (($step.Action -eq 'Launch') -and -not (Test-Path -LiteralPath $step.FilePath)) {
+            $stepAct = [string]$step.Action
+            if ($stepAct -eq 'Launch' -or $stepAct -eq 'LaunchViaProxyGate' -or $stepAct -eq 'LaunchViaExternalLauncher' -or $stepAct -eq 'ActivateExistingManager' -or $stepAct -eq 'LaunchNativeFallback') {
+                if (($stepAct -eq 'Launch' -or $stepAct -eq 'LaunchViaExternalLauncher' -or $stepAct -eq 'LaunchNativeFallback') -and -not (Test-Path -LiteralPath (Resolve-ExpandedEnvPath -Path ([string]$step.FilePath)))) {
                     $launchEvents += [PSCustomObject]@{ ToolId = $step.ToolId; Action = 'LaunchFailed'; Detail = "Executable not found: $($step.FilePath)" }
                     continue
                 }
                 try {
                     Start-PlannedProcess -PlanStep $step
-                    $launchedIds += $step.ToolId
-                    $launchEvents += [PSCustomObject]@{ ToolId = $step.ToolId; Action = $step.Action; Detail = $step.Reason }
+                    if ($stepAct -eq 'LaunchViaExternalLauncher' -or $stepAct -eq 'ActivateExistingManager') {
+                        if ($null -ne $ExternalLaunchStates) {
+                            $tmoExt = Get-ToolLauncherTimeoutMs -ToolConfig $Config.Tools.($step.ToolId)
+                            $ExternalLaunchStates[[string]$step.ToolId] = New-ExternalLauncherTrackState `
+                                -ToolId ([string]$step.ToolId) `
+                                -LauncherPath ([string]$step.LauncherPath) `
+                                -TimeoutMs $tmoExt `
+                                -InFlight $true `
+                                -ManagerExisted ([bool]$step.ManagerRunning) `
+                                -TargetExisted ([bool]$step.TargetWindowExists) `
+                                -StatusCode ([string]$step.StatusCode) `
+                                -Reason ([string]$step.Reason) `
+                                -Action $stepAct `
+                                -NeedsUserChoice ([bool]$step.NeedsUserChoice) `
+                                -NeedsManualStart ([bool]$step.NeedsManualStartFromManager)
+                        }
+                        [void](Write-ExternalLauncherLog -Log $Log -ToolId ([string]$step.ToolId) -LaunchMode 'ExternalLauncher' -LauncherPath ([string]$step.LauncherPath) -ManagerRunning ([bool]$step.ManagerRunning) -TargetWindowExists ([bool]$step.TargetWindowExists) -Status ([string]$step.StatusCode) -Reason ([string]$step.Reason))
+                    } else {
+                        $launchedIds += $step.ToolId
+                    }
+                    $launchEvents += [PSCustomObject]@{ ToolId = $step.ToolId; Action = $stepAct; Detail = $step.Reason }
                 } catch {
                     $launchEvents += [PSCustomObject]@{ ToolId = $step.ToolId; Action = 'LaunchFailed'; Detail = $_.Exception.Message }
                 }
+            } elseif ($stepAct -in @('ExternalLauncherFailed', 'NativeConflict', 'LaunchTimedOut', 'WaitInFlight', 'VerifyEnhanced')) {
+                if ($null -ne $ExternalLaunchStates -and $stepAct -in @('ExternalLauncherFailed', 'NativeConflict', 'LaunchTimedOut')) {
+                    $ExternalLaunchStates[[string]$step.ToolId] = New-ExternalLauncherTrackState `
+                        -ToolId ([string]$step.ToolId) `
+                        -LauncherPath ([string]$step.LauncherPath) `
+                        -InFlight $false `
+                        -TimedOut ($stepAct -eq 'LaunchTimedOut') `
+                        -ManagerExisted ([bool]$step.ManagerRunning) `
+                        -TargetExisted ([bool]$step.TargetWindowExists) `
+                        -EnhancedConnected $step.CodexConnected `
+                        -StatusCode ([string]$step.StatusCode) `
+                        -Reason ([string]$step.Reason) `
+                        -Action $stepAct `
+                        -NeedsUserChoice ([bool]$step.NeedsUserChoice) `
+                        -IsTargetBusy ([bool]$step.IsTargetBusy)
+                }
+                [void](Write-ExternalLauncherLog -Log $Log -ToolId ([string]$step.ToolId) -LaunchMode 'ExternalLauncher' -LauncherPath ([string]$step.LauncherPath) -ManagerRunning ([bool]$step.ManagerRunning) -TargetWindowExists ([bool]$step.TargetWindowExists) -CodexConnected $step.CodexConnected -Status ([string]$step.StatusCode) -Reason ([string]$step.Reason))
+                $launchEvents += [PSCustomObject]@{ ToolId = $step.ToolId; Action = $stepAct; Detail = $step.Reason }
             } else {
                 $launchEvents += [PSCustomObject]@{ ToolId = $step.ToolId; Action = 'ReuseOnly'; Detail = $step.Reason }
             }
@@ -1011,14 +1532,14 @@ function Invoke-WorkbenchAlign {
     $paneGapPx = if ($Config.PSObject.Properties['PaneGapPx']) { [Math]::Max(0, [int]$Config.PaneGapPx) } else { 0 }
     $stagePaddingPx = if ($Config.PSObject.Properties['StagePaddingPx']) { [Math]::Max(0, [int]$Config.StagePaddingPx) } else { 0 }
 
-    $layoutRects = @(Get-WorkbenchLayoutRects -WorkArea $workArea -Mode $Config.Mode -PrimaryRatio ([double]$Config.PrimaryRatio) -GridSplitX $gridSplitX -GridSplitY $gridSplitY -TopBarHeight $TopBarHeight -PaneGapPx $paneGapPx -StagePaddingPx $stagePaddingPx)
     $slotOrder = @(Get-ActiveSlotOrder -Config $Config)
+    $layoutRects = @(Get-WorkbenchLayoutRects -WorkArea $workArea -Mode $Config.Mode -PrimaryRatio ([double]$Config.PrimaryRatio) -GridSplitX $gridSplitX -GridSplitY $gridSplitY -TopBarHeight $TopBarHeight -PaneGapPx $paneGapPx -StagePaddingPx $stagePaddingPx -TotalSlots ([Math]::Max(4, $slotOrder.Count)))
     $results = @()
     $managedHwnds = @()
     $hiddenHwnds = @()
     $minSizes = @()
     $anyClamped = $false
-    $slotCount = [Math]::Min(4, [Math]::Min($layoutRects.Count, $slotOrder.Count))
+    $slotCount = [Math]::Min($layoutRects.Count, $slotOrder.Count)
 
     for ($i = 0; $i -lt $slotCount; $i++) {
         $toolId = $slotOrder[$i]
@@ -1187,6 +1708,13 @@ function Invoke-WorkbenchAlign {
         [PSCustomObject]@{ ZeroOverlap = $true; MaxOverlapArea = 0; OutOfBounds = $false; Violations = @() }
     }
 
+    $allFoundSet = New-Object 'System.Collections.Generic.HashSet[Int64]'
+    $allFoundList = @()
+    foreach ($fhRaw in (@($managedHwnds) + @($hiddenHwnds) + @($results | ForEach-Object { if ($null -ne $_ -and $_.PSObject.Properties['Hwnd']) { $_.Hwnd } }))) {
+        $fhVal = ConvertTo-SafeWindowHandle -Value $fhRaw
+        if ($fhVal -ne [IntPtr]::Zero -and $allFoundSet.Add([int64]$fhVal)) { $allFoundList += $fhVal }
+    }
+
     $report = [PSCustomObject]@{
         Timestamp           = (Get-Date).ToString('o')
         Mode                = $Config.Mode
@@ -1197,7 +1725,7 @@ function Invoke-WorkbenchAlign {
         LaunchEvents        = $launchEvents
         ManagedHwnds        = $managedHwnds
         HiddenHwnds         = $hiddenHwnds
-        AllFoundHwnds       = @($managedHwnds + $hiddenHwnds)
+        AllFoundHwnds       = @($allFoundList)
         OrphanEvents        = $orphanEvents
         FeasibleZeroOverlap = $feasibleZeroOverlap
         ConflictMessage     = $conflictMessage
@@ -1300,11 +1828,12 @@ function Test-CanCleanupGhostProcess {
         [Parameter(Mandatory = $true)] $ToolConfig
     )
     if ($null -eq $ToolConfig) { return $false }
-    # WebApp 槽位与共享浏览器一律不做「按进程名清理幽灵」
+    # WebApp 槽位、外部启动器槽位（如 Codex++ 管理的 ChatGPT）与共享浏览器一律不做「按进程名清理幽灵」
     if (Test-SlotIsWebApp -Tool $ToolConfig -ToolId $ToolId) { return $false }
-    $procName = ([string]$ToolConfig.ProcessName).Trim().ToLowerInvariant()
+    if (Test-ToolUsesExternalLauncher -Tool $ToolConfig) { return $false }
+    $procName = (Get-ToolTargetProcessName -Tool $ToolConfig).Trim().ToLowerInvariant()
     if ([string]::IsNullOrWhiteSpace($procName)) { return $false }
-    $blockedBrowsers = @('msedge', 'chrome', 'firefox', 'brave', 'opera', 'iexplore', 'arc', 'vivaldi', 'browser', 'antigravity')
+    $blockedBrowsers = @('msedge', 'chrome', 'firefox', 'brave', 'opera', 'iexplore', 'arc', 'vivaldi', 'browser', 'antigravity', 'codex-plus-plus', 'codex-plus-plus-manager')
     if ($procName -in $blockedBrowsers) { return $false }
     if ($ToolConfig.PSObject.Properties['AllowGhostProcessCleanup']) {
         return [bool]$ToolConfig.AllowGhostProcessCleanup
@@ -1518,7 +2047,7 @@ function Test-SlotIsolatedInstanceRunning {
 
 function Get-MissingToolIds {
     <#
-      开箱兜底：返回「当前布局里已启用、但 ExePath 为空或在本机不存在」的槽位 id。
+      开箱兜底：返回「当前布局里已启用、但 ExePath（外部启动器槽位看 LauncherPath）为空或在本机不存在」的槽位 id。
       仅用于顶栏提示（不弹框、不中断启动）。
     #>
     param([AllowNull()] $Config = $null)
@@ -1528,8 +2057,15 @@ function Get-MissingToolIds {
     foreach ($tid in $order) {
         if (-not $Config.Tools.PSObject.Properties[$tid]) { continue }
         $tool = $Config.Tools.$tid
+        if (Test-ToolUsesExternalLauncher -Tool $tool) {
+            $lpRaw = if ($tool.PSObject.Properties['LauncherPath']) { [string]$tool.LauncherPath } else { '' }
+            $lp = Resolve-ExpandedEnvPath -Path $lpRaw
+            if ([string]::IsNullOrWhiteSpace($lp)) { $out += $tid; continue }
+            if ([System.IO.Path]::IsPathRooted($lp) -and -not (Test-Path -LiteralPath $lp)) { $out += $tid }
+            continue
+        }
         $exe = ''
-        if ($tool.PSObject.Properties['ExePath']) { $exe = ([string]$tool.ExePath).Trim() }
+        if ($tool.PSObject.Properties['ExePath']) { $exe = Resolve-ExpandedEnvPath -Path ([string]$tool.ExePath) }
         if ([string]::IsNullOrWhiteSpace($exe)) { $out += $tid; continue }
         if (-not [System.IO.Path]::IsPathRooted($exe)) { continue }
         if (-not (Test-Path -LiteralPath $exe)) { $out += $tid }
@@ -1540,7 +2076,7 @@ function Get-SlotProcessRunning {
     <#
       槽位「进程存活」判定（供启动护航补拉使用）：
         - WebApp 槽位：按专属隔离实例判活，绝不因为日常 Edge / Gemini 的 msedge 常驻而误判在运行；
-        - 其它槽位：按配置的进程名判活。
+        - 其它槽位：按目标进程名（TargetProcessName 优先，回落 ProcessName）判活。
       -ProcessTable 供进程内单测注入。
     #>
     param(
@@ -1555,9 +2091,18 @@ function Get-SlotProcessRunning {
     if (Test-SlotIsWebApp -Tool $tool -ToolId $ToolId) {
         return [bool](Test-SlotIsolatedInstanceRunning -Config $Config -ToolId $ToolId -ProcessTable $ProcessTable)
     }
-    $procName = ''
-    if ($tool.PSObject.Properties['ProcessName']) { $procName = ([string]$tool.ProcessName).Trim() }
+    $procName = (Get-ToolTargetProcessName -Tool $tool).Trim()
     if ([string]::IsNullOrWhiteSpace($procName)) { return $false }
+    if ($null -ne $ProcessTable) {
+        foreach ($r in @($ProcessTable)) {
+            if ($null -eq $r) { continue }
+            $rn = if ($r.PSObject.Properties['Name']) { [string]$r.Name } elseif ($r.PSObject.Properties['ProcessName']) { [string]$r.ProcessName } else { '' }
+            $rn = $rn.Trim()
+            if ($rn.EndsWith('.exe', [StringComparison]::OrdinalIgnoreCase)) { $rn = $rn.Substring(0, $rn.Length - 4) }
+            if ($rn -ieq $procName) { return $true }
+        }
+        return $false
+    }
     try { return (@(Get-ProcessByExactName -Name $procName).Count -gt 0) } catch { return $false }
 }
 
@@ -1583,7 +2128,7 @@ function Stop-IsolatedWebAppProcesses {
     if ($null -eq $Config -or -not $Config.PSObject.Properties['Tools']) {
         return [PSCustomObject]@{ Killed = 0; Pids = @(); Matched = @(); Scope = @() }
     }
-    $scope = if ($singleScope) { @($ToolId.Trim()) } else { @('antigravity', 'gemini', 'dsh', 'workbuddy') }
+    $scope = if ($singleScope) { @($ToolId.Trim()) } else { @(Get-ConfigToolIds -Config $Config) }
     $handled = @()
     foreach ($tid in $scope) {
         if (-not $Config.Tools.PSObject.Properties[$tid]) { continue }
@@ -1920,14 +2465,13 @@ function Test-CanForceCloseTool {
     if ($null -eq $ToolConfig) { return $false }
     # WebApp（独立隔离浏览器）槽位：一律不按进程名强杀，退出走 Stop-IsolatedWebAppProcesses
     if (Test-SlotIsWebApp -Tool $ToolConfig -ToolId $ToolId) { return $false }
-    $procName = ''
-    if ($ToolConfig.PSObject.Properties['ProcessName']) {
-        $procName = ([string]$ToolConfig.ProcessName).Trim().ToLowerInvariant()
-    }
+    $procName = (Get-ToolTargetProcessName -Tool $ToolConfig).Trim().ToLowerInvariant()
     if ([string]::IsNullOrWhiteSpace($procName)) { return $false }
     $blocked = @('msedge', 'chrome', 'firefox', 'brave', 'opera', 'iexplore', 'arc', 'vivaldi',
-        'explorer', 'applicationframehost', 'powershell', 'pwsh', 'cmd', 'windowsterminal')
+        'explorer', 'applicationframehost', 'powershell', 'pwsh', 'cmd', 'windowsterminal',
+        'codex-plus-plus', 'codex-plus-plus-manager')
     if ($procName -in $blocked) { return $false }
+    if (Test-IsProtectedLauncherProcess -ProcessName $procName) { return $false }
     return $true
 }
 
@@ -2013,12 +2557,83 @@ function Get-LaunchPriorityOrder {
     return @($items | Sort-Object Weight, Index | ForEach-Object { $_.ToolId })
 }
 
+function Test-ToolClosesOnExit {
+    param($Tool)
+    return ($null -ne $Tool -and
+        (-not $Tool.PSObject.Properties['Enabled'] -or [bool]$Tool.Enabled) -and
+        (-not $Tool.PSObject.Properties['CloseOnExit'] -or [bool]$Tool.CloseOnExit))
+}
+
+function Get-WorkbenchExitWarning {
+    param($Config, $TaskWatcherState)
+    $labels = foreach ($id in @(Get-ConfigToolIds -Config $Config)) {
+        if (-not $Config.Tools.PSObject.Properties[$id]) { continue }
+        $tool = $Config.Tools.$id
+        if (-not (Test-ToolClosesOnExit $tool)) { continue }
+        $name = if ($tool.PSObject.Properties['DisplayName']) { "$($tool.DisplayName) ($id)" } else { $id }
+        $busy = $false
+        if ($null -ne $TaskWatcherState -and $TaskWatcherState.PSObject.Properties['Slots']) {
+            foreach ($slot in $TaskWatcherState.Slots) {
+                if ($null -ne $slot -and $slot.ToolId -eq $id -and $slot.Phase -eq 'Busy') { $busy = $true }
+            }
+        }
+        if (-not $busy -and (Get-ToolTargetProcessName -Tool $tool) -eq 'ChatGPT') {
+            $busy = (Test-ExternalTargetBusy -ToolId $id).IsBusy
+        }
+        if ($busy) { "⚠ 可能忙碌：$name" } else { "• $name" }
+    }
+    if (-not $labels) { return '' }
+    return "退出时同时请求关闭以下应用的匹配窗口吗？`n`n$($labels -join "`n")`n`n无法确认所有任务都已结束。关闭可能中断任务，请先保存。'是' 只发送关闭请求，不强制结束进程。`n`n是：请求关闭并退出　 否：只退出工作台　 取消：继续使用"
+}
+
+function Test-ProcessMatchesToolExePath {
+    <#
+      校验真实进程路径是否匹配工具配置 ExePath（严格 Fail-Closed，同时兼容 WindowsApps 执行别名到真实打包 exe 的映射）。
+    #>
+    param(
+        [string]$ProcessPath = '',
+        [string]$TargetExePath = '',
+        [string]$ExpectedProcessName = ''
+    )
+    $t = ([string]$TargetExePath).Trim().ToLowerInvariant()
+    if ([string]::IsNullOrWhiteSpace($t)) { return $true }
+    $p = ([string]$ProcessPath).Trim().ToLowerInvariant()
+    if ([string]::IsNullOrWhiteSpace($p)) { return $false }
+    if ($p -eq $t) { return $true }
+    # Store 应用（如 chatgpt-desktop.exe）配置路径位于 \AppData\Local\Microsoft\WindowsApps\，
+    # 实际拉起后主进程可执行文件位于 \Program Files\WindowsApps\<Package>\... \<ProcessName>.exe。
+    if ($t -match '\\appdata\\local\\microsoft\\windowsapps\\[^\\]+\.exe$' -and
+        $p -match '\\program files\\windowsapps\\[^\\]+\\' -and
+        -not [string]::IsNullOrWhiteSpace($ExpectedProcessName)) {
+        $wantLeaf = $ExpectedProcessName.Trim().ToLowerInvariant()
+        if (-not $wantLeaf.EndsWith('.exe', [StringComparison]::Ordinal)) { $wantLeaf += '.exe' }
+        $gotLeaf = ''
+        try { $gotLeaf = [System.IO.Path]::GetFileName($p).ToLowerInvariant() } catch { $gotLeaf = '' }
+        if (-not [string]::IsNullOrWhiteSpace($gotLeaf) -and $gotLeaf -eq $wantLeaf) { return $true }
+    }
+    return $false
+}
+
+function Get-ProcessCommandLineById {
+    <# 只读查询指定 PID 的命令行，用于核验匹配到的 ChatGPT 主窗口自身是否带有 Codex++ 的 --remote-debugging-port 参数。 #>
+    param([int]$ProcessId = 0)
+    if ($ProcessId -le 0) { return '' }
+    try {
+        $row = Get-CimInstance -ClassName Win32_Process -Filter ("ProcessId = {0}" -f $ProcessId) -ErrorAction Stop
+        if ($null -ne $row -and $row.PSObject.Properties['CommandLine']) {
+            return [string]$row.CommandLine
+        }
+    } catch { }
+    return ''
+}
+
 function Stop-WorkbenchApps {
     <#
       退出 Agent工作台 时可选的「直接退出所有 AI 应用」：
         1) 对每个工具的匹配窗口投递 WM_CLOSE（走应用自身正常退出流程，释放单实例锁）
         2) 等待 GraceMs 让应用自行收尾
         3) -Force 时，仅对允许强制的独立客户端按进程名 + ExePath 精确强制结束
+      红线：绝不误杀外部启动器进程（如 codex-plus-plus）。
       返回值：ClosedCount / ForcedCount / Skipped / Details
     #>
     param(
@@ -2027,10 +2642,16 @@ function Stop-WorkbenchApps {
         [switch]$Force,
         [string[]]$OnlyToolIds = @(),
         [string]$LogPath = '',
-        [int]$TotalTimeoutMs = 6000
+        [int]$TotalTimeoutMs = 6000,
+        [AllowNull()][array]$CustomWindows = $null,
+        [AllowNull()][array]$ProcessTable = $null,
+        [AllowNull()][scriptblock]$CloseWindowAction = $null,
+        [AllowNull()][scriptblock]$KillAction = $null
     )
 
-    Initialize-Win32Native
+    if ($null -eq $CustomWindows -or $null -eq $CloseWindowAction) {
+        Initialize-Win32Native
+    }
     $swTotal = [System.Diagnostics.Stopwatch]::StartNew()
     $closed = 0
     $forced = 0
@@ -2042,22 +2663,17 @@ function Stop-WorkbenchApps {
     }
 
     $explicitScope = (@($OnlyToolIds).Count -gt 0)
-    $toolIds = @(if ($explicitScope) { $OnlyToolIds } else { @('antigravity', 'gemini', 'dsh', 'workbuddy') })
+    $toolIds = @(if ($explicitScope) { $OnlyToolIds } else { @(Get-ConfigToolIds -Config $Config) })
     # 整组退出：停用槽位 / 显式关闭「退出跟随关闭」的槽位必须完全跳过
     #（WM_CLOSE、独立进程强杀、隔离 WebApp 清理三者都不做），并把原因记进 Skipped。
     $exitScope = @()
     foreach ($tidScope in $toolIds) {
         if (-not $Config.Tools.PSObject.Properties[$tidScope]) { continue }
         $toolScope = $Config.Tools.$tidScope
-        if (-not $explicitScope) {
-            if ($toolScope.PSObject.Properties['Enabled'] -and -not [bool]$toolScope.Enabled) {
-                $skipped += ($tidScope + '(disabled)')
-                continue
-            }
-            if ($toolScope.PSObject.Properties['CloseOnExit'] -and -not [bool]$toolScope.CloseOnExit) {
-                $skipped += ($tidScope + '(close-on-exit-off)')
-                continue
-            }
+        if (-not $explicitScope -and -not (Test-ToolClosesOnExit $toolScope)) {
+            $reason = if ($toolScope.PSObject.Properties['Enabled'] -and -not [bool]$toolScope.Enabled) { 'disabled' } else { 'close-on-exit-off' }
+            $skipped += ($tidScope + '(' + $reason + ')')
+            continue
         }
         $exitScope += $tidScope
     }
@@ -2072,7 +2688,11 @@ function Stop-WorkbenchApps {
     }
     # 单次枚举窗口快照：避免逐工具重复 UIA 探测拖住退出
     $winSnapshot = @()
-    try { $winSnapshot = @([Workbench.Native.Win32Api]::EnumVisibleWindows()) } catch { $winSnapshot = @() }
+    if ($null -ne $CustomWindows) {
+        $winSnapshot = @($CustomWindows)
+    } else {
+        try { $winSnapshot = @([Workbench.Native.Win32Api]::EnumVisibleWindows()) } catch { $winSnapshot = @() }
+    }
 
     foreach ($tid in $toolIds) {
         if (-not $Config.Tools.PSObject.Properties[$tid]) { continue }
@@ -2084,14 +2704,20 @@ function Stop-WorkbenchApps {
             $target = $null
         }
         if ($null -eq $target -or $null -eq $target.Hwnd -or [IntPtr]$target.Hwnd -eq [IntPtr]::Zero) { continue }
-        # 身份校验：只关闭「进程名与配置一致」的窗口，避免按标题启发式误伤其他应用
-        $wantProc = ''
-        if ($tool.PSObject.Properties['ProcessName']) { $wantProc = ([string]$tool.ProcessName).Trim().ToLowerInvariant() }
+        # 身份校验：只关闭「进程名与目标进程一致」且非外部启动器的窗口，避免按标题启发式误伤 Codex++ 或其他应用
+        $wantProc = (Get-ToolTargetProcessName -Tool $tool).Trim().ToLowerInvariant()
         $gotProc = ''
         if ($target.PSObject.Properties['ProcessName']) { $gotProc = ([string]$target.ProcessName).Trim().ToLowerInvariant() }
+        if (Test-IsProtectedLauncherProcess -ProcessName $gotProc -Config $Config) { continue }
         if (-not [string]::IsNullOrWhiteSpace($wantProc) -and $gotProc -ne $wantProc) { continue }
         $h = [IntPtr]$target.Hwnd
-        if ([Workbench.Native.Win32Api]::PostCloseMessage($h)) {
+        $closeOk = $false
+        if ($null -ne $CloseWindowAction) {
+            try { $closeOk = [bool](& $CloseWindowAction $h $tid $gotProc) } catch { $closeOk = $false }
+        } else {
+            $closeOk = [Workbench.Native.Win32Api]::PostCloseMessage($h)
+        }
+        if ($closeOk) {
             $closed++
             $details += [PSCustomObject]@{ ToolId = $tid; Action = 'WM_CLOSE'; Hwnd = $h; Pid = 0 }
         }
@@ -2112,7 +2738,7 @@ function Stop-WorkbenchApps {
             # WebApp（独立隔离）槽位：WM_CLOSE 关不掉就跑（Edge 常留后台进程），此时只精准结束
             # 命令行含「本槽位专属目录」的独立进程树；其它 WebApp 槽位与日常 msedge 一个都不碰。
             if (Test-SlotIsWebApp -Tool $tool -ToolId $tid) {
-                $isoRes = Stop-IsolatedWebAppProcesses -Config $Config -ToolId $tid -LogPath ''
+                $isoRes = Stop-IsolatedWebAppProcesses -Config $Config -ToolId $tid -LogPath '' -ProcessTable $ProcessTable -KillAction $KillAction
                 if ([int]$isoRes.Killed -gt 0) {
                     $forced += [int]$isoRes.Killed
                     foreach ($isoPid in @($isoRes.Pids | Where-Object { $_ -gt 0 })) {
@@ -2127,23 +2753,52 @@ function Stop-WorkbenchApps {
                 $skipped += $tid
                 continue
             }
-            $procName = [string]$tool.ProcessName
+            $procName = (Get-ToolTargetProcessName -Tool $tool).Trim()
             if ([string]::IsNullOrWhiteSpace($procName)) { continue }
+            if (Test-IsProtectedLauncherProcess -ProcessName $procName -Config $Config) {
+                $skipped += ($tid + '(protected-launcher)')
+                continue
+            }
             $targetExe = ''
-            if ($tool.PSObject.Properties['ExePath']) { $targetExe = ([string]$tool.ExePath).Trim().ToLowerInvariant() }
-            foreach ($p in @(Get-ProcessByExactName -Name $procName)) {
+            if ($tool.PSObject.Properties['ExePath']) { $targetExe = (Resolve-ExpandedEnvPath -Path ([string]$tool.ExePath)).Trim().ToLowerInvariant() }
+            $candProcs = @()
+            if ($null -ne $ProcessTable) {
+                foreach ($rowP in @($ProcessTable)) {
+                    if ($null -eq $rowP) { continue }
+                    $rn = if ($rowP.PSObject.Properties['ProcessName']) { [string]$rowP.ProcessName } elseif ($rowP.PSObject.Properties['Name']) { [string]$rowP.Name } else { '' }
+                    $rn = $rn.Trim()
+                    if ($rn.EndsWith('.exe', [StringComparison]::OrdinalIgnoreCase)) { $rn = $rn.Substring(0, $rn.Length - 4) }
+                    if ($rn -ieq $procName) {
+                        $rid = if ($rowP.PSObject.Properties['Id']) { [int]$rowP.Id } elseif ($rowP.PSObject.Properties['Pid']) { [int]$rowP.Pid } else { 0 }
+                        $rpath = if ($rowP.PSObject.Properties['Path']) { [string]$rowP.Path } elseif ($rowP.PSObject.Properties['ExePath']) { [string]$rowP.ExePath } else { '' }
+                        $candProcs += [PSCustomObject]@{ Id = $rid; ProcessName = $rn; Path = $rpath }
+                    }
+                }
+            } else {
+                $candProcs = @(Get-ProcessByExactName -Name $procName)
+            }
+            foreach ($p in $candProcs) {
                 if ($null -eq $p) { continue }
-                if ($p.Id -eq $PID) { continue }
+                if ([int]$p.Id -le 0 -or [int]$p.Id -eq $PID) { continue }
+                if (Test-IsProtectedLauncherProcess -ProcessName ([string]$p.ProcessName) -Config $Config) { continue }
                 $pPath = ''
                 try { $pPath = ([string]$p.Path).Trim().ToLowerInvariant() } catch { }
-                # Fail-Closed：配置了 ExePath 时，取不到路径或路径不一致都不动
+                # Fail-Closed：配置了 ExePath 时，取不到路径或路径不匹配都不动（兼容 WindowsApps 执行别名与实际打包 exe）
                 if (-not [string]::IsNullOrWhiteSpace($targetExe)) {
-                    if ([string]::IsNullOrWhiteSpace($pPath) -or $pPath -ne $targetExe) { continue }
+                    if (-not (Test-ProcessMatchesToolExePath -ProcessPath $pPath -TargetExePath $targetExe -ExpectedProcessName $procName)) { continue }
                 }
                 try {
-                    Stop-Process -Id $p.Id -Force -ErrorAction Stop
-                    $forced++
-                    $details += [PSCustomObject]@{ ToolId = $tid; Action = 'StopProcess'; Hwnd = [IntPtr]::Zero; Pid = $p.Id }
+                    if ($null -ne $KillAction) {
+                        $kOk = [bool](& $KillAction ([int]$p.Id) ([string]$p.ProcessName) ([string]$tid))
+                        if ($kOk) {
+                            $forced++
+                            $details += [PSCustomObject]@{ ToolId = $tid; Action = 'StopProcess'; Hwnd = [IntPtr]::Zero; Pid = [int]$p.Id }
+                        }
+                    } else {
+                        Stop-Process -Id $p.Id -Force -ErrorAction Stop
+                        $forced++
+                        $details += [PSCustomObject]@{ ToolId = $tid; Action = 'StopProcess'; Hwnd = [IntPtr]::Zero; Pid = $p.Id }
+                    }
                 } catch { }
             }
         }
@@ -2194,7 +2849,7 @@ function Reset-SlotWatcherMonitor {
         [int]$SlotIndex = -1
     )
     if ($null -eq $State) { return $false }
-    if ($SlotIndex -lt 0 -or $SlotIndex -gt 3) { return $false }
+    if ($SlotIndex -lt 0) { return $false }
     $tw = $null
     if ($State.ContainsKey('TaskWatcherState')) { $tw = $State['TaskWatcherState'] }
     if ($null -ne $tw) {
@@ -2208,6 +2863,9 @@ function Reset-SlotWatcherMonitor {
                 $slot.QuietStartUtc = $null
                 $slot.BusyDurationSec = 0
                 $slot.HasUnreadDone = $false
+                if ($slot.PSObject.Properties['UnreadKind']) { $slot.UnreadKind = '' }
+                if ($slot.PSObject.Properties['ManualUnread']) { $slot.ManualUnread = $false }
+                if ($slot.PSObject.Properties['ManualUnreadPinnedFocus']) { $slot.ManualUnreadPinnedFocus = $false }
                 $slot.ActiveStreakSec = 0.0
                 $slot.QuietStreakSec = 0.0
                 $slot.CpuPercent = 0.0
@@ -2228,7 +2886,8 @@ function Reset-SlotWatcherMonitor {
 function Stop-SlotApp {
     <#
       单槽位关闭：
-        - 独立客户端（dsh / antigravity / workbuddy…）：先 WM_CLOSE，等 CloseWaitMs，仍存活则按进程名 + ExePath 精确强制结束；
+        - 独立客户端（dsh / antigravity / workbuddy / chatgpt…）：先 WM_CLOSE，等 CloseWaitMs，仍存活则按目标进程名 + ExePath 精确强制结束；
+        - 外部启动器保护：绝不关闭或结束 codex-plus-plus 等外部启动器进程；
         - 共享浏览器（gemini / msedge…）：只对该槽位绑定的 hwnd 发 WM_CLOSE，绝不结束任何 msedge 进程；
         - 传 -State 时同步解绑 hwnd、置离线、清理 ModeHiddenHwnds，并把该槽位的 TaskWatcher 状态清零。
       返回 ToolId / SlotIndex / Shared / Closed / Forced / KilledPids / Ok。
@@ -2241,10 +2900,16 @@ function Stop-SlotApp {
         [IntPtr]$Hwnd = [IntPtr]::Zero,
         [int]$CloseWaitMs = 2500,
         [string]$LogPath = '',
-        [string]$ActionTag = 'stop'
+        [string]$ActionTag = 'stop',
+        [AllowNull()][array]$CustomWindows = $null,
+        [AllowNull()][array]$ProcessTable = $null,
+        [AllowNull()][scriptblock]$CloseWindowAction = $null,
+        [AllowNull()][scriptblock]$KillAction = $null
     )
 
-    Initialize-Win32Native
+    if ($null -eq $CustomWindows -or $null -eq $CloseWindowAction) {
+        Initialize-Win32Native
+    }
     $ctxInfo = Resolve-SlotToolContext -Config $Config -SlotIndex $SlotIndex -ToolId $ToolId
     if ($null -eq $ctxInfo) {
         return [PSCustomObject]@{ Ok = $false; Reason = 'unknown-tool'; ToolId = $ToolId; SlotIndex = $SlotIndex; Shared = $false; Closed = $false; Forced = 0; KilledPids = @(); Hwnd = [IntPtr]::Zero }
@@ -2262,14 +2927,21 @@ function Stop-SlotApp {
     }
     if ($targetHwnd -eq [IntPtr]::Zero) {
         try {
-            $found = Select-ToolWindow -ToolId $tid -ToolConfig $tool -Windows @([Workbench.Native.Win32Api]::EnumVisibleWindows())
+            $snapStop = if ($null -ne $CustomWindows) { @($CustomWindows) } else { @([Workbench.Native.Win32Api]::EnumVisibleWindows()) }
+            $found = Select-ToolWindow -ToolId $tid -ToolConfig $tool -Windows $snapStop
             if ($null -ne $found -and $null -ne $found.Hwnd) { $targetHwnd = [IntPtr]$found.Hwnd }
         } catch { }
     }
 
     $waited = 0
     $closed = $false
-    if ($targetHwnd -ne [IntPtr]::Zero -and [Workbench.Native.Win32Api]::IsWindow($targetHwnd)) {
+    if ($null -ne $CloseWindowAction) {
+        if ($targetHwnd -ne [IntPtr]::Zero) {
+            try { $closed = [bool](& $CloseWindowAction $targetHwnd $tid) } catch { $closed = $false }
+        } else {
+            $closed = $true
+        }
+    } elseif ($targetHwnd -ne [IntPtr]::Zero -and [Workbench.Native.Win32Api]::IsWindow($targetHwnd)) {
         try { [void][Workbench.Native.Win32Api]::PostCloseMessage($targetHwnd) } catch { }
         $deadline = [Math]::Max(200, $CloseWaitMs)
         while ($waited -lt $deadline) {
@@ -2290,9 +2962,11 @@ function Stop-SlotApp {
     $webSlotStop = Test-SlotIsWebApp -Tool $tool -ToolId $tid
     if ($isShared -and $webSlotStop) {
         $stillAlive = $false
-        try { $stillAlive = ($targetHwnd -ne [IntPtr]::Zero -and [Workbench.Native.Win32Api]::IsWindow($targetHwnd)) } catch { $stillAlive = $false }
+        if ($null -eq $CloseWindowAction) {
+            try { $stillAlive = ($targetHwnd -ne [IntPtr]::Zero -and [Workbench.Native.Win32Api]::IsWindow($targetHwnd)) } catch { $stillAlive = $false }
+        }
         if ($stillAlive -or -not $closed) {
-            $isoRes = Stop-IsolatedWebAppProcesses -Config $Config -ToolId $tid -LogPath $LogPath
+            $isoRes = Stop-IsolatedWebAppProcesses -Config $Config -ToolId $tid -LogPath $LogPath -ProcessTable $ProcessTable -KillAction $KillAction
             if ([int]$isoRes.Killed -gt 0) {
                 $forced += [int]$isoRes.Killed
                 $killedPids += @($isoRes.Pids | Where-Object { $_ -gt 0 })
@@ -2302,42 +2976,69 @@ function Stop-SlotApp {
     }
 
     if (-not $isShared) {
-        $procName = ''
-        if ($tool.PSObject.Properties['ProcessName']) { $procName = ([string]$tool.ProcessName).Trim() }
+        $procName = (Get-ToolTargetProcessName -Tool $tool).Trim()
         $targetExe = ''
-        if ($tool.PSObject.Properties['ExePath']) { $targetExe = ([string]$tool.ExePath).Trim().ToLowerInvariant() }
-        if (-not [string]::IsNullOrWhiteSpace($procName)) {
+        if ($tool.PSObject.Properties['ExePath']) { $targetExe = (Resolve-ExpandedEnvPath -Path ([string]$tool.ExePath)).Trim().ToLowerInvariant() }
+        if (-not [string]::IsNullOrWhiteSpace($procName) -and -not (Test-IsProtectedLauncherProcess -ProcessName $procName -Config $Config)) {
             $alive = @()
-            # 精确名 + 自身排除 + Fail-Closed：通配符一律取不到进程；配了 ExePath 就必须路径完全一致
-            foreach ($p in @(Get-ProcessByExactName -Name $procName)) {
+            $candList = @()
+            if ($null -ne $ProcessTable) {
+                foreach ($rowP in @($ProcessTable)) {
+                    if ($null -eq $rowP) { continue }
+                    $rn = if ($rowP.PSObject.Properties['ProcessName']) { [string]$rowP.ProcessName } elseif ($rowP.PSObject.Properties['Name']) { [string]$rowP.Name } else { '' }
+                    $rn = $rn.Trim()
+                    if ($rn.EndsWith('.exe', [StringComparison]::OrdinalIgnoreCase)) { $rn = $rn.Substring(0, $rn.Length - 4) }
+                    if ($rn -ieq $procName) {
+                        $rid = if ($rowP.PSObject.Properties['Id']) { [int]$rowP.Id } elseif ($rowP.PSObject.Properties['Pid']) { [int]$rowP.Pid } else { 0 }
+                        $rpath = if ($rowP.PSObject.Properties['Path']) { [string]$rowP.Path } elseif ($rowP.PSObject.Properties['ExePath']) { [string]$rowP.ExePath } else { '' }
+                        $candList += [PSCustomObject]@{ Id = $rid; ProcessName = $rn; Path = $rpath }
+                    }
+                }
+            } else {
+                $candList = @(Get-ProcessByExactName -Name $procName)
+            }
+            # 精确名 + 自身排除 + 启动器保护 + Fail-Closed：通配符一律取不到进程；配了 ExePath 就必须路径匹配
+            foreach ($p in $candList) {
                 if ($null -eq $p) { continue }
-                if ([int]$p.Id -eq $PID) { continue }
+                if ([int]$p.Id -le 0 -or [int]$p.Id -eq $PID) { continue }
+                if (Test-IsProtectedLauncherProcess -ProcessName ([string]$p.ProcessName) -Config $Config) { continue }
                 $pPath = ''
                 try { $pPath = ([string]$p.Path).Trim().ToLowerInvariant() } catch { }
                 if (-not [string]::IsNullOrWhiteSpace($targetExe)) {
-                    if ([string]::IsNullOrWhiteSpace($pPath) -or $pPath -ne $targetExe) { continue }
+                    if (-not (Test-ProcessMatchesToolExePath -ProcessPath $pPath -TargetExePath $targetExe -ExpectedProcessName $procName)) { continue }
                 }
                 $alive += $p
             }
             if ($alive.Count -gt 0) {
-                foreach ($p in $alive) { try { [void]$p.CloseMainWindow() } catch { } }
-                $extraWait = [Math]::Max(200, $CloseWaitMs - $waited)
-                $slept = 0
-                while ($slept -lt $extraWait) {
-                    Start-Sleep -Milliseconds 100
-                    $slept += 100
-                    $left = 0
-                    foreach ($p in $alive) { if ($null -ne (Get-Process -Id $p.Id -ErrorAction SilentlyContinue)) { $left++ } }
-                    if ($left -eq 0) { break }
+                if ($null -eq $KillAction) {
+                    foreach ($p in $alive) { try { [void]$p.CloseMainWindow() } catch { } }
+                    $extraWait = [Math]::Max(200, $CloseWaitMs - $waited)
+                    $slept = 0
+                    while ($slept -lt $extraWait) {
+                        Start-Sleep -Milliseconds 100
+                        $slept += 100
+                        $left = 0
+                        foreach ($p in $alive) { if ($null -ne (Get-Process -Id $p.Id -ErrorAction SilentlyContinue)) { $left++ } }
+                        if ($left -eq 0) { break }
+                    }
                 }
                 foreach ($p in $alive) {
-                    $still = Get-Process -Id $p.Id -ErrorAction SilentlyContinue
-                    if ($null -eq $still) { continue }
-                    try {
-                        Stop-Process -Id $p.Id -Force -ErrorAction Stop
-                        $forced++
-                        $killedPids += [int]$p.Id
-                    } catch { }
+                    if ($null -ne $KillAction) {
+                        try {
+                            if ([bool](& $KillAction ([int]$p.Id) ([string]$p.ProcessName) ([string]$tid))) {
+                                $forced++
+                                $killedPids += [int]$p.Id
+                            }
+                        } catch { }
+                    } else {
+                        $still = Get-Process -Id $p.Id -ErrorAction SilentlyContinue
+                        if ($null -eq $still) { continue }
+                        try {
+                            Stop-Process -Id $p.Id -Force -ErrorAction Stop
+                            $forced++
+                            $killedPids += [int]$p.Id
+                        } catch { }
+                    }
                 }
                 if ($forced -gt 0) { $closed = $true }
             }
@@ -2392,9 +3093,303 @@ function Stop-SlotApp {
     }
 }
 
+function Invoke-ExternalLauncherSlotCall {
+    <#
+      外部启动器槽位（如 chatgpt -> Codex++）唯一统一启动入口：
+        - 严格通过 Resolve-ExternalLauncherDecision / Get-LaunchPlan 判定情况 A/B/C/D/E；
+        - 绝不自动降级到原生 ExePath（除非 -AllowNativeFallback 显式授权）；
+        - 绝不创建重复 Codex++ 管理器实例、绝不静默杀运行中的原生 Codex、绝不做幽灵进程清理；
+        - 记录结构化 [ExternalLauncher] 日志（脱敏，零凭据）。
+    #>
+    param(
+        [Parameter(Mandatory = $true)] $Config,
+        [Parameter(Mandatory = $true)][string]$ToolId,
+        [AllowNull()][hashtable]$ExternalLaunchStates = $null,
+        [bool]$AllowNativeFallback = $false,
+        [AllowNull()][array]$CustomWindows = $null,
+        [AllowNull()][string[]]$RunningProcessNames = $null,
+        [AllowNull()][scriptblock]$EnhancedProbe = $null,
+        [AllowNull()][scriptblock]$LauncherExistsResolver = $null,
+        [AllowNull()][scriptblock]$StartOnOpenResolver = $null,
+        [AllowNull()][scriptblock]$TargetBusyResolver = $null,
+        [AllowNull()][scriptblock]$LaunchAction = $null,
+        [AllowNull()][scriptblock]$ActivateManagerAction = $null,
+        [string]$LogPath = '',
+        [AllowNull()][scriptblock]$Log = $null,
+        [datetime]$NowUtc = ([DateTime]::UtcNow)
+    )
+
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $toolCfg = $null
+    if ($null -ne $Config -and $null -ne $Config.Tools -and $Config.Tools.PSObject.Properties[$ToolId]) {
+        $toolCfg = $Config.Tools.$ToolId
+    }
+    if ($null -eq $toolCfg) {
+        return [PSCustomObject]@{
+            ToolId = $ToolId; Launched = $false; Stage = 'Unknown'; Action = 'Unknown'
+            StatusCode = 'NotStarted'; StatusLabel = '未启动'; Detail = 'Unknown tool id'
+            Hwnd = [IntPtr]::Zero; CleanedPids = @(); CodexConnected = $null
+            ManagerRunning = $false; NeedsUserChoice = $false; NeedsManualStart = $false
+            IsTargetBusy = $false; ElapsedMs = 0
+        }
+    }
+
+    $wins = if ($null -ne $CustomWindows) { @($CustomWindows) } else { @([Workbench.Native.Win32Api]::EnumVisibleWindows()) }
+    if ($null -eq $CustomWindows -and $wins.Count -gt 0) {
+        $wantProcCmd = (Get-ToolTargetProcessName -Tool $toolCfg).Trim()
+        if (-not [string]::IsNullOrWhiteSpace($wantProcCmd)) {
+            $cmdPidCache = @{}
+            foreach ($wCmd in $wins) {
+                if ($null -eq $wCmd) { continue }
+                $wpName = if ($wCmd.PSObject.Properties['ProcessName']) { ([string]$wCmd.ProcessName).Trim() } else { '' }
+                if ($wpName -notmatch ('^' + [regex]::Escape($wantProcCmd) + '$')) { continue }
+                $hasExistingCmd = ($wCmd.PSObject.Properties['CommandLine'] -and -not [string]::IsNullOrWhiteSpace([string]$wCmd.CommandLine))
+                if ($hasExistingCmd) { continue }
+                $wPidVal = 0
+                if ($wCmd.PSObject.Properties['Pid']) { try { $wPidVal = [int]$wCmd.Pid } catch { $wPidVal = 0 } }
+                if ($wPidVal -le 0 -and $wCmd.PSObject.Properties['Hwnd'] -and $null -ne $wCmd.Hwnd) {
+                    try { $wPidVal = [int][Workbench.Native.Win32Api]::GetWindowProcessId([IntPtr]$wCmd.Hwnd) } catch { $wPidVal = 0 }
+                }
+                if ($wPidVal -le 0) { continue }
+                if (-not $cmdPidCache.ContainsKey($wPidVal)) {
+                    $cmdPidCache[$wPidVal] = Get-ProcessCommandLineById -ProcessId $wPidVal
+                }
+                $filledCmd = [string]$cmdPidCache[$wPidVal]
+                if (-not [string]::IsNullOrWhiteSpace($filledCmd)) {
+                    try { $wCmd.CommandLine = $filledCmd } catch { }
+                }
+            }
+        }
+    }
+    $procs = if ($null -ne $RunningProcessNames) { @($RunningProcessNames) } else { @(Get-Process -ErrorAction SilentlyContinue | Select-Object -ExpandProperty ProcessName -Unique) }
+
+    # 若已有目标窗口或目标进程且未注入探针，调用官方只读 MCP 接口核验 codexConnected
+    $effectiveProbe = $EnhancedProbe
+    if ($null -eq $effectiveProbe) {
+        $effectiveProbe = {
+            param($expPath, $tidProbe)
+            Test-CodexPlusEnhancedConnection -LauncherPath $expPath -TimeoutMs 8000
+        }
+    }
+    $effectiveBusy = $TargetBusyResolver
+    if ($null -eq $effectiveBusy) {
+        $effectiveBusy = {
+            param($tidBusy)
+            Test-ExternalTargetBusy -ToolId $tidBusy
+        }
+    }
+
+    $fallbackList = if ($AllowNativeFallback) { @($ToolId) } else { @() }
+    $plan = @(Get-LaunchPlan `
+        -Config $Config `
+        -Windows $wins `
+        -RunningProcessNames $procs `
+        -ExternalLaunchStates $ExternalLaunchStates `
+        -EnhancedProbe $effectiveProbe `
+        -LauncherExistsResolver $LauncherExistsResolver `
+        -StartOnOpenResolver $StartOnOpenResolver `
+        -TargetBusyResolver $effectiveBusy `
+        -AllowNativeFallbackTools $fallbackList `
+        -NowUtc $NowUtc)
+    $step = @($plan | Where-Object { [string]$_.ToolId -eq $ToolId }) | Select-Object -First 1
+    if ($null -eq $step) {
+        $sw.Stop()
+        return [PSCustomObject]@{
+            ToolId = $ToolId; Launched = $false; Stage = 'SlotNotActive'; Action = 'None'
+            StatusCode = 'NotStarted'; StatusLabel = '未启动'; Detail = 'Tool slot is disabled or not in active order'
+            Hwnd = [IntPtr]::Zero; CleanedPids = @(); CodexConnected = $null
+            ManagerRunning = $false; NeedsUserChoice = $false; NeedsManualStart = $false
+            IsTargetBusy = $false; ElapsedMs = [int]$sw.ElapsedMilliseconds
+        }
+    }
+
+    $act = [string]$step.Action
+    $matchedH = [IntPtr]::Zero
+    if ($null -ne $step.MatchedWindow -and $step.MatchedWindow.PSObject.Properties['Hwnd'] -and $null -ne $step.MatchedWindow.Hwnd) {
+        $matchedH = ConvertTo-SafeWindowHandle -Value $step.MatchedWindow.Hwnd
+    }
+    $timeoutMs = Get-ToolLauncherTimeoutMs -ToolConfig $toolCfg
+
+    $launched = $false
+    $stage = $act
+    $detail = [string]$step.Reason
+    $statusCode = [string]$step.StatusCode
+    $inFlightAfter = $false
+
+    switch ($act) {
+        'ReuseOnly' {
+            $launched = $true
+            $stage = 'ReuseEnhancedWindow'
+            if ($matchedH -ne [IntPtr]::Zero -and $null -eq $CustomWindows) {
+                try {
+                    if ([Workbench.Native.Win32Api]::IsWindowHealthyPresent($matchedH) -and [Workbench.Native.Win32Api]::IsWindowResponsive($matchedH, 500)) {
+                        [void][Workbench.Native.Win32Api]::ForceRepaintAndActivate($matchedH)
+                    }
+                } catch { }
+            }
+        }
+        'LaunchViaExternalLauncher' {
+            try {
+                if ($null -ne $LaunchAction) {
+                    & $LaunchAction $step
+                } else {
+                    Start-PlannedProcess -PlanStep $step -LogPath $LogPath
+                }
+                $launched = $true
+                $inFlightAfter = $true
+                $stage = 'ExternalLauncherStarted'
+            } catch {
+                $launched = $false
+                $stage = 'ExternalLauncherError'
+                $statusCode = 'EnhancedFailed'
+                $detail = ('启动 Codex++ 失败：' + $_.Exception.Message)
+            }
+        }
+        'ActivateExistingManager' {
+            # 情况 B：绝不报告“Codex 已启动成功”，只唤起已有管理器并进入等待提示态
+            $activated = $false
+            try {
+                if ($null -ne $ActivateManagerAction) {
+                    $activated = [bool](& $ActivateManagerAction $step)
+                } elseif ($null -eq $CustomWindows) {
+                    $activated = [bool](Invoke-ActivateExistingCodexPlusManager -LogPath $LogPath)
+                } else {
+                    $activated = $true
+                }
+            } catch { $activated = $false }
+            $launched = $false
+            $inFlightAfter = $true
+            $stage = 'ActivateExistingManager'
+            if (-not $activated) {
+                $detail = '无法唤起 Codex++。请从系统托盘打开管理器并点击启动 Codex。'
+            }
+        }
+        'LaunchNativeFallback' {
+            try {
+                if ($null -ne $LaunchAction) {
+                    & $LaunchAction $step
+                } else {
+                    Start-PlannedProcess -PlanStep $step -LogPath $LogPath
+                }
+                $launched = $true
+                $stage = 'ExplicitNativeFallback'
+            } catch {
+                $launched = $false
+                $stage = 'NativeFallbackFailed'
+                $statusCode = 'EnhancedFailed'
+                $detail = ('原生备用启动失败：' + $_.Exception.Message)
+            }
+        }
+        'WaitInFlight' {
+            $launched = $false
+            $inFlightAfter = $true
+            $stage = 'WaitInFlight'
+        }
+        'VerifyEnhanced' {
+            $launched = $false
+            $inFlightAfter = $true
+            $stage = 'VerifyEnhanced'
+        }
+        'NativeConflict' {
+            $launched = $false
+            $stage = 'NativeConflict'
+        }
+        'ExternalLauncherFailed' {
+            $launched = $false
+            $stage = 'ExternalLauncherFailed'
+        }
+        'LaunchTimedOut' {
+            $launched = $false
+            $stage = 'LaunchTimedOut'
+        }
+        'AwaitUserChoice' {
+            # 掉线/未确认：既不重复拉起、也不自动重启，等用户显式选择（迟到恢复仍会被巡检认回）
+            $launched = $false
+            $inFlightAfter = $false
+            $stage = 'AwaitUserChoice'
+        }
+    }
+
+    if ($null -ne $ExternalLaunchStates) {
+        if ($act -eq 'WaitInFlight' -and $ExternalLaunchStates.ContainsKey($ToolId)) {
+            $ExternalLaunchStates[$ToolId]['StatusCode'] = $statusCode
+            $ExternalLaunchStates[$ToolId]['StatusLabel'] = (Get-ExternalLauncherStatusLabel -StatusCode $statusCode)
+            $ExternalLaunchStates[$ToolId]['Reason'] = $detail
+        } else {
+            # 重建追踪态时必须继承「是否曾连接过」「连续未连接次数」，否则掉线证据每次调用都会被抹掉
+            $prevTrack = if ($ExternalLaunchStates.ContainsKey($ToolId)) { $ExternalLaunchStates[$ToolId] } else { $null }
+            $prevWasConnected = $false
+            $prevFalseStreak = 0
+            if ($null -ne $prevTrack) {
+                if ($prevTrack.Contains('WasConnected')) { $prevWasConnected = [bool]$prevTrack['WasConnected'] }
+                if ($prevTrack.Contains('FalseStreak')) { $prevFalseStreak = [int]$prevTrack['FalseStreak'] }
+            }
+            if ($statusCode -eq 'EnhancedConnected') { $prevWasConnected = $true; $prevFalseStreak = 0 }
+            $ExternalLaunchStates[$ToolId] = New-ExternalLauncherTrackState `
+                -ToolId $ToolId `
+                -LauncherPath ([string]$step.LauncherPath) `
+                -TimeoutMs $timeoutMs `
+                -InFlight $inFlightAfter `
+                -TimedOut ($act -eq 'LaunchTimedOut') `
+                -ManagerExisted ([bool]$step.ManagerRunning) `
+                -TargetExisted ([bool]$step.TargetWindowExists) `
+                -EnhancedConnected $step.CodexConnected `
+                -WasConnected $prevWasConnected `
+                -FalseStreak $prevFalseStreak `
+                -StatusCode $statusCode `
+                -Reason $detail `
+                -Action $act `
+                -UserKeptNative ($act -eq 'ReuseOnly' -and $statusCode -eq 'NativeMode' -and [bool]$step.RequireEnhancedMode) `
+                -NeedsUserChoice ([bool]$step.NeedsUserChoice) `
+                -NeedsManualStart ([bool]$step.NeedsManualStartFromManager) `
+                -IsTargetBusy ([bool]$step.IsTargetBusy) `
+                -NowUtc $NowUtc
+        }
+    }
+
+    $sw.Stop()
+    $matchStr = if ($matchedH -ne [IntPtr]::Zero) { ('hwnd=0x{0:X}' -f $matchedH.ToInt64()) } else { 'none' }
+    [void](Write-ExternalLauncherLog `
+        -LogPath $LogPath `
+        -Log $Log `
+        -ToolId $ToolId `
+        -LaunchMode $(if ($act -eq 'LaunchNativeFallback') { 'NativeFallback' } else { 'ExternalLauncher' }) `
+        -LauncherPath ([string]$step.LauncherPath) `
+        -ManagerRunning ([bool]$step.ManagerRunning) `
+        -TargetWindowExists ([bool]$step.TargetWindowExists) `
+        -ElapsedMs ([int]$sw.ElapsedMilliseconds) `
+        -MatchResult $matchStr `
+        -AutoRelaunch $(if ($inFlightAfter) { 'suppressed' } else { 'none' }) `
+        -CodexConnected $step.CodexConnected `
+        -Status $statusCode `
+        -Reason $detail)
+
+    return [PSCustomObject]@{
+        ToolId           = $ToolId
+        Launched         = $launched
+        Stage            = $stage
+        Action           = $act
+        StatusCode       = $statusCode
+        StatusLabel      = (Get-ExternalLauncherStatusLabel -StatusCode $statusCode)
+        Detail           = $detail
+        Hwnd             = $matchedH
+        CleanedPids      = @()
+        CodexConnected   = $step.CodexConnected
+        ManagerRunning   = [bool]$step.ManagerRunning
+        NeedsUserChoice  = [bool]$step.NeedsUserChoice
+        NeedsManualStart = [bool]$step.NeedsManualStartFromManager
+        IsTargetBusy     = [bool]$step.IsTargetBusy
+        ElapsedMs        = [int]$sw.ElapsedMilliseconds
+    }
+}
+
 function Restart-SlotApp {
     <#
       单槽位重启：Stop-SlotApp（含状态清理）-> 重新拉起 -> 可选临时激活启动护航。
+      外部启动器槽位（如 chatgpt -> Codex++）：
+        - 绝不误杀 codex-plus-plus 管理器；
+        - 可在关闭前检测是否繁忙（CheckBusyBeforeRestart），繁忙且未强制确认时拒绝静默杀进程；
+        - 重启后严格走外部启动器策略，绝不绕回原生客户端。
       新窗口出现后的「复原 + 精确对齐 + 置于底板之上 + 清红」由护航/巡检链路完成。
     #>
     param(
@@ -2407,7 +3402,21 @@ function Restart-SlotApp {
         [int]$CloseWaitMs = 2500,
         [int]$WaitWindowTimeoutMs = 12000,
         [string]$LogPath = '',
-        [bool]$ArmSettle = $true
+        [bool]$ArmSettle = $true,
+        [AllowNull()][hashtable]$ExternalLaunchStates = $null,
+        [bool]$CheckBusyBeforeRestart = $false,
+        [bool]$ForceWhenBusy = $false,
+        [AllowNull()][scriptblock]$BusyProbe = $null,
+        [AllowNull()][scriptblock]$EnhancedProbe = $null,
+        [AllowNull()][scriptblock]$LauncherExistsResolver = $null,
+        [AllowNull()][scriptblock]$StartOnOpenResolver = $null,
+        [AllowNull()][scriptblock]$LaunchAction = $null,
+        [AllowNull()][scriptblock]$ActivateManagerAction = $null,
+        [AllowNull()][array]$CustomWindows = $null,
+        [AllowNull()][array]$ProcessTable = $null,
+        [AllowNull()][string[]]$PostStopRunningProcessNames = $null,
+        [AllowNull()][scriptblock]$CloseWindowAction = $null,
+        [AllowNull()][scriptblock]$KillAction = $null
     )
 
     $ctxInfo = Resolve-SlotToolContext -Config $Config -SlotIndex $SlotIndex -ToolId $ToolId
@@ -2416,15 +3425,52 @@ function Restart-SlotApp {
     }
     $idx = [int]$ctxInfo.SlotIndex
     $tid = [string]$ctxInfo.ToolId
+    $usesExt = Test-ToolUsesExternalLauncher -Tool $ctxInfo.Tool
 
-    $stopped = Stop-SlotApp -Config $Config -SlotIndex $idx -ToolId $tid -State $State -Hwnd $Hwnd -CloseWaitMs $CloseWaitMs -LogPath $LogPath -ActionTag 'restart'
+    if ($usesExt -and $CheckBusyBeforeRestart -and -not $ForceWhenBusy) {
+        $twState = $null
+        if ($null -ne $State -and $State.ContainsKey('TaskWatcherState')) { $twState = $State['TaskWatcherState'] }
+        $busyRes = Test-ExternalTargetBusy -ToolId $tid -TaskWatcherState $twState -SlotIndex $idx -BusyProbe $BusyProbe
+        if ($null -ne $busyRes -and [bool]$busyRes.IsBusy) {
+            return [PSCustomObject]@{
+                Ok        = $false
+                Reason    = ('target-busy:' + [string]$busyRes.Reason)
+                IsBusy    = $true
+                ToolId    = $tid
+                SlotIndex = $idx
+                Stopped   = $null
+                Launch    = $null
+            }
+        }
+    }
+
+    $stopped = Stop-SlotApp -Config $Config -SlotIndex $idx -ToolId $tid -State $State -Hwnd $Hwnd -CloseWaitMs $CloseWaitMs -LogPath $LogPath -ActionTag 'restart' -CustomWindows $CustomWindows -ProcessTable $ProcessTable -CloseWindowAction $CloseWindowAction -KillAction $KillAction
     if ($null -eq $stopped -or -not [bool]$stopped.Ok) {
         return [PSCustomObject]@{ Ok = $false; Reason = 'stop-failed'; ToolId = $tid; SlotIndex = $idx; Stopped = $stopped; Launch = $null }
     }
 
+    if ($usesExt -and $null -ne $ExternalLaunchStates -and $ExternalLaunchStates.ContainsKey($tid)) {
+        $ExternalLaunchStates.Remove($tid)
+    }
+
     $launch = $null
     try {
-        $launch = Invoke-SingleToolLaunch -Config $Config -ToolId $tid -WaitWindowTimeoutMs $WaitWindowTimeoutMs -LogPath $LogPath
+        $postWins = $null
+        # if 管道会把空数组展开为 null，导致模拟重启误枚举真实桌面。
+        if ($null -ne $CustomWindows) { $postWins = @() }
+        $launch = Invoke-SingleToolLaunch `
+            -Config $Config `
+            -ToolId $tid `
+            -WaitWindowTimeoutMs $WaitWindowTimeoutMs `
+            -LogPath $LogPath `
+            -ExternalLaunchStates $ExternalLaunchStates `
+            -EnhancedProbe $EnhancedProbe `
+            -LauncherExistsResolver $LauncherExistsResolver `
+            -StartOnOpenResolver $StartOnOpenResolver `
+            -LaunchAction $LaunchAction `
+            -ActivateManagerAction $ActivateManagerAction `
+            -CustomWindows $postWins `
+            -RunningProcessNames $PostStopRunningProcessNames
     } catch {
         $launch = [PSCustomObject]@{ ToolId = $tid; Launched = $false; Stage = 'LaunchError'; Detail = [string]$_.Exception.Message; Hwnd = [IntPtr]::Zero }
     }
@@ -2462,10 +3508,22 @@ function Invoke-SmartSlotCall {
         [bool]$AllowDirectRestore = $false,
         [int]$ShortWaitMs = 2800,
         [int]$ColdWaitMs = 8000,
-        [string]$LogPath = ''
+        [string]$LogPath = '',
+        [AllowNull()][hashtable]$ExternalLaunchStates = $null,
+        [bool]$AllowNativeFallback = $false,
+        [AllowNull()][scriptblock]$EnhancedProbe = $null,
+        [AllowNull()][scriptblock]$LauncherExistsResolver = $null,
+        [AllowNull()][scriptblock]$StartOnOpenResolver = $null,
+        [AllowNull()][scriptblock]$TargetBusyResolver = $null,
+        [AllowNull()][scriptblock]$LaunchAction = $null,
+        [AllowNull()][scriptblock]$ActivateManagerAction = $null,
+        [AllowNull()][array]$CustomWindows = $null,
+        [AllowNull()][string[]]$RunningProcessNames = $null
     )
 
-    Initialize-Win32Native
+    if ($null -eq $CustomWindows) {
+        Initialize-Win32Native
+    }
     # StrictMode：属性不存在时 $Config.Tools.$ToolId 会抛 PropertyNotFound
     $toolCfg = $null
     if ($null -ne $Config -and $null -ne $Config.Tools -and $Config.Tools.PSObject.Properties[$ToolId]) { $toolCfg = $Config.Tools.$ToolId }
@@ -2474,13 +3532,31 @@ function Invoke-SmartSlotCall {
     }
 
     # Only allow direct SW_RESTORE when explicitly authorized for a workbench-minimized/mode-hidden iconic window
-    if ($AllowDirectRestore -and $KnownHwnd -ne [IntPtr]::Zero -and [Workbench.Native.Win32Api]::IsWindowVisibleAndUncloaked($KnownHwnd) -and [Workbench.Native.Win32Api]::IsIconic($KnownHwnd)) {
+    if ($null -eq $CustomWindows -and $AllowDirectRestore -and $KnownHwnd -ne [IntPtr]::Zero -and [Workbench.Native.Win32Api]::IsWindowVisibleAndUncloaked($KnownHwnd) -and [Workbench.Native.Win32Api]::IsIconic($KnownHwnd)) {
         [Workbench.Native.Win32Api]::RestoreWindows([IntPtr[]]@($KnownHwnd))
         Start-Sleep -Milliseconds 150
         if ([Workbench.Native.Win32Api]::IsWindowHealthyPresent($KnownHwnd) -and [Workbench.Native.Win32Api]::IsWindowResponsive($KnownHwnd, 500)) {
             [void][Workbench.Native.Win32Api]::ForceRepaintAndActivate($KnownHwnd)
             return [PSCustomObject]@{ ToolId = $ToolId; Launched = $true; Stage = 'RestoreWorkbenchMinimized'; Detail = 'Restored workbench-minimized window'; Hwnd = $KnownHwnd; CleanedPids = @() }
         }
+    }
+
+    # 外部启动器槽位（如 chatgpt -> Codex++）：统一走外部启动器策略，绝不进入原生直启或幽灵强杀兜底
+    if (Test-ToolUsesExternalLauncher -Tool $toolCfg) {
+        return (Invoke-ExternalLauncherSlotCall `
+            -Config $Config `
+            -ToolId $ToolId `
+            -ExternalLaunchStates $ExternalLaunchStates `
+            -AllowNativeFallback $AllowNativeFallback `
+            -CustomWindows $CustomWindows `
+            -RunningProcessNames $RunningProcessNames `
+            -EnhancedProbe $EnhancedProbe `
+            -LauncherExistsResolver $LauncherExistsResolver `
+            -StartOnOpenResolver $StartOnOpenResolver `
+            -TargetBusyResolver $TargetBusyResolver `
+            -LaunchAction $LaunchAction `
+            -ActivateManagerAction $ActivateManagerAction `
+            -LogPath $LogPath)
     }
 
     $windows = @([Workbench.Native.Win32Api]::EnumVisibleWindows())
@@ -2578,7 +3654,9 @@ function Get-SlotTargetRect {
     }
     $gridSplitX = if ($Config.PSObject.Properties['GridSplitX']) { [double]$Config.GridSplitX } else { 0.50 }
     $gridSplitY = if ($Config.PSObject.Properties['GridSplitY']) { [double]$Config.GridSplitY } else { 0.50 }
-    $rects = @(Get-WorkbenchLayoutRects -WorkArea $WorkArea -Mode $Config.Mode -PrimaryRatio ([double]$Config.PrimaryRatio) -GridSplitX $gridSplitX -GridSplitY $gridSplitY -TopBarHeight $TopBarHeight -PaneGapPx $paneGapPx -StagePaddingPx $stagePaddingPx)
+    $totalSlotsForRect = 4
+    try { $totalSlotsForRect = [Math]::Max(4, @(Get-ActiveSlotOrder -Config $Config).Count) } catch { $totalSlotsForRect = 4 }
+    $rects = @(Get-WorkbenchLayoutRects -WorkArea $WorkArea -Mode $Config.Mode -PrimaryRatio ([double]$Config.PrimaryRatio) -GridSplitX $gridSplitX -GridSplitY $gridSplitY -TopBarHeight $TopBarHeight -PaneGapPx $paneGapPx -StagePaddingPx $stagePaddingPx -TotalSlots $totalSlotsForRect)
     if ($SlotIndex -ge 0 -and $SlotIndex -lt $rects.Count) {
         return $rects[$SlotIndex]
     }
@@ -2719,10 +3797,35 @@ function Invoke-SingleToolLaunch {
         [Parameter(Mandatory = $true)] $Config,
         [Parameter(Mandatory = $true)] [string]$ToolId,
         [int]$WaitWindowTimeoutMs = 8000,
-        [string]$LogPath = ''
+        [string]$LogPath = '',
+        [AllowNull()][hashtable]$ExternalLaunchStates = $null,
+        [bool]$AllowNativeFallback = $false,
+        [AllowNull()][scriptblock]$EnhancedProbe = $null,
+        [AllowNull()][scriptblock]$LauncherExistsResolver = $null,
+        [AllowNull()][scriptblock]$StartOnOpenResolver = $null,
+        [AllowNull()][scriptblock]$TargetBusyResolver = $null,
+        [AllowNull()][scriptblock]$LaunchAction = $null,
+        [AllowNull()][scriptblock]$ActivateManagerAction = $null,
+        [AllowNull()][array]$CustomWindows = $null,
+        [AllowNull()][string[]]$RunningProcessNames = $null
     )
 
-    return Invoke-SmartSlotCall -Config $Config -ToolId $ToolId -ShortWaitMs ([Math]::Min(2800, $WaitWindowTimeoutMs)) -ColdWaitMs $WaitWindowTimeoutMs -LogPath $LogPath
+    return Invoke-SmartSlotCall `
+        -Config $Config `
+        -ToolId $ToolId `
+        -ShortWaitMs ([Math]::Min(2800, $WaitWindowTimeoutMs)) `
+        -ColdWaitMs $WaitWindowTimeoutMs `
+        -LogPath $LogPath `
+        -ExternalLaunchStates $ExternalLaunchStates `
+        -AllowNativeFallback $AllowNativeFallback `
+        -EnhancedProbe $EnhancedProbe `
+        -LauncherExistsResolver $LauncherExistsResolver `
+        -StartOnOpenResolver $StartOnOpenResolver `
+        -TargetBusyResolver $TargetBusyResolver `
+        -LaunchAction $LaunchAction `
+        -ActivateManagerAction $ActivateManagerAction `
+        -CustomWindows $CustomWindows `
+        -RunningProcessNames $RunningProcessNames
 }
 
 function Get-ManagedWindowHandles {
@@ -2741,4 +3844,70 @@ function Get-ManagedWindowHandles {
         }
     }
     return $hwnds
+}
+
+function Split-ModeHiddenHwndsForNextMode {
+    <#
+      切换布局模式前，把 ModeHiddenHwnds 拆分为 ToRestore（新布局变为可见，需要复原）与 StayHidden（新布局仍为替补隐藏，保持最小化避免 SW_RESTORE+SW_MINIMIZE 抖动白屏）。
+    #>
+    param(
+        [AllowEmptyCollection()][AllowNull()][IntPtr[]]$ModeHiddenHwnds = @(),
+        [AllowEmptyCollection()][AllowNull()][string[]]$PrevSlotOrder = @(),
+        [AllowEmptyCollection()][AllowNull()][IntPtr[]]$PrevSlotHwnds = @(),
+        [AllowEmptyCollection()][AllowNull()][string[]]$NextSlotOrder = @(),
+        [int]$NextModeCapacity = 4,
+        [AllowNull()][hashtable]$KnownToolHwnds = $null
+    )
+
+    $nextHiddenTools = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    if ($null -ne $NextSlotOrder) {
+        $cap = [Math]::Max(0, $NextModeCapacity)
+        for ($ni = $cap; $ni -lt @($NextSlotOrder).Count; $ni++) {
+            $nt = [string]$NextSlotOrder[$ni]
+            if (-not [string]::IsNullOrWhiteSpace($nt)) { [void]$nextHiddenTools.Add($nt) }
+        }
+    }
+
+    $hwndToToolId = @{}
+    if ($null -ne $PrevSlotOrder -and $null -ne $PrevSlotHwnds) {
+        $pairCount = [Math]::Min(@($PrevSlotOrder).Count, @($PrevSlotHwnds).Count)
+        for ($pi = 0; $pi -lt $pairCount; $pi++) {
+            $ph = ConvertTo-SafeWindowHandle -Value $PrevSlotHwnds[$pi]
+            $ptid = [string]$PrevSlotOrder[$pi]
+            if ($ph -ne [IntPtr]::Zero -and -not [string]::IsNullOrWhiteSpace($ptid)) {
+                $hwndToToolId[[int64]$ph] = $ptid
+            }
+        }
+    }
+    if ($null -ne $KnownToolHwnds) {
+        foreach ($kt in @($KnownToolHwnds.Keys)) {
+            $kh = ConvertTo-SafeWindowHandle -Value $KnownToolHwnds[$kt]
+            if ($kh -ne [IntPtr]::Zero -and -not [string]::IsNullOrWhiteSpace([string]$kt)) {
+                $k64 = [int64]$kh
+                if (-not $hwndToToolId.ContainsKey($k64)) { $hwndToToolId[$k64] = [string]$kt }
+            }
+        }
+    }
+
+    $toRestore = @()
+    $stayHidden = @()
+    $seen = New-Object 'System.Collections.Generic.HashSet[Int64]'
+    if ($null -ne $ModeHiddenHwnds) {
+        foreach ($rawH in @($ModeHiddenHwnds)) {
+            $mh = ConvertTo-SafeWindowHandle -Value $rawH
+            if ($mh -eq [IntPtr]::Zero) { continue }
+            $k64 = [int64]$mh
+            if (-not $seen.Add($k64)) { continue }
+            if ($hwndToToolId.ContainsKey($k64) -and $nextHiddenTools.Contains([string]$hwndToToolId[$k64])) {
+                $stayHidden += $mh
+            } else {
+                $toRestore += $mh
+            }
+        }
+    }
+
+    return [PSCustomObject]@{
+        ToRestore  = [IntPtr[]]@($toRestore)
+        StayHidden = [IntPtr[]]@($stayHidden)
+    }
 }

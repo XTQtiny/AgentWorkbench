@@ -2384,11 +2384,46 @@ Describe 'Scale repair detection (未按配置缩放启动)' {
         $cfg3.Tools.dsh.ProcessName = 'powershell'
         $cfg3.Tools.dsh.Arguments = '--force-device-scale-factor=1.0'
         (Test-ToolNeedsScaleRepair -Config $cfg3 -ToolId 'dsh') | Should Be $false
+
+        # ExternalLauncher 工具（如 Codex++ 启动的 ChatGPT）绝不可被 ScaleRepair 绕过重开原生版
+        $cfg4 = New-DefaultWorkbenchConfig
+        $cfg4.Tools | Add-Member -NotePropertyName 'chatgpt' -NotePropertyValue ([PSCustomObject]@{
+            Id          = 'chatgpt'
+            DisplayName = 'ChatGPT'
+            AppType     = 'Desktop'
+            ProcessName = 'powershell'
+            ExePath     = 'C:\Windows\System32\notepad.exe'
+            Arguments   = '--force-device-scale-factor=1.0'
+            LaunchMode  = 'ExternalLauncher'
+            LauncherPath = 'C:\Tools\Codex++\codex-plus-plus.exe'
+        }) -Force
+        (Test-ToolNeedsScaleRepair -Config $cfg4 -ToolId 'chatgpt') | Should Be $false
+        (Invoke-ToolScaleRepair -Config $cfg4 -ToolId 'chatgpt') | Should Be $false
+
+        # 2560x1600@175% 下 1/4 格（Triple1Plus2 右下 / Grid2x2 四分格）：未降缩放（840x1050）报冲突，1.0 缩放（480x600）零重叠可行
+        $wa175 = [PSCustomObject]@{ Left = 0; Top = 0; Right = 2560; Bottom = 1600 }
+        $min175 = @(
+            [PSCustomObject]@{ MinWidth = 360; MinHeight = 260 },
+            [PSCustomObject]@{ MinWidth = 360; MinHeight = 260 },
+            [PSCustomObject]@{ MinWidth = 840; MinHeight = 1050 },
+            [PSCustomObject]@{ MinWidth = 360; MinHeight = 260 }
+        )
+        $min100 = @(
+            [PSCustomObject]@{ MinWidth = 360; MinHeight = 260 },
+            [PSCustomObject]@{ MinWidth = 360; MinHeight = 260 },
+            [PSCustomObject]@{ MinWidth = 480; MinHeight = 600 },
+            [PSCustomObject]@{ MinWidth = 360; MinHeight = 260 }
+        )
+        $res175 = Resolve-ZeroOverlapLayoutRects -WorkArea $wa175 -Mode 'Triple1Plus2' -TopBarHeight 46 -MinSizes $min175 -PaneGapPx 8 -StagePaddingPx 6
+        ([bool]$res175.FeasibleZeroOverlap) | Should Be $false
+        $res100 = Resolve-ZeroOverlapLayoutRects -WorkArea $wa175 -Mode 'Triple1Plus2' -TopBarHeight 46 -MinSizes $min100 -PaneGapPx 8 -StagePaddingPx 6
+        ([bool]$res100.FeasibleZeroOverlap) | Should Be $true
+        (Test-LayoutZeroOverlap -Rects $res100.Rects -WorkArea $wa175 -TopBarHeight 46).ZeroOverlap | Should Be $true
     }
 }
 
 Describe 'Exit flow & WorkBuddy launch spec' {
-    It 'exits unconditionally even when the close-apps step throws, and honors HideToTray on click' {
+    It 'honors cancellation, tray and keep-apps exits, and exits after a confirmed graceful close throws' {
         $exitBody = @'
 param([string]$RootDir)
 Set-StrictMode -Version Latest
@@ -2430,15 +2465,51 @@ try {
     # 2) ExitAndRestore + 关应用步骤抛异常：仍必须退出（finally 兜底）
     $ctx.State.Config.CloseAction = 'ExitAndRestore'
     $ctx.State.Config.ExitCloseApps = $true
-    function Stop-WorkbenchApps { throw 'simulated close-app failure' }
+    $global:stopCalls = 0
+    $global:forcedExit = $false
+    function Stop-WorkbenchApps {
+        param([switch]$Force)
+        $global:stopCalls++
+        $global:forcedExit = [bool]$Force
+        throw 'simulated close-app failure'
+    }
+    $ctx.State.TaskWatcherState = New-TaskWatcherState -ToolIds @('dsh')
+    $ctx.State.TaskWatcherState.Slots[0].Phase = 'Busy'
+    $global:promptText = ''
+    $ctx.State.ConfirmExitApps = { param($message) $global:promptText = $message; 'Cancel' }
+    $btn.RaiseEvent((New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.Button]::ClickEvent)))
+    if ($global:promptText -notmatch 'dsh' -or $global:promptText -notmatch '忙碌') { throw 'missing busy app warning' }
+    if ($ctx.State.IsExiting -or $ctx.State.IsExitingNow -or $global:stopCalls) { throw 'cancel did not preserve session' }
+    $ctx.State.TaskWatcherState = $null
+    $ctx.State.ConfirmExitApps = { throw 'dialog unavailable' }
+    & $ctx.State.ExitWorkbench
+    if ($ctx.State.IsExiting -or $ctx.State.IsExitingNow -or $global:stopCalls) { throw 'prompt error must cancel' }
+    $ctx.State.ConfirmExitApps = { param($message) $global:promptText = $message; 'Yes' }
     if ($null -eq $ctx.State.ExitWorkbench) { throw 'ExitWorkbench handler missing' }
     & $ctx.State.ExitWorkbench
     Pump 400
+    if ($global:promptText -notmatch '无法确认' -or $global:forcedExit -or $global:stopCalls -ne 1) { throw 'only graceful exit allowed' }
     if (-not [bool]$ctx.State.IsExiting) { throw 'IsExiting was not set by ExitWorkbench' }
     $logPath = Join-Path (Split-Path -Parent $cfgPath) 'workbench.log'
     $logTxt = if (Test-Path -LiteralPath $logPath) { [System.IO.File]::ReadAllText($logPath, [System.Text.Encoding]::UTF8) } else { '' }
     if ($logTxt -notmatch '\[Exit\] closing top bar') { throw 'exit path did not log [Exit] closing top bar' }
     if ($logTxt -notmatch '\[ExitCloseApps\] 失败\(不阻塞退出\)') { throw 'close-app failure was not logged as non-blocking' }
+
+    foreach ($path in @('No','Tray')) {
+        $ctx = Build-MasterTopBarContext -ConfigPath $cfgPath -SkipInitialAlign -SkipProxyCheck
+        $ctx.State.Config.ExitCloseApps = $true
+        $global:asked = 0
+        $ctx.State.ConfirmExitApps = { $global:asked++; 'No' }
+        if ($path -eq 'Tray') {
+            $trayExit = $ctx.State.NotifyIcon.ContextMenuStrip.Items | Where-Object { $_.Text -match '保留 AI 软件' } | Select-Object -First 1
+            $trayExit.PerformClick()
+            if ($global:asked) { throw 'tray keep-apps action must not prompt to close apps' }
+        } else {
+            & $ctx.State.ExitWorkbench
+            if ($global:asked -ne 1) { throw 'missing prompt' }
+        }
+        if (-not $ctx.State.IsExiting -or $global:stopCalls -ne 1) { throw "unsafe keep-apps path: $path" }
+    }
 } finally {
     if ($null -ne $ctx -and $null -ne $ctx.Window) {
         try { $ctx.State.IsExiting = $true; $ctx.Window.Close() } catch { }
@@ -5060,6 +5131,25 @@ Describe 'Gemini isolation & slot paste flow (独立进程隔离 / 聚焦粘贴)
         ([string]$geminiOff.Arguments) | Should Be $baseArgs
     }
 
+    It 'does not append --user-data-dir when gemini slot is reconfigured as a Desktop app' {
+        . (Join-Path $srcDir 'ConfigManager.ps1')
+        . (Join-Path $srcDir 'LayoutEngine.ps1')
+        . (Join-Path $srcDir 'WindowMatcher.ps1')
+
+        $cfg = New-DefaultWorkbenchConfig
+        $cfg.GeminiIsolatedProfile = $true
+        $cfg.Tools.gemini.AppType = 'Desktop'
+        $cfg.Tools.gemini.ProcessName = 'ChatGPT'
+        $cfg.Tools.gemini.ExePath = 'C:\Apps\ChatGPT\ChatGPT.exe'
+        $cfg.Tools.gemini.Arguments = ''
+        $cfg.Tools.gemini.Url = ''
+        $cfg.Tools.gemini.IsolatedProfileDir = ''
+
+        $resolved = Resolve-ToolLaunchArguments -Config $cfg -ToolId 'gemini' -BaseArguments ''
+        ([string]$resolved) | Should Be ''
+        ([string]$resolved) | Should Not Match '--user-data-dir'
+    }
+
     It 'scopes CPU sampling to the bound window process tree and ignores unrelated same-name browsers' {
         . (Join-Path $srcDir 'TaskWatcher.ps1')
 
@@ -5325,6 +5415,16 @@ Describe 'TaskWatcher false-positive gates (无窗口 / 无锚点 / 进程消失
 
         ([double]$state.Slots[1].CpuPercent) | Should Be 0
         ([string]$state.Slots[1].Phase) | Should Be 'Idle'
+    }
+
+    It 'treats reconfigured gemini slot with IsWebAppFlags=$false as dedicated Desktop instead of shared browser or isolated WebApp' {
+        . (Join-Path $srcDir 'TaskWatcher.ps1')
+
+        $scopes = @(Resolve-TaskWatcherSlotScopes -ToolIds @('gemini') -SlotHwnds @([IntPtr]22) -SlotOffline @($false) `
+                -GeminiIsolated $false -IsWebAppFlags @($false) `
+                -WindowAliveResolver { param($h) $true } -WindowPidResolver { param($h) 0 })
+        ([string]$scopes[0].Mode) | Should Be 'name'
+        ([string]$scopes[0].Reason) | Should Be 'dedicated-pid-missing'
     }
 
     It 'resets a Busy slot to Idle when its window disappears and never reports completion' {
@@ -8336,11 +8436,12 @@ Describe 'v1.0.2 final (监控重置签名对齐 / 文档条数一致)' {
     It 'reports the real regression count in README and CHANGELOG' {
         $rootDir = Split-Path -Parent $srcDir
         $readme = [System.IO.File]::ReadAllText((Join-Path $rootDir 'README.md'), [System.Text.Encoding]::UTF8)
-        $readme.Contains('169 条') | Should Be $true
+        $readme.Contains('212 条') | Should Be $true
+        $readme.Contains('171 条') | Should Be $false
         $readme.Contains('154 条') | Should Be $false
         $readme.Contains('144 条') | Should Be $false
         $log = [System.IO.File]::ReadAllText((Join-Path $rootDir 'CHANGELOG.md'), [System.Text.Encoding]::UTF8)
-        $log.Contains('169/169') | Should Be $true
+        $log.Contains('212/212') | Should Be $true
         $log.Contains('154/154') | Should Be $false
     }
 }
@@ -8664,5 +8765,2344 @@ Describe 'Isolated WebApp Window Stickiness and Orphan Mitigation' {
         $cfgNoIso.Tools.gemini.IsolatedProfileDir = ''
         (@(Get-OrphanIsolatedWebAppWindows -ToolId 'gemini' -ToolConfig $cfgNoIso.Tools.gemini -Windows $wins -PrimaryHwnd ([IntPtr]2001))).Count | Should Be 0
         (@(Get-OrphanIsolatedWebAppWindows -ToolId 'dsh' -ToolConfig $cfg.Tools.dsh -Windows $wins -PrimaryHwnd ([IntPtr]2001))).Count | Should Be 0
+    }
+}
+
+Describe 'Minimized ToolWindow Off-Screen Parking' {
+    It 'parks minimized WS_EX_TOOLWINDOW windows offscreen at (-32000,-32000) and restores back on-screen' {
+        . (Join-Path $srcDir 'ConfigManager.ps1')
+        . (Join-Path $srcDir 'LayoutEngine.ps1')
+        . (Join-Path $srcDir 'WindowController.ps1')
+        Initialize-Win32Native
+
+        $rs = [System.Management.Automation.Runspaces.RunspaceFactory]::CreateRunspace()
+        $rs.ApartmentState = [System.Threading.ApartmentState]::STA
+        $rs.ThreadOptions = [System.Management.Automation.Runspaces.PSThreadOptions]::ReuseThread
+        $rs.Open()
+        $ps = [powershell]::Create()
+        $ps.Runspace = $rs
+        $shared = [hashtable]::Synchronized(@{
+            Hwnd = [IntPtr]::Zero
+            Form = $null
+            Ready = (New-Object System.Threading.ManualResetEventSlim($false))
+        })
+        [void]$ps.AddScript({
+            param($S)
+            Add-Type -AssemblyName System.Windows.Forms
+            Add-Type -AssemblyName System.Drawing
+            $f = New-Object System.Windows.Forms.Form
+            $f.Text = 'OffscreenParkProbe'
+            $f.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual
+            $f.Bounds = New-Object System.Drawing.Rectangle(180, 180, 460, 340)
+            $f.Add_Shown({
+                $S.Hwnd = $f.Handle
+                $S.Form = $f
+                $S.Ready.Set()
+            }.GetNewClosure())
+            [System.Windows.Forms.Application]::Run($f)
+        }).AddArgument($shared)
+        $async = $ps.BeginInvoke()
+        try {
+            if (-not $shared.Ready.Wait(5000)) { throw 'Probe form failed to show in STA runspace' }
+            $h = [IntPtr]$shared.Hwnd
+
+            # 1) 先加 WS_EX_TOOLWINDOW 再 ForceMinimize：必须停靠到 (-32000,-32000) 且保持 IsIconic + IsVisible
+            [Workbench.Native.Win32Api]::ApplySingleAltTabWindowFlags($h, $false)
+            ([Workbench.Native.Win32Api]::ForceMinimize($h)) | Should Be $true
+            Start-Sleep -Milliseconds 60
+            ([Workbench.Native.Win32Api]::IsIconic($h)) | Should Be $true
+            ([Workbench.Native.Win32Api]::IsWindowVisibleAndUncloaked($h)) | Should Be $true
+            $rMin = [Workbench.Native.Win32Api]::GetWindowDwmRect($h)
+            ($rMin.Left -le -30000 -and $rMin.Top -le -30000) | Should Be $true
+
+            # 2) RestoreWindows 必须完整还原回屏幕上原位置
+            [Workbench.Native.Win32Api]::RestoreWindows([IntPtr[]]@($h))
+            $restoredOk = $false
+            for ($k = 0; $k -lt 20; $k++) {
+                Start-Sleep -Milliseconds 40
+                if (-not [Workbench.Native.Win32Api]::IsIconic($h)) { $restoredOk = $true; break }
+            }
+            $restoredOk | Should Be $true
+            $rRest = [Workbench.Native.Win32Api]::GetWindowDwmRect($h)
+            ($rRest.Left -ge 0 -and $rRest.Top -ge 0) | Should Be $true
+
+            # 3) 先最小化再补加 WS_EX_TOOLWINDOW（模拟 ApplySingleAltTabStyles 在隐身窗上运行）
+            [Workbench.Native.Win32Api]::RestoreNormalAppWindowFlags($h)
+            ([Workbench.Native.Win32Api]::ForceMinimize($h)) | Should Be $true
+            [Workbench.Native.Win32Api]::ApplySingleAltTabWindowFlags($h, $false)
+            Start-Sleep -Milliseconds 60
+            $rRev = [Workbench.Native.Win32Api]::GetWindowDwmRect($h)
+            ($rRev.Left -le -30000 -and $rRev.Top -le -30000) | Should Be $true
+
+            # 4) MinimizeWindows 批量路径也同样停靠到 (-32000,-32000)
+            [Workbench.Native.Win32Api]::RestoreWindows([IntPtr[]]@($h))
+            for ($k = 0; $k -lt 20; $k++) {
+                Start-Sleep -Milliseconds 40
+                if (-not [Workbench.Native.Win32Api]::IsIconic($h)) { break }
+            }
+            [Workbench.Native.Win32Api]::MinimizeWindows([IntPtr[]]@($h))
+            Start-Sleep -Milliseconds 80
+            $rBatch = [Workbench.Native.Win32Api]::GetWindowDwmRect($h)
+            ($rBatch.Left -le -30000 -and $rBatch.Top -le -30000) | Should Be $true
+        } finally {
+            if ($null -ne $shared.Form) {
+                try { [void]$shared.Form.BeginInvoke([Action]{ try { $shared.Form.Close() } catch { } }) } catch { }
+            }
+            $shared.Ready.Dispose()
+            try { [void]$ps.BeginStop($null, $null) } catch { }
+            [Workbench.Native.Win32Api]::DisposeOnThreadPool($ps)
+            try { $rs.Close(); $rs.Dispose() } catch { }
+        }
+    }
+
+    It 'prevents ZOrderFix and post-settle timer from restoring slots while GroupMinimized is true' {
+        $ui = [System.IO.File]::ReadAllText((Join-Path $srcDir 'MasterTopBarUI.ps1'), [System.Text.Encoding]::UTF8)
+        $ui.Contains('if ([bool]$state.GroupMinimized -or [bool]$state.IsExiting) { return }') | Should Be $true
+        $ui.Contains('if ($null -eq $s2 -or [bool]$s2.IsExiting -or [bool]$s2.GroupMinimized) { return }') | Should Be $true
+        $tIdx = $ui.IndexOf('$toggleMinRestore = {')
+        ($tIdx -gt 0) | Should Be $true
+        $blk = $ui.Substring($tIdx, 1200)
+        $gmIdx = $blk.IndexOf('$state.GroupMinimized = $true')
+        $minIdx = $blk.IndexOf('[Workbench.Native.Win32Api]::MinimizeWindows($hwndArr)')
+        ($gmIdx -gt 0 -and $minIdx -gt $gmIdx) | Should Be $true
+    }
+
+    It 'avoids standby restore-thrash on mode cycle and invalidates restored Electron frames asynchronously' {
+        . (Join-Path $srcDir 'ConfigManager.ps1')
+        . (Join-Path $srcDir 'LayoutEngine.ps1')
+        . (Join-Path $srcDir 'WindowController.ps1')
+
+        # 1) Triple1Plus2 -> Split1x2：gemini 转为可见需要复原，dsh 在新模式下仍为替补必须留在 StayHidden，未映射句柄安全复原
+        $prevOrd = @('antigravity', 'workbuddy', 'chatgpt', 'gemini', 'dsh')
+        $prevH = [IntPtr[]]@([IntPtr]101, [IntPtr]404, [IntPtr]505, [IntPtr]202, [IntPtr]303)
+        $nextOrd = @('antigravity', 'gemini', 'dsh', 'chatgpt', 'workbuddy')
+        $split1 = Split-ModeHiddenHwndsForNextMode `
+            -ModeHiddenHwnds ([IntPtr[]]@([IntPtr]202, [IntPtr]303, [IntPtr]909)) `
+            -PrevSlotOrder $prevOrd `
+            -PrevSlotHwnds $prevH `
+            -NextSlotOrder $nextOrd `
+            -NextModeCapacity 2
+        (@($split1.ToRestore) -contains [IntPtr]202) | Should Be $true
+        (@($split1.ToRestore) -contains [IntPtr]909) | Should Be $true
+        (@($split1.ToRestore) -contains [IntPtr]303) | Should Be $false
+        (@($split1.StayHidden) -contains [IntPtr]303) | Should Be $true
+
+        # 2) Split1x2 -> Grid2x2 (cap=4)：dsh 变为可见进入 ToRestore，workbuddy 仍为替补保持隐藏（通过 KnownToolHwnds 解析）
+        $split2 = Split-ModeHiddenHwndsForNextMode `
+            -ModeHiddenHwnds ([IntPtr[]]@([IntPtr]303, [IntPtr]404)) `
+            -PrevSlotOrder $nextOrd `
+            -PrevSlotHwnds ([IntPtr[]]@([IntPtr]101, [IntPtr]202, [IntPtr]0, [IntPtr]0, [IntPtr]0)) `
+            -NextSlotOrder $nextOrd `
+            -NextModeCapacity 4 `
+            -KnownToolHwnds @{ dsh = [IntPtr]303; workbuddy = [IntPtr]404 }
+        (@($split2.ToRestore) -contains [IntPtr]303) | Should Be $true
+        (@($split2.StayHidden) -contains [IntPtr]404) | Should Be $true
+
+        # 3) Win32Native.cs：MoveWindowExact / RestoreWindows / RestoreWindowsNoActivate 使用异步重绘，绝不使用同步 RDW_UPDATENOW
+        $cs = [System.IO.File]::ReadAllText((Join-Path $srcDir 'Win32Native.cs'), [System.Text.Encoding]::UTF8)
+        $mIdx = $cs.IndexOf('public static MoveResultDto MoveWindowExact(IntPtr hwnd, int targetLeft, int targetTop, int targetRight, int targetBottom, int clampWorkTop')
+        $rIdx = $cs.IndexOf('public static void RestoreWindows(IntPtr[] hwnds)')
+        $rnIdx = $cs.IndexOf('public static void RestoreWindowsNoActivate(IntPtr[] hwnds)')
+        $endIdx = $cs.IndexOf('public static bool StopWindowFlash(IntPtr hwnd)')
+        ($mIdx -gt 0 -and $rIdx -gt $mIdx -and $rnIdx -gt $rIdx -and $endIdx -gt $rnIdx) | Should Be $true
+
+        $moveBody = $cs.Substring($mIdx, $cs.IndexOf('public static RectDto NudgeBottomEdgeTo', $mIdx) - $mIdx)
+        $restBody = $cs.Substring($rIdx, $rnIdx - $rIdx)
+        $restNoActBody = $cs.Substring($rnIdx, $endIdx - $rnIdx)
+
+        $moveBody.Contains('wasIconicOrZoomed') | Should Be $true
+        $moveBody.Contains('RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_FRAME') | Should Be $true
+        $moveBody.Contains('RDW_UPDATENOW') | Should Be $false
+        $restBody.Contains('RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_FRAME') | Should Be $true
+        $restBody.Contains('RDW_UPDATENOW') | Should Be $false
+        $restNoActBody.Contains('RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_FRAME') | Should Be $true
+        $restNoActBody.Contains('RDW_UPDATENOW') | Should Be $false
+    }
+}
+
+Describe 'Antigravity Transcript Signal TaskWatcher' {
+    It 'ignores historical completed transcripts and Antigravity UI CPU spikes with zero false positives' {
+        . (Join-Path $srcDir 'ConfigManager.ps1')
+        . (Join-Path $srcDir 'LayoutEngine.ps1')
+        . (Join-Path $srcDir 'TaskWatcher.ps1')
+
+        $tmpBrain = Join-Path $env:TEMP ('aw_ag_brain_' + [Guid]::NewGuid().ToString('N'))
+        try {
+            $convDir = Join-Path $tmpBrain 'conv-hist\.system_generated\logs'
+            New-Item -ItemType Directory -Path $convDir -Force | Out-Null
+            $tBase = [DateTime]::UtcNow.AddMinutes(-10)
+            $tPath = Join-Path $convDir 'transcript.jsonl'
+            $histLines = @(
+                (@{ step_index = 0; source = 'USER_EXPLICIT'; type = 'USER_INPUT'; status = 'DONE'; created_at = $tBase.ToString('yyyy-MM-ddTHH:mm:ssZ') } | ConvertTo-Json -Compress),
+                (@{ step_index = 1; source = 'MODEL'; type = 'PLANNER_RESPONSE'; status = 'DONE'; created_at = $tBase.AddSeconds(90).ToString('yyyy-MM-ddTHH:mm:ssZ'); tool_calls = @() } | ConvertTo-Json -Compress)
+            )
+            [System.IO.File]::WriteAllLines($tPath, $histLines, (New-Object System.Text.UTF8Encoding($false)))
+
+            $cfg = New-DefaultWorkbenchConfig
+            $cfg.Tools.antigravity.WatchTasks = $true
+            $cfg.Tools.gemini.WatchTasks = $false
+            $cfg.Tools.dsh.WatchTasks = $false
+            $cfg.Tools.workbuddy.WatchTasks = $false
+
+            $st = New-TaskWatcherState -ToolIds @('antigravity', 'gemini', 'dsh', 'workbuddy')
+            $t0 = [DateTime]::UtcNow
+            $allEvents = @()
+            $mkTable = { param([double]$ms) @([PSCustomObject]@{ Pid = 900; ParentPid = 1; Name = 'Antigravity'; CpuMs = $ms }) }
+
+            # 基线 + 持续 25 秒 60%+ CPU 尖峰 + 随后 CPU 掉回 0：均绝不可误报
+            $allEvents += @(Invoke-TaskWatcherPatrol -State $st -Config $cfg -SlotHwnds @(101, 0, 0, 0) -SlotOffline @($false, $true, $true, $true) -ProcessTable (& $mkTable 1000) -WindowAliveResolver { param($h) $true } -WindowPidResolver { param($h) 900 } -BusyMinSeconds 15 -IdleConfirmSeconds 4 -NowUtc $t0 -UserIdleSeconds 60 -AntigravityBrainDir $tmpBrain)
+            for ($k = 1; $k -le 10; $k++) {
+                $allEvents += @(Invoke-TaskWatcherPatrol -State $st -Config $cfg -SlotHwnds @(101, 0, 0, 0) -SlotOffline @($false, $true, $true, $true) -ProcessTable (& $mkTable (1000 + $k * 4000)) -WindowAliveResolver { param($h) $true } -WindowPidResolver { param($h) 900 } -BusyMinSeconds 15 -IdleConfirmSeconds 4 -NowUtc $t0.AddSeconds($k * 2.5) -UserIdleSeconds 60 -AntigravityBrainDir $tmpBrain)
+            }
+            for ($k = 11; $k -le 14; $k++) {
+                $allEvents += @(Invoke-TaskWatcherPatrol -State $st -Config $cfg -SlotHwnds @(101, 0, 0, 0) -SlotOffline @($false, $true, $true, $true) -ProcessTable (& $mkTable 41000) -WindowAliveResolver { param($h) $true } -WindowPidResolver { param($h) 900 } -BusyMinSeconds 15 -IdleConfirmSeconds 4 -NowUtc $t0.AddSeconds($k * 2.5) -UserIdleSeconds 60 -AntigravityBrainDir $tmpBrain)
+            }
+
+            (@($allEvents).Count) | Should Be 0
+            ([string]$st.Slots[0].Phase) | Should Be 'Idle'
+            ([bool]$st.Slots[0].HasUnreadDone) | Should Be $false
+            ([double]$st.Slots[0].CpuPercent) | Should Be 0
+        } finally {
+            if (Test-Path -LiteralPath $tmpBrain) { Remove-Item -LiteralPath $tmpBrain -Recurse -Force -ErrorAction SilentlyContinue }
+        }
+    }
+
+    It 'emits accurate turn completion from transcript even at 0% CPU while ignoring subagents and short turns' {
+        . (Join-Path $srcDir 'ConfigManager.ps1')
+        . (Join-Path $srcDir 'LayoutEngine.ps1')
+        . (Join-Path $srcDir 'TaskWatcher.ps1')
+
+        $tmpBrain = Join-Path $env:TEMP ('aw_ag_brain_' + [Guid]::NewGuid().ToString('N'))
+        try {
+            $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+            $userLogDir = Join-Path $tmpBrain 'conv-user\.system_generated\logs'
+            $subLogDir = Join-Path $tmpBrain 'conv-sub\.system_generated\logs'
+            New-Item -ItemType Directory -Path $userLogDir -Force | Out-Null
+            New-Item -ItemType Directory -Path $subLogDir -Force | Out-Null
+
+            $userFile = Join-Path $userLogDir 'transcript.jsonl'
+            $subFile = Join-Path $subLogDir 'transcript.jsonl'
+            $t0 = [DateTime]::UtcNow
+
+            [System.IO.File]::WriteAllLines($userFile, @(
+                (@{ step_index = 0; source = 'USER_EXPLICIT'; type = 'USER_INPUT'; status = 'DONE'; created_at = $t0.AddSeconds(-120).ToString('yyyy-MM-ddTHH:mm:ssZ') } | ConvertTo-Json -Compress),
+                (@{ step_index = 1; source = 'MODEL'; type = 'PLANNER_RESPONSE'; status = 'DONE'; created_at = $t0.AddSeconds(-115).ToString('yyyy-MM-ddTHH:mm:ssZ'); tool_calls = @() } | ConvertTo-Json -Compress)
+            ), $utf8NoBom)
+
+            $cfg = New-DefaultWorkbenchConfig
+            $cfg.Tools.antigravity.WatchTasks = $true
+            $cfg.Tools.gemini.WatchTasks = $false
+            $cfg.Tools.dsh.WatchTasks = $false
+            $cfg.Tools.workbuddy.WatchTasks = $false
+
+            $st = New-TaskWatcherState -ToolIds @('antigravity', 'gemini', 'dsh', 'workbuddy')
+            $idleProc = @([PSCustomObject]@{ Pid = 900; ParentPid = 1; Name = 'Antigravity'; CpuMs = 1000 })
+            $patrol = {
+                param([datetime]$now)
+                @(Invoke-TaskWatcherPatrol -State $st -Config $cfg -SlotHwnds @(101, 0, 0, 0) -SlotOffline @($false, $true, $true, $true) -ProcessTable $idleProc -WindowAliveResolver { param($h) $true } -WindowPidResolver { param($h) 900 } -BusyMinSeconds 60 -IdleConfirmSeconds 4 -NowUtc $now -UserIdleSeconds 60 -AntigravityBrainDir $tmpBrain)
+            }
+
+            # 基线拍
+            (@(& $patrol $t0).Count) | Should Be 0
+
+            # 1) Subagent 会话跑了 90 秒并结束 -> 必须彻底忽略
+            [System.IO.File]::WriteAllLines($subFile, @(
+                (@{ step_index = 0; source = 'SYSTEM'; type = 'SYSTEM_MESSAGE'; status = 'DONE'; created_at = $t0.ToString('yyyy-MM-ddTHH:mm:ssZ') } | ConvertTo-Json -Compress),
+                (@{ step_index = 1; source = 'MODEL'; type = 'PLANNER_RESPONSE'; status = 'DONE'; created_at = $t0.AddSeconds(90).ToString('yyyy-MM-ddTHH:mm:ssZ'); tool_calls = @() } | ConvertTo-Json -Compress)
+            ), $utf8NoBom)
+            (@(& $patrol $t0.AddSeconds(92)).Count) | Should Be 0
+
+            # 2) 短问答（10s < BusyMinSeconds=60）-> 不触发完成事件
+            [System.IO.File]::AppendAllLines($userFile, [string[]]@(
+                (@{ step_index = 2; source = 'USER_EXPLICIT'; type = 'USER_INPUT'; status = 'DONE'; created_at = $t0.AddSeconds(95).ToString('yyyy-MM-ddTHH:mm:ssZ') } | ConvertTo-Json -Compress),
+                (@{ step_index = 3; source = 'MODEL'; type = 'PLANNER_RESPONSE'; status = 'DONE'; created_at = $t0.AddSeconds(105).ToString('yyyy-MM-ddTHH:mm:ssZ'); tool_calls = @() } | ConvertTo-Json -Compress)
+            ), $utf8NoBom)
+            (@(& $patrol $t0.AddSeconds(106)).Count) | Should Be 0
+            ([string]$st.Slots[0].Phase) | Should Be 'Idle'
+
+            # 3) 真实长任务：USER_INPUT -> 中间带 tool_calls 的 PLANNER_RESPONSE（保持 Busy）-> 85 秒后空 tool_calls 终态
+            [System.IO.File]::AppendAllLines($userFile, [string[]]@(
+                (@{ step_index = 4; source = 'USER_EXPLICIT'; type = 'USER_INPUT'; status = 'DONE'; created_at = $t0.AddSeconds(110).ToString('yyyy-MM-ddTHH:mm:ssZ') } | ConvertTo-Json -Compress),
+                (@{ step_index = 5; source = 'MODEL'; type = 'PLANNER_RESPONSE'; status = 'DONE'; created_at = $t0.AddSeconds(145).ToString('yyyy-MM-ddTHH:mm:ssZ'); tool_calls = @(@{ name = 'run_command' }) } | ConvertTo-Json -Compress),
+                (@{ step_index = 6; source = 'MODEL'; type = 'GENERIC'; status = 'DONE'; created_at = $t0.AddSeconds(150).ToString('yyyy-MM-ddTHH:mm:ssZ') } | ConvertTo-Json -Compress)
+            ), $utf8NoBom)
+            (@(& $patrol $t0.AddSeconds(155)).Count) | Should Be 0
+            ([string]$st.Slots[0].Phase) | Should Be 'Busy'
+
+            [System.IO.File]::AppendAllLines($userFile, [string[]]@(
+                (@{ step_index = 7; source = 'MODEL'; type = 'PLANNER_RESPONSE'; status = 'DONE'; created_at = $t0.AddSeconds(195).ToString('yyyy-MM-ddTHH:mm:ssZ'); tool_calls = @() } | ConvertTo-Json -Compress)
+            ), $utf8NoBom)
+            $ev = @(& $patrol $t0.AddSeconds(196))
+            $ev.Count | Should Be 1
+            ([int]$ev[0].SlotIndex) | Should Be 0
+            ([string]$ev[0].ToolId) | Should Be 'antigravity'
+            ([int]$ev[0].DurationSec) | Should Be 85
+            ([string]$st.Slots[0].Phase) | Should Be 'Done'
+            ([bool]$st.Slots[0].HasUnreadDone) | Should Be $true
+        } finally {
+            if (Test-Path -LiteralPath $tmpBrain) { Remove-Item -LiteralPath $tmpBrain -Recurse -Force -ErrorAction SilentlyContinue }
+        }
+    }
+
+    It 'handles background-task SYSTEM_MESSAGE resume, SmartAfk focus suppression, and WatchTasks=false gating' {
+        . (Join-Path $srcDir 'ConfigManager.ps1')
+        . (Join-Path $srcDir 'LayoutEngine.ps1')
+        . (Join-Path $srcDir 'TaskWatcher.ps1')
+
+        $tmpBrain = Join-Path $env:TEMP ('aw_ag_brain_' + [Guid]::NewGuid().ToString('N'))
+        try {
+            $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+            $userLogDir = Join-Path $tmpBrain 'conv-bg\.system_generated\logs'
+            New-Item -ItemType Directory -Path $userLogDir -Force | Out-Null
+            $userFile = Join-Path $userLogDir 'transcript.jsonl'
+            $t0 = [DateTime]::UtcNow
+
+            [System.IO.File]::WriteAllLines($userFile, @(
+                (@{ step_index = 0; source = 'USER_EXPLICIT'; type = 'USER_INPUT'; status = 'DONE'; created_at = $t0.AddSeconds(-300).ToString('yyyy-MM-ddTHH:mm:ssZ') } | ConvertTo-Json -Compress)
+            ), $utf8NoBom)
+
+            $cfg = New-DefaultWorkbenchConfig
+            $cfg.Tools.antigravity.WatchTasks = $true
+            $cfg.Tools.gemini.WatchTasks = $false
+            $cfg.Tools.dsh.WatchTasks = $false
+            $cfg.Tools.workbuddy.WatchTasks = $false
+
+            $st = New-TaskWatcherState -ToolIds @('antigravity', 'gemini', 'dsh', 'workbuddy')
+            $idleProc = @([PSCustomObject]@{ Pid = 900; ParentPid = 1; Name = 'Antigravity'; CpuMs = 1000 })
+
+            [void](Invoke-TaskWatcherPatrol -State $st -Config $cfg -SlotHwnds @(101, 0, 0, 0) -SlotOffline @($false, $true, $true, $true) -ProcessTable $idleProc -WindowAliveResolver { param($h) $true } -WindowPidResolver { param($h) 900 } -BusyMinSeconds 60 -IdleConfirmSeconds 4 -NowUtc $t0 -UserIdleSeconds 60 -AntigravityBrainDir $tmpBrain)
+
+            # 1) 后台任务等待 + SYSTEM_MESSAGE 唤醒：累计总耗时 95s（前台且 AFK 应发出完成事件）
+            [System.IO.File]::AppendAllLines($userFile, [string[]]@(
+                (@{ step_index = 1; source = 'USER_EXPLICIT'; type = 'USER_INPUT'; status = 'DONE'; created_at = $t0.AddSeconds(10).ToString('yyyy-MM-ddTHH:mm:ssZ') } | ConvertTo-Json -Compress),
+                (@{ step_index = 2; source = 'MODEL'; type = 'PLANNER_RESPONSE'; status = 'DONE'; created_at = $t0.AddSeconds(18).ToString('yyyy-MM-ddTHH:mm:ssZ'); tool_calls = @() } | ConvertTo-Json -Compress),
+                (@{ step_index = 3; source = 'SYSTEM'; type = 'SYSTEM_MESSAGE'; status = 'DONE'; created_at = $t0.AddSeconds(90).ToString('yyyy-MM-ddTHH:mm:ssZ') } | ConvertTo-Json -Compress),
+                (@{ step_index = 4; source = 'MODEL'; type = 'PLANNER_RESPONSE'; status = 'DONE'; created_at = $t0.AddSeconds(105).ToString('yyyy-MM-ddTHH:mm:ssZ'); tool_calls = @() } | ConvertTo-Json -Compress)
+            ), $utf8NoBom)
+            $evAfk = @(Invoke-TaskWatcherPatrol -State $st -Config $cfg -SlotHwnds @(101, 0, 0, 0) -SlotOffline @($false, $true, $true, $true) -ProcessTable $idleProc -WindowAliveResolver { param($h) $true } -WindowPidResolver { param($h) 900 } -FocusedSlot @($true, $false, $false, $false) -BusyMinSeconds 60 -IdleConfirmSeconds 4 -NowUtc $t0.AddSeconds(106) -UserIdleSeconds 25 -FocusPolicy 'SmartAfk' -AntigravityBrainDir $tmpBrain)
+            $evAfk.Count | Should Be 1
+            ([int]$evAfk[0].DurationSec) | Should Be 95
+
+            # 2) 前台且人在操作（UserIdleSeconds=3 < 15）-> SmartAfk 静默拦截
+            [System.IO.File]::AppendAllLines($userFile, [string[]]@(
+                (@{ step_index = 5; source = 'USER_EXPLICIT'; type = 'USER_INPUT'; status = 'DONE'; created_at = $t0.AddSeconds(120).ToString('yyyy-MM-ddTHH:mm:ssZ') } | ConvertTo-Json -Compress),
+                (@{ step_index = 6; source = 'MODEL'; type = 'PLANNER_RESPONSE'; status = 'DONE'; created_at = $t0.AddSeconds(200).ToString('yyyy-MM-ddTHH:mm:ssZ'); tool_calls = @() } | ConvertTo-Json -Compress)
+            ), $utf8NoBom)
+            $evActiveUser = @(Invoke-TaskWatcherPatrol -State $st -Config $cfg -SlotHwnds @(101, 0, 0, 0) -SlotOffline @($false, $true, $true, $true) -ProcessTable $idleProc -WindowAliveResolver { param($h) $true } -WindowPidResolver { param($h) 900 } -FocusedSlot @($true, $false, $false, $false) -BusyMinSeconds 60 -IdleConfirmSeconds 4 -NowUtc $t0.AddSeconds(201) -UserIdleSeconds 3 -FocusPolicy 'SmartAfk' -AntigravityBrainDir $tmpBrain)
+            $evActiveUser.Count | Should Be 0
+            ([int]$st.Slots[0].SuppressedCount) | Should Be 1
+            ([string]$st.Slots[0].Phase) | Should Be 'Idle'
+
+            # 3) 关闭 WatchTasks -> 即使新增完成事件也零采样、零事件
+            $cfg.Tools.antigravity.WatchTasks = $false
+            [System.IO.File]::AppendAllLines($userFile, [string[]]@(
+                (@{ step_index = 7; source = 'USER_EXPLICIT'; type = 'USER_INPUT'; status = 'DONE'; created_at = $t0.AddSeconds(210).ToString('yyyy-MM-ddTHH:mm:ssZ') } | ConvertTo-Json -Compress),
+                (@{ step_index = 8; source = 'MODEL'; type = 'PLANNER_RESPONSE'; status = 'DONE'; created_at = $t0.AddSeconds(290).ToString('yyyy-MM-ddTHH:mm:ssZ'); tool_calls = @() } | ConvertTo-Json -Compress)
+            ), $utf8NoBom)
+            $evOff = @(Invoke-TaskWatcherPatrol -State $st -Config $cfg -SlotHwnds @(101, 0, 0, 0) -SlotOffline @($false, $true, $true, $true) -ProcessTable $idleProc -WindowAliveResolver { param($h) $true } -WindowPidResolver { param($h) 900 } -FocusedSlot @($false, $false, $false, $false) -BusyMinSeconds 60 -IdleConfirmSeconds 4 -NowUtc $t0.AddSeconds(291) -UserIdleSeconds 60 -AntigravityBrainDir $tmpBrain)
+            $evOff.Count | Should Be 0
+            ([string]$st.Slots[0].Phase) | Should Be 'Idle'
+        } finally {
+            if (Test-Path -LiteralPath $tmpBrain) { Remove-Item -LiteralPath $tmpBrain -Recurse -Force -ErrorAction SilentlyContinue }
+        }
+    }
+
+    It 'suppresses mid-turn async handoff replies during background tasks, still-running pings, invoke_subagent, and send_message until true final completion' {
+        . (Join-Path $srcDir 'ConfigManager.ps1')
+        . (Join-Path $srcDir 'LayoutEngine.ps1')
+        . (Join-Path $srcDir 'TaskWatcher.ps1')
+
+        $tmpBrain = Join-Path $env:TEMP ('aw_ag_async_' + [Guid]::NewGuid().ToString('N'))
+        try {
+            $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+            $convDir = Join-Path $tmpBrain 'conv-async\.system_generated\logs'
+            New-Item -ItemType Directory -Path $convDir -Force | Out-Null
+            $tFile = Join-Path $convDir 'transcript.jsonl'
+            $t0 = [DateTime]::UtcNow
+
+            [System.IO.File]::WriteAllLines($tFile, @(
+                (@{ step_index = 0; source = 'USER_EXPLICIT'; type = 'USER_INPUT'; status = 'DONE'; created_at = $t0.AddSeconds(-300).ToString('yyyy-MM-ddTHH:mm:ssZ'); content = 'init' } | ConvertTo-Json -Compress),
+                (@{ step_index = 1; source = 'MODEL'; type = 'PLANNER_RESPONSE'; status = 'DONE'; created_at = $t0.AddSeconds(-295).ToString('yyyy-MM-ddTHH:mm:ssZ'); content = 'ok'; tool_calls = @() } | ConvertTo-Json -Compress)
+            ), $utf8NoBom)
+
+            $cfg = New-DefaultWorkbenchConfig
+            $cfg.Tools.antigravity.WatchTasks = $true
+            $cfg.Tools.gemini.WatchTasks = $false
+            $cfg.Tools.dsh.WatchTasks = $false
+            $cfg.Tools.workbuddy.WatchTasks = $false
+
+            $st = New-TaskWatcherState -ToolIds @('antigravity', 'gemini', 'dsh', 'workbuddy')
+            $idleProc = @([PSCustomObject]@{ Pid = 900; ParentPid = 1; Name = 'Antigravity'; CpuMs = 1000 })
+            $patrol = {
+                param([datetime]$now)
+                @(Invoke-TaskWatcherPatrol -State $st -Config $cfg -SlotHwnds @(101, 0, 0, 0) -SlotOffline @($false, $true, $true, $true) -ProcessTable $idleProc -WindowAliveResolver { param($h) $true } -WindowPidResolver { param($h) 900 } -BusyMinSeconds 60 -IdleConfirmSeconds 4 -NowUtc $now -UserIdleSeconds 60 -AntigravityBrainDir $tmpBrain)
+            }
+
+            # 基线
+            (@(& $patrol $t0).Count) | Should Be 0
+
+            # 1) 用户发指令 -> 后台 run_command (task-3) -> 模型输出「正在等待」空工具回复：绝不可误报！
+            [System.IO.File]::AppendAllLines($tFile, [string[]]@(
+                (@{ step_index = 2; source = 'USER_EXPLICIT'; type = 'USER_INPUT'; status = 'DONE'; created_at = $t0.AddSeconds(10).ToString('yyyy-MM-ddTHH:mm:ssZ'); content = 'run full suite' } | ConvertTo-Json -Compress -Depth 5),
+                (@{ step_index = 3; source = 'MODEL'; type = 'PLANNER_RESPONSE'; status = 'DONE'; created_at = $t0.AddSeconds(80).ToString('yyyy-MM-ddTHH:mm:ssZ'); tool_calls = @(@{ name = 'run_command'; args = @{ CommandLine = '"pester"' } }) } | ConvertTo-Json -Compress -Depth 5),
+                (@{ step_index = 4; source = 'MODEL'; type = 'GENERIC'; status = 'RUNNING'; created_at = $t0.AddSeconds(85).ToString('yyyy-MM-ddTHH:mm:ssZ'); content = "Tool is running as a background task with task id: conv-async/task-4`nTask Description: pester" } | ConvertTo-Json -Compress -Depth 5),
+                (@{ step_index = 5; source = 'MODEL'; type = 'PLANNER_RESPONSE'; status = 'DONE'; created_at = $t0.AddSeconds(95).ToString('yyyy-MM-ddTHH:mm:ssZ'); content = 'Waiting for background command...'; tool_calls = @() } | ConvertTo-Json -Compress -Depth 5)
+            ), $utf8NoBom)
+            (@(& $patrol $t0.AddSeconds(96)).Count) | Should Be 0
+            ([string]$st.Slots[0].Phase) | Should Be 'Busy'
+
+            # 2) NotificationTimeoutSeconds 触发「Background command is still running after 180s」 -> 模型复核后再汇报等待：依然绝不可误报！
+            [System.IO.File]::AppendAllLines($tFile, [string[]]@(
+                (@{ step_index = 6; source = 'SYSTEM'; type = 'SYSTEM_MESSAGE'; status = 'DONE'; created_at = $t0.AddSeconds(265).ToString('yyyy-MM-ddTHH:mm:ssZ'); content = "[Message] timestamp=2026-12-16T05:31:24Z sender=conv-async/task-4 priority=MESSAGE_PRIORITY_HIGH content=Background command is still running after 180s: pester" } | ConvertTo-Json -Compress),
+                (@{ step_index = 7; source = 'MODEL'; type = 'PLANNER_RESPONSE'; status = 'DONE'; created_at = $t0.AddSeconds(270).ToString('yyyy-MM-ddTHH:mm:ssZ'); content = 'Still running smoothly, continuing to wait.'; tool_calls = @() } | ConvertTo-Json -Compress)
+            ), $utf8NoBom)
+            (@(& $patrol $t0.AddSeconds(271)).Count) | Should Be 0
+            ([string]$st.Slots[0].Phase) | Should Be 'Busy'
+
+            # 3) 后台命令真正结束 -> 模型调用 invoke_subagent -> 输出「子代理采集中」空工具回复：绝不可误报！
+            $subCreated = "Created the following subagent:`n{`n  `"conversationId`": `"sub-11111111-2222-3333-4444-555555555555`"`n}"
+            [System.IO.File]::AppendAllLines($tFile, [string[]]@(
+                (@{ step_index = 8; source = 'SYSTEM'; type = 'SYSTEM_MESSAGE'; status = 'DONE'; created_at = $t0.AddSeconds(300).ToString('yyyy-MM-ddTHH:mm:ssZ'); content = "[Message] sender=conv-async/task-4 priority=MESSAGE_PRIORITY_HIGH content=Task id `"conv-async/task-4`" finished with result: ok" } | ConvertTo-Json -Compress -Depth 5),
+                (@{ step_index = 9; source = 'MODEL'; type = 'PLANNER_RESPONSE'; status = 'DONE'; created_at = $t0.AddSeconds(305).ToString('yyyy-MM-ddTHH:mm:ssZ'); tool_calls = @(@{ name = 'invoke_subagent'; args = @{ TypeName = '"browser"' } }) } | ConvertTo-Json -Compress -Depth 5),
+                (@{ step_index = 10; source = 'MODEL'; type = 'GENERIC'; status = 'DONE'; created_at = $t0.AddSeconds(308).ToString('yyyy-MM-ddTHH:mm:ssZ'); content = $subCreated } | ConvertTo-Json -Compress -Depth 5),
+                (@{ step_index = 11; source = 'MODEL'; type = 'PLANNER_RESPONSE'; status = 'DONE'; created_at = $t0.AddSeconds(312).ToString('yyyy-MM-ddTHH:mm:ssZ'); content = 'Launched browser subagent to collect FPS.'; tool_calls = @() } | ConvertTo-Json -Compress -Depth 5)
+            ), $utf8NoBom)
+            (@(& $patrol $t0.AddSeconds(313)).Count) | Should Be 0
+            ([string]$st.Slots[0].Phase) | Should Be 'Busy'
+
+            # 4) 子代理回包 -> 模型调用 send_message 继续追问 -> 输出「继续采样」空工具回复：依然绝不可误报！
+            [System.IO.File]::AppendAllLines($tFile, [string[]]@(
+                (@{ step_index = 12; source = 'SYSTEM'; type = 'SYSTEM_MESSAGE'; status = 'DONE'; created_at = $t0.AddSeconds(380).ToString('yyyy-MM-ddTHH:mm:ssZ'); content = "[Message] sender=sub-11111111-2222-3333-4444-555555555555 priority=MESSAGE_PRIORITY_HIGH content=Phase 1 done" } | ConvertTo-Json -Compress -Depth 5),
+                (@{ step_index = 13; source = 'MODEL'; type = 'PLANNER_RESPONSE'; status = 'DONE'; created_at = $t0.AddSeconds(385).ToString('yyyy-MM-ddTHH:mm:ssZ'); tool_calls = @(@{ name = 'send_message'; args = @{ Recipient = '"sub-11111111-2222-3333-4444-555555555555"' } }) } | ConvertTo-Json -Compress -Depth 5),
+                (@{ step_index = 14; source = 'MODEL'; type = 'GENERIC'; status = 'DONE'; created_at = $t0.AddSeconds(386).ToString('yyyy-MM-ddTHH:mm:ssZ'); content = 'Message sent to "sub-11111111-2222-3333-4444-555555555555".' } | ConvertTo-Json -Compress -Depth 5),
+                (@{ step_index = 15; source = 'MODEL'; type = 'PLANNER_RESPONSE'; status = 'DONE'; created_at = $t0.AddSeconds(390).ToString('yyyy-MM-ddTHH:mm:ssZ'); content = 'Running Phase 2 sampling...'; tool_calls = @() } | ConvertTo-Json -Compress -Depth 5)
+            ), $utf8NoBom)
+            (@(& $patrol $t0.AddSeconds(391)).Count) | Should Be 0
+            ([string]$st.Slots[0].Phase) | Should Be 'Busy'
+
+            # 5) 子代理最终回包 -> 模型输出最终总结（无待回包后台任务/子代理）：准确触发 1 次，累计真实总耗时 450s！
+            [System.IO.File]::AppendAllLines($tFile, [string[]]@(
+                (@{ step_index = 16; source = 'SYSTEM'; type = 'SYSTEM_MESSAGE'; status = 'DONE'; created_at = $t0.AddSeconds(440).ToString('yyyy-MM-ddTHH:mm:ssZ'); content = "[Message] sender=sub-11111111-2222-3333-4444-555555555555 priority=MESSAGE_PRIORITY_HIGH content=COMPLETED" } | ConvertTo-Json -Compress),
+                (@{ step_index = 17; source = 'MODEL'; type = 'PLANNER_RESPONSE'; status = 'DONE'; created_at = $t0.AddSeconds(460).ToString('yyyy-MM-ddTHH:mm:ssZ'); content = 'All benchmarks finished and verified.'; tool_calls = @() } | ConvertTo-Json -Compress)
+            ), $utf8NoBom)
+            $evFinal = @(& $patrol $t0.AddSeconds(461))
+            $evFinal.Count | Should Be 1
+            ([int]$evFinal[0].DurationSec) | Should Be 450
+            ([string]$st.Slots[0].Phase) | Should Be 'Done'
+        } finally {
+            if (Test-Path -LiteralPath $tmpBrain) { Remove-Item -LiteralPath $tmpBrain -Recurse -Force -ErrorAction SilentlyContinue }
+        }
+    }
+
+    It 'allows completion when IsDaemon=true server stays running, ignores thinking-only crash responses and low-priority cancel notices' {
+        . (Join-Path $srcDir 'ConfigManager.ps1')
+        . (Join-Path $srcDir 'LayoutEngine.ps1')
+        . (Join-Path $srcDir 'TaskWatcher.ps1')
+
+        $tmpBrain = Join-Path $env:TEMP ('aw_ag_daemon_' + [Guid]::NewGuid().ToString('N'))
+        try {
+            $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+            $convDir = Join-Path $tmpBrain 'conv-daemon\.system_generated\logs'
+            New-Item -ItemType Directory -Path $convDir -Force | Out-Null
+            $tFile = Join-Path $convDir 'transcript.jsonl'
+            $t0 = [DateTime]::UtcNow
+
+            [System.IO.File]::WriteAllLines($tFile, @(
+                (@{ step_index = 0; source = 'USER_EXPLICIT'; type = 'USER_INPUT'; status = 'DONE'; created_at = $t0.AddSeconds(-200).ToString('yyyy-MM-ddTHH:mm:ssZ'); content = 'seed' } | ConvertTo-Json -Compress),
+                (@{ step_index = 1; source = 'MODEL'; type = 'PLANNER_RESPONSE'; status = 'DONE'; created_at = $t0.AddSeconds(-195).ToString('yyyy-MM-ddTHH:mm:ssZ'); content = 'seeded'; tool_calls = @() } | ConvertTo-Json -Compress)
+            ), $utf8NoBom)
+
+            $cfg = New-DefaultWorkbenchConfig
+            $cfg.Tools.antigravity.WatchTasks = $true
+            $cfg.Tools.gemini.WatchTasks = $false
+            $cfg.Tools.dsh.WatchTasks = $false
+            $cfg.Tools.workbuddy.WatchTasks = $false
+
+            $st = New-TaskWatcherState -ToolIds @('antigravity', 'gemini', 'dsh', 'workbuddy')
+            $idleProc = @([PSCustomObject]@{ Pid = 900; ParentPid = 1; Name = 'Antigravity'; CpuMs = 1000 })
+            $patrol = {
+                param([datetime]$now)
+                @(Invoke-TaskWatcherPatrol -State $st -Config $cfg -SlotHwnds @(101, 0, 0, 0) -SlotOffline @($false, $true, $true, $true) -ProcessTable $idleProc -WindowAliveResolver { param($h) $true } -WindowPidResolver { param($h) 900 } -BusyMinSeconds 60 -IdleConfirmSeconds 4 -NowUtc $now -UserIdleSeconds 60 -AntigravityBrainDir $tmpBrain)
+            }
+
+            (@(& $patrol $t0).Count) | Should Be 0
+
+            # 1) 启动 IsDaemon=true 本地服务并直接向用户交付 -> 守护进程不阻塞真实完工提醒
+            [System.IO.File]::AppendAllLines($tFile, [string[]]@(
+                (@{ step_index = 2; source = 'USER_EXPLICIT'; type = 'USER_INPUT'; status = 'DONE'; created_at = $t0.AddSeconds(10).ToString('yyyy-MM-ddTHH:mm:ssZ'); content = 'start dev server' } | ConvertTo-Json -Compress -Depth 5),
+                (@{ step_index = 3; source = 'MODEL'; type = 'PLANNER_RESPONSE'; status = 'DONE'; created_at = $t0.AddSeconds(20).ToString('yyyy-MM-ddTHH:mm:ssZ'); tool_calls = @(@{ name = 'run_command'; args = @{ CommandLine = '"python -m http.server"'; IsDaemon = 'true' } }) } | ConvertTo-Json -Compress -Depth 5),
+                (@{ step_index = 4; source = 'MODEL'; type = 'GENERIC'; status = 'RUNNING'; created_at = $t0.AddSeconds(22).ToString('yyyy-MM-ddTHH:mm:ssZ'); content = 'Tool is running as a background task with task id: conv-daemon/task-4' } | ConvertTo-Json -Compress -Depth 5),
+                (@{ step_index = 5; source = 'MODEL'; type = 'PLANNER_RESPONSE'; status = 'DONE'; created_at = $t0.AddSeconds(85).ToString('yyyy-MM-ddTHH:mm:ssZ'); model = 'gemini'; content = 'Dev server is up at localhost.'; tool_calls = @() } | ConvertTo-Json -Compress -Depth 5)
+            ), $utf8NoBom)
+            $evDaemon = @(& $patrol $t0.AddSeconds(86))
+            $evDaemon.Count | Should Be 1
+            ([int]$evDaemon[0].DurationSec) | Should Be 75
+
+            # 2) 回合结束后收到 LOW 优先级取消守护进程通知 -> 不凭空拉起 Busy
+            [void](Clear-TaskWatcherUnread -State $st -SlotIndex 0)
+            [System.IO.File]::AppendAllLines($tFile, [string[]]@(
+                (@{ step_index = 6; source = 'SYSTEM'; type = 'SYSTEM_MESSAGE'; status = 'DONE'; created_at = $t0.AddSeconds(100).ToString('yyyy-MM-ddTHH:mm:ssZ'); content = '[Message] sender=conv-daemon/task-4 priority=MESSAGE_PRIORITY_LOW content=Task id "conv-daemon/task-4" was canceled with result:' } | ConvertTo-Json -Compress)
+            ), $utf8NoBom)
+            (@(& $patrol $t0.AddSeconds(101)).Count) | Should Be 0
+            ([string]$st.Slots[0].Phase) | Should Be 'Idle'
+
+            # 3) 真实崩溃空思考行（含 model/thinking、无 content、无 tool_calls）紧跟 ERROR_MESSAGE -> 绝不误报完成
+            [System.IO.File]::AppendAllLines($tFile, [string[]]@(
+                (@{ step_index = 7; source = 'USER_EXPLICIT'; type = 'USER_INPUT'; status = 'DONE'; created_at = $t0.AddSeconds(110).ToString('yyyy-MM-ddTHH:mm:ssZ'); content = 'do hard work' } | ConvertTo-Json -Compress),
+                (@{ step_index = 8; source = 'MODEL'; type = 'PLANNER_RESPONSE'; status = 'DONE'; created_at = $t0.AddSeconds(190).ToString('yyyy-MM-ddTHH:mm:ssZ'); model = 'gemini'; thinking = 'partial...' } | ConvertTo-Json -Compress),
+                (@{ step_index = 9; source = 'SYSTEM'; type = 'ERROR_MESSAGE'; status = 'DONE'; created_at = $t0.AddSeconds(191).ToString('yyyy-MM-ddTHH:mm:ssZ'); content = 'upstream error' } | ConvertTo-Json -Compress)
+            ), $utf8NoBom)
+            (@(& $patrol $t0.AddSeconds(192)).Count) | Should Be 0
+        } finally {
+            if (Test-Path -LiteralPath $tmpBrain) { Remove-Item -LiteralPath $tmpBrain -Recurse -Force -ErrorAction SilentlyContinue }
+        }
+    }
+}
+
+Describe 'DSH Deterministic Session-ProjCache TaskWatcher & MCP Subtree Filter' {
+    It 'tracks DSH turn/end via session_projcache with zero false positives from MCP/GPU CPU spikes, subagents, detach rewrites, and stale cold-reads' {
+        . (Join-Path $srcDir 'ConfigManager.ps1')
+        . (Join-Path $srcDir 'LayoutEngine.ps1')
+        . (Join-Path $srcDir 'TaskWatcher.ps1')
+
+        $tmpDsh = Join-Path $env:TEMP ('aw_dsh_pc_' + [Guid]::NewGuid().ToString('N'))
+        try {
+            New-Item -ItemType Directory -Path $tmpDsh -Force | Out-Null
+            $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+            $t0 = [DateTime]::UtcNow
+            $toMs = { param([datetime]$dt) [long]([DateTimeOffset]$dt).ToUnixTimeMilliseconds() }
+            $writeProj = {
+                param([string]$fileName, [bool]$turnOpen, [int]$lastTurn, [int]$statsTurns, [int]$steps, [long]$promptMs, [long]$msgMs, [long]$pendingStartMs, [bool]$isSubagent, [bool]$blank, [datetime]$writeUtc)
+                $p = Join-Path $tmpDsh $fileName
+                $openSeq = if ($turnOpen) { 42 } else { $null }
+                $subObj = if ($pendingStartMs -gt 0) {
+                    @{ descriptorSeen = $isSubagent; settledMs = 0; pendingTurnStart = $pendingStartMs }
+                } else {
+                    @{ descriptorSeen = $isSubagent; settledMs = 0 }
+                }
+                $doc = @{
+                    version = 7
+                    record = @{
+                        identity = @{ formatVersion = 4; createdAt = (& $toMs $t0.AddHours(-1)); cwd = 'C:\Projects\Demo'; isSeeded = $false; inheritedEventCount = 0 }
+                        rows = @{
+                            turnBoundary = @{ ver = 2; seq = 100; val = @{ openTurnStartSeq = $openSeq; lastStepStartSeq = 90; lastStepBoundary = @{ kind = 'end'; seq = 98 }; lastTurn = $lastTurn } }
+                            approvalState = @{ ver = 1; seq = 100; val = @{ policy = 'never'; turnOpen = $turnOpen } }
+                            sessionStats = @{ ver = 1; seq = 100; val = @{ turns = $statsTurns; steps = $steps; llmMs = 10000; toolMs = 5000; lastTurn = $lastTurn; openStep = $null; pendingCalls = @{} } }
+                            sessionListMetadata = @{ ver = 1; seq = 100; val = @{ blank = $blank; lastPromptAt = $(if ($promptMs -gt 0) { $promptMs } else { $null }) } }
+                            timeContext = @{ ver = 3; seq = 100; val = @{ lastMessageTime = $(if ($msgMs -gt 0) { $msgMs } else { $null }) } }
+                            subagentTiming = @{ ver = 3; seq = 100; val = $subObj }
+                        }
+                    }
+                }
+                [System.IO.File]::WriteAllText($p, ($doc | ConvertTo-Json -Depth 10 -Compress), $utf8NoBom)
+                [System.IO.File]::SetLastWriteTimeUtc($p, $writeUtc)
+            }
+
+            # 启动前已有历史已完成会话 -> 必须基线忽略
+            & $writeProj 'session-hist.json' $false 2 2 10 (& $toMs $t0.AddMinutes(-20)) (& $toMs $t0.AddMinutes(-15)) 0 $false $false $t0.AddMinutes(-15)
+
+            $cfg = New-DefaultWorkbenchConfig
+            $cfg.Tools.antigravity.WatchTasks = $false
+            $cfg.Tools.gemini.WatchTasks = $false
+            $cfg.Tools.dsh.WatchTasks = $true
+            $cfg.Tools.workbuddy.WatchTasks = $false
+
+            $st = New-TaskWatcherState -ToolIds @('antigravity', 'gemini', 'dsh', 'workbuddy')
+            $patrol = {
+                param([datetime]$now, [double]$cpuMs)
+                $tbl = @(
+                    [PSCustomObject]@{ Pid = 35988; ParentPid = 1; Name = 'DeepSeek Harness'; CpuMs = 1000.0 },
+                    [PSCustomObject]@{ Pid = 31932; ParentPid = 35988; Name = 'chrome'; CpuMs = $cpuMs }
+                )
+                @(Invoke-TaskWatcherPatrol -State $st -Config $cfg -SlotHwnds @(0, 0, 202, 0) -SlotOffline @($true, $true, $false, $true) -ProcessTable $tbl -WindowAliveResolver { param($h) $true } -WindowPidResolver { param($h) 35988 } -BusyMinSeconds 60 -IdleConfirmSeconds 4 -NowUtc $now -UserIdleSeconds 60 -DshProjCacheDir $tmpDsh)
+            }
+
+            # 1) 基线 + 强烈 CPU 尖峰（模拟 scrapling-mcp/chrome 常驻 CPU）-> 0 误报
+            (@(& $patrol $t0 1000).Count) | Should Be 0
+            for ($k = 1; $k -le 28; $k++) {
+                (@(& $patrol $t0.AddSeconds($k * 2.5) (1000 + $k * 8000)).Count) | Should Be 0
+            }
+            for ($k = 29; $k -le 33; $k++) {
+                (@(& $patrol $t0.AddSeconds($k * 2.5) 225000).Count) | Should Be 0
+            }
+            ([string]$st.Slots[2].Phase) | Should Be 'Idle'
+            ([double]$st.Slots[2].CpuPercent) | Should Be 0
+
+            # 2) DSH 子代理会话（descriptorSeen=true）完成 120s 回合 -> 忽略
+            $tNow = $t0.AddSeconds(100)
+            & $writeProj 'session-sub.json' $false 1 1 5 (& $toMs $tNow.AddSeconds(-120)) (& $toMs $tNow) 0 $true $false $tNow
+            (@(& $patrol $tNow.AddSeconds(1) 225000).Count) | Should Be 0
+
+            # 3) 冷读重建 3 天前的旧会话缓存 -> 新鲜度门控拦截，0 误报
+            & $writeProj 'session-cold-old.json' $false 4 4 20 (& $toMs $tNow.AddDays(-3).AddMinutes(-5)) (& $toMs $tNow.AddDays(-3)) 0 $false $false $tNow.AddSeconds(2)
+            (@(& $patrol $tNow.AddSeconds(3) 225000).Count) | Should Be 0
+
+            # 4) 真实用户回合：turnOpen=true -> Busy -> turn/end 落盘（耗时 140s，哪怕 0% CPU）-> 准确报 1 次
+            $tStart = $tNow.AddSeconds(10)
+            & $writeProj 'session-live.json' $true 1 0 1 (& $toMs $tStart) 0 (& $toMs $tStart) $false $false $tStart.AddSeconds(5)
+            (@(& $patrol $tStart.AddSeconds(6) 225000).Count) | Should Be 0
+            ([string]$st.Slots[2].Phase) | Should Be 'Busy'
+
+            $tEnd = $tStart.AddSeconds(140)
+            & $writeProj 'session-live.json' $false 1 1 8 (& $toMs $tStart) (& $toMs $tEnd) 0 $false $false $tEnd
+            $evDone = @(& $patrol $tEnd.AddSeconds(2) 225000)
+            $evDone.Count | Should Be 1
+            ([int]$evDone[0].SlotIndex) | Should Be 2
+            ([string]$evDone[0].ToolId) | Should Be 'dsh'
+            ([int]$evDone[0].DurationSec) | Should Be 140
+            ([string]$st.Slots[2].Phase) | Should Be 'Done'
+            ([bool]$st.Slots[2].HasUnreadDone) | Should Be $true
+
+            # 5) 切换会话触发 detach 重写同一文件（时间戳更新，lastTurn/lastMessageTime 未变）-> 绝不重复推送
+            [void](Clear-TaskWatcherUnread -State $st -SlotIndex 2)
+            & $writeProj 'session-live.json' $false 1 1 8 (& $toMs $tStart) (& $toMs $tEnd) 0 $false $false $tEnd.AddSeconds(30)
+            (@(& $patrol $tEnd.AddSeconds(32) 225000).Count) | Should Be 0
+            ([string]$st.Slots[2].Phase) | Should Be 'Idle'
+
+            # 6) 短回合（20s < 60s）静默跳过；单次直出长回合（95s >= 60s，无中间 checkpoint）准确推送 1 次
+            $tShortStart = $tEnd.AddSeconds(40)
+            $tShortEnd = $tShortStart.AddSeconds(20)
+            & $writeProj 'session-live.json' $false 2 2 9 (& $toMs $tShortStart) (& $toMs $tShortEnd) 0 $false $false $tShortEnd
+            (@(& $patrol $tShortEnd.AddSeconds(2) 225000).Count) | Should Be 0
+
+            $tLongStart = $tShortEnd.AddSeconds(10)
+            $tLongEnd = $tLongStart.AddSeconds(95)
+            & $writeProj 'session-live.json' $false 3 3 15 (& $toMs $tLongStart) (& $toMs $tLongEnd) 0 $false $false $tLongEnd
+            $evLong = @(& $patrol $tLongEnd.AddSeconds(2) 225000)
+            $evLong.Count | Should Be 1
+            ([int]$evLong[0].DurationSec) | Should Be 95
+        } finally {
+            if (Test-Path -LiteralPath $tmpDsh) { Remove-Item -LiteralPath $tmpDsh -Recurse -Force -ErrorAction SilentlyContinue }
+        }
+    }
+
+    It 'prunes external MCP browser subtrees under non-browser roots in CPU fallback mode while keeping browser roots intact and clearing 5th-slot unread badges' {
+        . (Join-Path $srcDir 'ConfigManager.ps1')
+        . (Join-Path $srcDir 'LayoutEngine.ps1')
+        . (Join-Path $srcDir 'TaskWatcher.ps1')
+
+        # 1) CPU 回退模式：DeepSeek Harness 空闲，其子进程 scrapling-mcp -> chrome 持续 4.5% CPU -> 必须剪枝零误报
+        $cfg = New-DefaultWorkbenchConfig
+        $cfg.Tools.antigravity.WatchTasks = $false
+        $cfg.Tools.gemini.WatchTasks = $false
+        $cfg.Tools.dsh.WatchTasks = $true
+        $cfg.Tools.workbuddy.WatchTasks = $false
+        $st = New-TaskWatcherState -ToolIds @('antigravity', 'gemini', 'dsh', 'workbuddy')
+        $t0 = [DateTime]::UtcNow
+        $cores = [Environment]::ProcessorCount
+        $evCpu = @()
+        $chromeMs = 1000.0
+        for ($k = 0; $k -le 30; $k++) {
+            if ($k -ge 1 -and $k -le 26) { $chromeMs += (0.045 * 2500.0 * $cores) }
+            $tbl = @(
+                [PSCustomObject]@{ Pid = 35988; ParentPid = 1; Name = 'DeepSeek Harness'; CpuMs = 1000.0 },
+                [PSCustomObject]@{ Pid = 43360; ParentPid = 35988; Name = 'DeepSeek Harness'; CpuMs = 500.0 },
+                [PSCustomObject]@{ Pid = 37868; ParentPid = 43360; Name = 'scrapling-mcp'; CpuMs = 100.0 },
+                [PSCustomObject]@{ Pid = 31932; ParentPid = 37868; Name = 'chrome'; CpuMs = $chromeMs }
+            )
+            $evCpu += @(Invoke-TaskWatcherPatrol -State $st -Config $cfg -SlotHwnds @(0, 0, 202, 0) -SlotOffline @($true, $true, $false, $true) -ProcessTable $tbl -WindowAliveResolver { param($h) $true } -WindowPidResolver { param($h) 35988 } -BusyMinSeconds 60 -IdleConfirmSeconds 4 -NowUtc $t0.AddSeconds($k * 2.5) -UserIdleSeconds 60)
+        }
+        $evCpu.Count | Should Be 0
+        ([string]$st.Slots[2].Phase) | Should Be 'Idle'
+
+        # 2) 浏览器根节点（如隔离版 Edge WebApp）：仍正常统计自身 msedge 子进程树
+        $edgeTable = @(
+            [PSCustomObject]@{ Pid = 100; ParentPid = 1; Name = 'msedge'; CpuMs = 1000.0 },
+            [PSCustomObject]@{ Pid = 101; ParentPid = 100; Name = 'msedge'; CpuMs = 2000.0 }
+        )
+        $edgePids = @(Get-TaskWatcherProcessSubtreePids -ProcessTable $edgeTable -RootPid 100 -ExcludeExternalBrowserSubtrees $true)
+        ($edgePids -contains 100) | Should Be $true
+        ($edgePids -contains 101) | Should Be $true
+
+        # 3) 第 5 槽位（SlotIndex=4）Clear-TaskWatcherUnread 正常清除绿点并回到 Idle
+        $st5 = New-TaskWatcherState -ToolIds @('antigravity', 'gemini', 'dsh', 'workbuddy', 'chatgpt')
+        $st5.Slots[4].HasUnreadDone = $true
+        $st5.Slots[4].Phase = 'Done'
+        (Clear-TaskWatcherUnread -State $st5 -SlotIndex 4) | Should Be $true
+        ([bool]$st5.Slots[4].HasUnreadDone) | Should Be $false
+        ([string]$st5.Slots[4].Phase) | Should Be 'Idle'
+    }
+}
+
+Describe 'Codex / ChatGPT Deterministic Rollout TaskWatcher' {
+    It 'tracks Codex rollout task_started / task_complete at 0% CPU while ignoring historical turns, UI CPU spikes, subagents, sub-turns, turn_aborted, and short turns' {
+        . (Join-Path $srcDir 'ConfigManager.ps1')
+        . (Join-Path $srcDir 'LayoutEngine.ps1')
+        . (Join-Path $srcDir 'TaskWatcher.ps1')
+
+        $tmpCodex = Join-Path $env:TEMP ('aw_codex_sess_' + [Guid]::NewGuid().ToString('N'))
+        try {
+            $dayDir = Join-Path $tmpCodex '2026\12\17'
+            New-Item -ItemType Directory -Path $dayDir -Force | Out-Null
+            $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+            $userFile = Join-Path $dayDir 'rollout-2026-12-17T00-10-00-user-1.jsonl'
+            $subFile = Join-Path $dayDir 'rollout-2026-12-17T00-10-05-sub-1.jsonl'
+            $t0 = [DateTime]::UtcNow
+
+            # 启动前已存在历史完工回合 -> 基线必须跳过
+            [System.IO.File]::WriteAllLines($userFile, @(
+                (@{ timestamp = $t0.AddMinutes(-20).ToString('yyyy-MM-ddTHH:mm:ssZ'); type = 'session_meta'; payload = @{ originator = 'Codex Desktop'; source = 'vscode'; thread_source = 'user' } } | ConvertTo-Json -Compress -Depth 6),
+                (@{ timestamp = $t0.AddMinutes(-18).ToString('yyyy-MM-ddTHH:mm:ssZ'); type = 'event_msg'; payload = @{ type = 'task_started'; turn_id = 't-hist'; root_turn_id = 't-hist' } } | ConvertTo-Json -Compress -Depth 6),
+                (@{ timestamp = $t0.AddMinutes(-15).ToString('yyyy-MM-ddTHH:mm:ssZ'); type = 'event_msg'; payload = @{ type = 'task_complete'; turn_id = 't-hist'; root_turn_id = 't-hist'; duration_ms = 180000 } } | ConvertTo-Json -Compress -Depth 6)
+            ), $utf8NoBom)
+
+            $rawCfg = New-DefaultWorkbenchConfig
+            $rawCfg.Tools.antigravity.WatchTasks = $false
+            $rawCfg.Tools.gemini.WatchTasks = $false
+            $rawCfg.Tools.dsh.WatchTasks = $false
+            $rawCfg.Tools.workbuddy.WatchTasks = $false
+            # 省略 WatchTasks：自定义 Desktop 槽位应默认 WatchTasks=$true
+            $rawCfg.Tools | Add-Member -NotePropertyName 'chatgpt' -NotePropertyValue ([PSCustomObject]@{
+                Id          = 'chatgpt'
+                Enabled     = $true
+                DisplayName = 'ChatGPT'
+                AppType     = 'Desktop'
+                ProcessName = 'ChatGPT'
+            }) -Force
+            $cfg = Merge-WorkbenchConfig -Raw $rawCfg
+            ([bool]$cfg.Tools.chatgpt.WatchTasks) | Should Be $true
+
+            $order = @(Get-ActiveSlotOrder -Config $cfg)
+            $cgIdx = [Array]::IndexOf($order, 'chatgpt')
+            ($cgIdx -ge 0) | Should Be $true
+
+            $st = New-TaskWatcherState -ToolIds $order
+            $hwnds = @(0, 0, 0, 0, 0)
+            $offline = @($true, $true, $true, $true, $true)
+            $hwnds[$cgIdx] = 505
+            $offline[$cgIdx] = $false
+
+            $patrol = {
+                param([datetime]$now, [double]$cpuMs)
+                $tbl = @([PSCustomObject]@{ Pid = 39864; ParentPid = 1; Name = 'ChatGPT'; CpuMs = $cpuMs })
+                @(Invoke-TaskWatcherPatrol -State $st -Config $cfg -SlotHwnds $hwnds -SlotOffline $offline -ProcessTable $tbl -WindowAliveResolver { param($h) $true } -WindowPidResolver { param($h) 39864 } -BusyMinSeconds 60 -IdleConfirmSeconds 4 -NowUtc $now -UserIdleSeconds 60 -CodexSessionsDir $tmpCodex)
+            }
+
+            # 1) 基线 + 桌面宠/壁纸 CPU 尖峰 -> 0 误报
+            (@(& $patrol $t0 1000).Count) | Should Be 0
+            for ($k = 1; $k -le 26; $k++) {
+                (@(& $patrol $t0.AddSeconds($k * 2.5) (1000 + $k * 8000)).Count) | Should Be 0
+            }
+            for ($k = 27; $k -le 30; $k++) {
+                (@(& $patrol $t0.AddSeconds($k * 2.5) 209000).Count) | Should Be 0
+            }
+            ([string]$st.Slots[$cgIdx].Phase) | Should Be 'Idle'
+            ([double]$st.Slots[$cgIdx].CpuPercent) | Should Be 0
+
+            # 2) Subagent rollout 会话完成 150s 回合 -> 必须忽略
+            [System.IO.File]::WriteAllLines($subFile, @(
+                (@{ timestamp = $t0.AddSeconds(80).ToString('yyyy-MM-ddTHH:mm:ssZ'); type = 'session_meta'; payload = @{ originator = 'Codex Desktop'; thread_source = 'subagent'; agent_role = 'worker' } } | ConvertTo-Json -Compress -Depth 6),
+                (@{ timestamp = $t0.AddSeconds(81).ToString('yyyy-MM-ddTHH:mm:ssZ'); type = 'event_msg'; payload = @{ type = 'task_started'; turn_id = 'sub-1'; root_turn_id = 'sub-1' } } | ConvertTo-Json -Compress -Depth 6),
+                (@{ timestamp = $t0.AddSeconds(231).ToString('yyyy-MM-ddTHH:mm:ssZ'); type = 'event_msg'; payload = @{ type = 'task_complete'; turn_id = 'sub-1'; root_turn_id = 'sub-1'; duration_ms = 150000 } } | ConvertTo-Json -Compress -Depth 6)
+            ), $utf8NoBom)
+            (@(& $patrol $t0.AddSeconds(232) 209000).Count) | Should Be 0
+
+            # 3) 用户主动中断（turn_aborted）-> 绝不误报完成，Phase 回到 Idle
+            [System.IO.File]::AppendAllLines($userFile, [string[]]@(
+                (@{ timestamp = $t0.AddSeconds(240).ToString('yyyy-MM-ddTHH:mm:ssZ'); type = 'event_msg'; payload = @{ type = 'task_started'; turn_id = 't-abort'; root_turn_id = 't-abort' } } | ConvertTo-Json -Compress -Depth 6)
+            ), $utf8NoBom)
+            (@(& $patrol $t0.AddSeconds(245) 209000).Count) | Should Be 0
+            ([string]$st.Slots[$cgIdx].Phase) | Should Be 'Busy'
+
+            [System.IO.File]::AppendAllLines($userFile, [string[]]@(
+                (@{ timestamp = $t0.AddSeconds(370).ToString('yyyy-MM-ddTHH:mm:ssZ'); type = 'event_msg'; payload = @{ type = 'turn_aborted'; turn_id = 't-abort'; root_turn_id = 't-abort'; reason = 'interrupted'; duration_ms = 130000 } } | ConvertTo-Json -Compress -Depth 6)
+            ), $utf8NoBom)
+            (@(& $patrol $t0.AddSeconds(371) 209000).Count) | Should Be 0
+            ([string]$st.Slots[$cgIdx].Phase) | Should Be 'Idle'
+
+            # 4) 短回合（25s < 60s）与子回合（parent_turn_id 非空）-> 忽略
+            [System.IO.File]::AppendAllLines($userFile, [string[]]@(
+                (@{ timestamp = $t0.AddSeconds(380).ToString('yyyy-MM-ddTHH:mm:ssZ'); type = 'event_msg'; payload = @{ type = 'task_started'; turn_id = 't-short'; root_turn_id = 't-short' } } | ConvertTo-Json -Compress -Depth 6),
+                (@{ timestamp = $t0.AddSeconds(405).ToString('yyyy-MM-ddTHH:mm:ssZ'); type = 'event_msg'; payload = @{ type = 'task_complete'; turn_id = 't-short'; root_turn_id = 't-short'; duration_ms = 25000 } } | ConvertTo-Json -Compress -Depth 6),
+                (@{ timestamp = $t0.AddSeconds(410).ToString('yyyy-MM-ddTHH:mm:ssZ'); type = 'event_msg'; payload = @{ type = 'task_complete'; turn_id = 't-child'; root_turn_id = 't-parent'; turn_attribution = @{ parent_turn_id = 't-parent' }; duration_ms = 120000 } } | ConvertTo-Json -Compress -Depth 6)
+            ), $utf8NoBom)
+            (@(& $patrol $t0.AddSeconds(412) 209000).Count) | Should Be 0
+
+            # 5) 真实长回合（0% CPU，耗时 218s）-> 准确触发 1 次，且同 turn_id 重复行不重复推送
+            [System.IO.File]::AppendAllLines($userFile, [string[]]@(
+                (@{ timestamp = $t0.AddSeconds(420).ToString('yyyy-MM-ddTHH:mm:ssZ'); type = 'event_msg'; payload = @{ type = 'task_started'; turn_id = 't-real'; root_turn_id = 't-real' } } | ConvertTo-Json -Compress -Depth 6)
+            ), $utf8NoBom)
+            (@(& $patrol $t0.AddSeconds(430) 209000).Count) | Should Be 0
+            ([string]$st.Slots[$cgIdx].Phase) | Should Be 'Busy'
+
+            [System.IO.File]::AppendAllLines($userFile, [string[]]@(
+                (@{ timestamp = $t0.AddSeconds(638).ToString('yyyy-MM-ddTHH:mm:ssZ'); type = 'event_msg'; payload = @{ type = 'task_complete'; turn_id = 't-real'; root_turn_id = 't-real'; duration_ms = 218000 } } | ConvertTo-Json -Compress -Depth 6),
+                (@{ timestamp = $t0.AddSeconds(639).ToString('yyyy-MM-ddTHH:mm:ssZ'); type = 'event_msg'; payload = @{ type = 'task_complete'; turn_id = 't-real'; root_turn_id = 't-real'; duration_ms = 218000 } } | ConvertTo-Json -Compress -Depth 6)
+            ), $utf8NoBom)
+            $evReal = @(& $patrol $t0.AddSeconds(640) 209000)
+            $evReal.Count | Should Be 1
+            ([int]$evReal[0].SlotIndex) | Should Be $cgIdx
+            ([string]$evReal[0].ToolId) | Should Be 'chatgpt'
+            ([int]$evReal[0].DurationSec) | Should Be 218
+            ([string]$st.Slots[$cgIdx].Phase) | Should Be 'Done'
+            ([bool]$st.Slots[$cgIdx].HasUnreadDone) | Should Be $true
+            (Clear-TaskWatcherUnread -State $st -SlotIndex $cgIdx) | Should Be $true
+            ([bool]$st.Slots[$cgIdx].HasUnreadDone) | Should Be $false
+        } finally {
+            if (Test-Path -LiteralPath $tmpCodex) { Remove-Item -LiteralPath $tmpCodex -Recurse -Force -ErrorAction SilentlyContinue }
+        }
+    }
+}
+
+Describe 'Dynamic 5-slot expansion (保留4槽+新增第5槽ChatGPT)' {
+    It 'preserves all 4 built-in tools while dynamically merging, upgrading, swapping, and laying out a 5th custom slot' {
+        . (Join-Path $srcDir 'ConfigManager.ps1')
+        . (Join-Path $srcDir 'LayoutEngine.ps1')
+        . (Join-Path $srcDir 'SlotPasteFlow.ps1')
+
+        $raw = New-DefaultWorkbenchConfig
+        $raw.Mode = 'Triple1Plus2'
+        $raw.Layouts.Triple1Plus2 = @('gemini', 'antigravity', 'workbuddy', 'dsh')
+        $raw.Tools | Add-Member -NotePropertyName 'chatgpt' -NotePropertyValue ([PSCustomObject]@{
+            Id          = 'chatgpt'
+            Enabled     = $true
+            AccentColor = '#10A37F'
+            DisplayName = 'ChatGPT'
+            AppType     = 'Desktop'
+            ExePath     = 'C:\Apps\ChatGPT\chatgpt-desktop.exe'
+            ProcessName = 'ChatGPT'
+            CloseOnExit = $true
+            WatchTasks  = $false
+        }) -Force
+
+        $merged = Merge-WorkbenchConfig -Raw $raw
+        $ids = @(Get-ConfigToolIds -Config $merged)
+        ($ids -join ',') | Should Be 'antigravity,gemini,dsh,workbuddy,chatgpt'
+        ([string]$merged.Tools.gemini.DisplayName) | Should Be 'Gemini 网页版'
+        ([string]$merged.Tools.chatgpt.DisplayName) | Should Be 'ChatGPT'
+        ([string]$merged.Tools.chatgpt.ProcessName) | Should Be 'ChatGPT'
+        ($merged.Layouts.Triple1Plus2 -join ',') | Should Be 'gemini,antigravity,workbuddy,dsh,chatgpt'
+        ($merged.SlotHotkeys -join ',') | Should Be 'Alt+1,Alt+2,Alt+3,Alt+4,Alt+5'
+        ($merged.SlotPasteHotkeys -join ',') | Should Be 'Alt+Shift+1,Alt+Shift+2,Alt+Shift+3,Alt+Shift+4,Alt+Shift+5'
+
+        $promoted = Promote-SlotToPrimary -Config $merged -SlotIndex 4
+        ([string]$promoted.Layouts.Triple1Plus2[0]) | Should Be 'chatgpt'
+        ([string]$promoted.Layouts.Triple1Plus2[4]) | Should Be 'gemini'
+
+        $swapped = Swap-WorkbenchSlots -Config $merged -IndexA 2 -IndexB 4
+        ([string]$swapped.Layouts.Triple1Plus2[2]) | Should Be 'chatgpt'
+        ([string]$swapped.Layouts.Triple1Plus2[4]) | Should Be 'workbuddy'
+
+        $wa = [PSCustomObject]@{ Left = 0; Top = 0; Right = 2560; Bottom = 1600 }
+        $r12 = @(Get-WorkbenchLayoutRects -WorkArea $wa -Mode 'Triple1Plus2' -TotalSlots 5)
+        $r12.Count | Should Be 5
+        ([bool]$r12[3].IsHidden) | Should Be $true
+        ([bool]$r12[4].IsHidden) | Should Be $true
+        (Test-SlotModeHidden -Mode 'Grid2x2' -SlotIndex 4) | Should Be $true
+        (Test-SlotModeHidden -Mode 'Triple1Plus2' -SlotIndex 4) | Should Be $true
+        (@(Get-ModeHiddenSlotIndexes -Mode 'Triple1Plus2' -TotalSlots 5) -join ',') | Should Be '3,4'
+
+        $pasteRegs = @(Get-SlotPasteRegistrations -Config $merged)
+        $pasteRegs.Count | Should Be 5
+        ([string]$pasteRegs[4].Hotkey) | Should Be 'Alt+Shift+5'
+        ([bool]$pasteRegs[4].Enabled) | Should Be $true
+    }
+
+    It 'plans, matches, tracks TaskWatcher, and renders BtnSlot4 in MasterTopBarUI for a 5-slot config' {
+        . (Join-Path $srcDir 'ConfigManager.ps1')
+        . (Join-Path $srcDir 'LayoutEngine.ps1')
+        . (Join-Path $srcDir 'WindowMatcher.ps1')
+        . (Join-Path $srcDir 'TaskWatcher.ps1')
+
+        $cfg5 = New-DefaultWorkbenchConfig
+        $cfg5.Mode = 'Triple1Plus2'
+        $cfg5.Tools | Add-Member -NotePropertyName 'chatgpt' -NotePropertyValue ([PSCustomObject]@{
+            Id          = 'chatgpt'
+            Enabled     = $true
+            AccentColor = '#10A37F'
+            DisplayName = 'ChatGPT'
+            AppType     = 'Desktop'
+            ExePath     = 'C:\Apps\ChatGPT\chatgpt-desktop.exe'
+            ProcessName = 'ChatGPT'
+            CloseOnExit = $true
+            WatchTasks  = $false
+        }) -Force
+        $cfg5 = Merge-WorkbenchConfig -Raw $cfg5
+
+        $plan = @(Get-LaunchPlan -Config $cfg5 -Windows @() -RunningProcessNames @('Antigravity', 'DeepSeek Harness', 'WorkBuddy'))
+        $gptStep = @($plan | Where-Object { [string]$_.ToolId -eq 'chatgpt' })[0]
+        ($null -ne $gptStep) | Should Be $true
+        ([string]$gptStep.Action) | Should Be 'Launch'
+        ([string]$gptStep.FilePath) | Should Be 'C:\Apps\ChatGPT\chatgpt-desktop.exe'
+
+        $st5 = New-TaskWatcherState -ToolIds @(Get-ActiveSlotOrder -Config $cfg5)
+        (@($st5.Slots).Count) | Should Be 5
+        $t0 = [DateTime]::UtcNow
+        $ev5 = @(Invoke-TaskWatcherPatrol -State $st5 -Config $cfg5 -SlotHwnds @(101, 102, 103, 104, 105) -SlotOffline @($false, $false, $false, $false, $false) -ProcessTable @([PSCustomObject]@{ Pid = 505; ParentPid = 1; Name = 'ChatGPT'; CpuMs = 500 }) -WindowAliveResolver { param($h) $true } -WindowPidResolver { param($h) 505 } -FocusedSlot @($false, $false, $false, $false, $false) -NowUtc $t0 -AntigravityBrainDir 'Z:\nonexistent-brain-dir')
+        $ev5.Count | Should Be 0
+
+        $tmpDir = Join-Path $env:TEMP ('aw_5slot_ui_' + [Guid]::NewGuid().ToString('N'))
+        $tmpChild = Join-Path $env:TEMP ('aw_5slot_sta_' + [Guid]::NewGuid().ToString('N') + '.ps1')
+        New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
+        try {
+            $tmpCfgPath = Join-Path $tmpDir 'config.json'
+            [void](Save-WorkbenchConfig -Config $cfg5 -Path $tmpCfgPath)
+            $staBody = @'
+param([string]$RootDir, [string]$CfgPath)
+$ErrorActionPreference = 'Stop'
+. (Join-Path $RootDir 'src\WindowController.ps1')
+. (Join-Path $RootDir 'src\MasterTopBarUI.ps1')
+$ctx = Build-MasterTopBarContext -ConfigPath $CfgPath -SkipInitialAlign -SkipProxyCheck
+try {
+    & $ctx.RefreshBarUI
+    Write-Output ('SLOTS=' + @($ctx.State.SlotButtons).Count)
+    Write-Output ('HWNDS=' + @($ctx.State.SlotHwnds).Count)
+    Write-Output ('HKIDS=' + @($ctx.State.SlotHotkeyIds).Count)
+    Write-Output ('PKIDS=' + @($ctx.State.PasteHotkeyIds).Count)
+    Write-Output ('BTN4_EXISTS=' + ($null -ne $ctx.State.Controls['BtnSlot4']))
+    Write-Output ('BTN4_TEXT=' + [string]$ctx.State.Controls['BtnSlot4'].Content)
+} finally {
+    try { $ctx.State.IsExiting = $true; $ctx.Window.Close() } catch { }
+}
+'@
+            [System.IO.File]::WriteAllText($tmpChild, $staBody, (New-Object System.Text.UTF8Encoding($true)))
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = 'powershell.exe'
+            $repoRoot5 = Split-Path -Parent $srcDir
+            $psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -STA -File `"$tmpChild`" -RootDir `"$repoRoot5`" -CfgPath `"$tmpCfgPath`""
+            $psi.UseShellExecute = $false
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            $psi.CreateNoWindow = $true
+            $p = [System.Diagnostics.Process]::Start($psi)
+            $outTask = $p.StandardOutput.ReadToEndAsync()
+            $errTask = $p.StandardError.ReadToEndAsync()
+            if (-not $p.WaitForExit(15000)) {
+                try { $p.Kill() } catch { }
+                throw 'STA 5-slot MasterTopBarUI test timed out (>15s)'
+            }
+            $joined = $outTask.Result
+            if ($p.ExitCode -ne 0) {
+                throw "STA 5-slot MasterTopBarUI test failed ($($p.ExitCode)): $($errTask.Result) $joined"
+            }
+            $joined | Should Match 'SLOTS=5'
+            $joined | Should Match 'HWNDS=5'
+            $joined | Should Match 'HKIDS=5'
+            $joined | Should Match 'PKIDS=5'
+            $joined | Should Match 'BTN4_EXISTS=True'
+            $joined | Should Match 'BTN4_TEXT=.*ChatGPT'
+        } finally {
+            if (Test-Path -LiteralPath $tmpChild) { Remove-Item -LiteralPath $tmpChild -Force -ErrorAction SilentlyContinue }
+            if (Test-Path -LiteralPath $tmpDir) { Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue }
+        }
+    }
+}
+
+Describe 'SingleAltTab Taskbar Hiding (ITaskbarList DeleteTab/AddTab + 迟到认领防漏)' {
+    It 'declares ITaskbarList with PreserveSig and enforces WS_EX_TOOLWINDOW + taskbar hide/restore safely in STA' {
+        $cs = [System.IO.File]::ReadAllText((Join-Path $srcDir 'Win32Native.cs'), [System.Text.Encoding]::UTF8)
+        $cs.Contains('interface ITaskbarList') | Should Be $true
+        $cs.Contains('[PreserveSig] int HrInit();') | Should Be $true
+        $cs.Contains('[PreserveSig] int AddTab(IntPtr hwnd);') | Should Be $true
+        $cs.Contains('[PreserveSig] int DeleteTab(IntPtr hwnd);') | Should Be $true
+        $cs.Contains('TrySetTaskbarTabVisible(hWnd, false)') | Should Be $true
+        $cs.Contains('EnsureTrackedHiddenFromTaskbar') | Should Be $true
+
+        $ui = [System.IO.File]::ReadAllText((Join-Path $srcDir 'MasterTopBarUI.ps1'), [System.Text.Encoding]::UTF8)
+        $ui.Contains('$st.AltTabManager.EnsureTrackedHiddenFromTaskbar([IntPtr]$st.TopBarHwnd)') | Should Be $true
+        $ui.Contains('& $applyAltTabStyles $true ([IntPtr[]]$flashList)') | Should Be $true
+
+        $tmpChild = Join-Path $env:TEMP ('aw_tb_hide_sta_' + [Guid]::NewGuid().ToString('N') + '.ps1')
+        $repoRootTb = Split-Path -Parent $srcDir
+        try {
+            $staBody = @'
+param([string]$RootDir)
+$ErrorActionPreference = 'Stop'
+. (Join-Path $RootDir 'src\WindowController.ps1')
+Initialize-Win32Native
+Add-Type -AssemblyName System.Windows.Forms
+if ([Workbench.Native.Win32Api]::TrySetTaskbarTabVisible([IntPtr]::Zero, $false)) { throw 'Expected false for IntPtr.Zero' }
+$f = New-Object System.Windows.Forms.Form
+$f.Text = 'TaskbarHideTest'
+$f.ShowInTaskbar = $true
+$f.Width = 420; $f.Height = 320
+$mgr = New-Object Workbench.Native.AltTabStyleManager
+try {
+    $f.Show()
+    [System.Windows.Forms.Application]::DoEvents()
+    $h = $f.Handle
+    $null = $mgr.ApplySingleAltTabStyles([IntPtr]::Zero, [IntPtr[]]@($h))
+    $ex1 = [Workbench.Native.Win32Api]::GetWindowExStyle($h)
+    if (($ex1 -band 0x80) -eq 0 -or ($ex1 -band 0x40000) -ne 0) { throw "Expected WS_EX_TOOLWINDOW set and WS_EX_APPWINDOW cleared, got 0x$('{0:X}' -f $ex1)" }
+
+    # Simulate an Electron/MSIX window re-setting WS_EX_APPWINDOW on restore
+    [Workbench.Native.Win32Api]::RestoreNormalAppWindowFlags($h)
+    $mgr.EnsureTrackedHiddenFromTaskbar([IntPtr]::Zero)
+    $ex2 = [Workbench.Native.Win32Api]::GetWindowExStyle($h)
+    if (($ex2 -band 0x80) -eq 0 -or ($ex2 -band 0x40000) -ne 0) { throw "EnsureTrackedHiddenFromTaskbar failed to re-enforce flags: 0x$('{0:X}' -f $ex2)" }
+
+    $restored = $mgr.RestoreAllStyles()
+    if ($restored -lt 1) { throw "Expected RestoreAllStyles >= 1, got $restored" }
+    $ex3 = [Workbench.Native.Win32Api]::GetWindowExStyle($h)
+    if (($ex3 -band 0x80) -ne 0) { throw "Expected WS_EX_TOOLWINDOW cleared after RestoreAllStyles: 0x$('{0:X}' -f $ex3)" }
+    Write-Output 'TASKBAR_HIDE_OK=True'
+} finally {
+    try { $mgr.Dispose() } catch { }
+    try { $f.Close(); $f.Dispose() } catch { }
+}
+'@
+            [System.IO.File]::WriteAllText($tmpChild, $staBody, (New-Object System.Text.UTF8Encoding($true)))
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = 'powershell.exe'
+            $psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -STA -File `"$tmpChild`" -RootDir `"$repoRootTb`""
+            $psi.UseShellExecute = $false
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            $psi.CreateNoWindow = $true
+            $p = [System.Diagnostics.Process]::Start($psi)
+            $outTask = $p.StandardOutput.ReadToEndAsync()
+            $errTask = $p.StandardError.ReadToEndAsync()
+            if (-not $p.WaitForExit(15000)) { try { $p.Kill() } catch { }; throw 'Timeout' }
+            if ($p.ExitCode -ne 0) { throw "STA taskbar hide test failed ($($p.ExitCode)): $($errTask.Result) $($outTask.Result)" }
+            $outTask.Result | Should Match 'TASKBAR_HIDE_OK=True'
+        } finally {
+            if (Test-Path -LiteralPath $tmpChild) { Remove-Item -LiteralPath $tmpChild -Force -ErrorAction SilentlyContinue }
+        }
+    }
+}
+
+Describe 'Codex++ External Launcher Integration (启动解耦 / 防重入 / 增强态校验 / 13场景回归)' {
+    function New-CodexPlusTestConfig {
+        param(
+            [string]$LauncherPath = '%LOCALAPPDATA%\Programs\Codex++\codex-plus-plus.exe',
+            [string]$LaunchMode = 'ExternalLauncher',
+            [bool]$RequireEnhanced = $true,
+            [int]$TimeoutMs = 45000
+        )
+        $cfg = New-DefaultWorkbenchConfig
+        $cfg.Mode = 'Split1x2'
+        $cfg.Tools | Add-Member -NotePropertyName 'chatgpt' -NotePropertyValue ([PSCustomObject]@{
+            Id                       = 'chatgpt'
+            Enabled                  = $true
+            AccentColor              = '#10A37F'
+            UseProxyGate             = $false
+            DisplayName              = 'ChatGPT'
+            AppType                  = 'Desktop'
+            ExePath                  = 'C:\Apps\WindowsApps\chatgpt-desktop.exe'
+            WorkingDirectory         = ''
+            Arguments                = ''
+            Url                      = ''
+            ProcessName              = 'ChatGPT'
+            WindowClass              = ''
+            TitleKeywords            = ''
+            CloseOnExit              = $true
+            LaunchViaShortcut        = $false
+            AllowGhostProcessCleanup = $false
+            IsolatedProfileDir       = ''
+            WatchTasks               = $false
+            LaunchMode               = $LaunchMode
+            LauncherPath             = $LauncherPath
+            LauncherArguments        = ''
+            TargetProcessName        = 'ChatGPT'
+            LauncherTimeoutMs        = $TimeoutMs
+            RequireEnhancedMode      = $RequireEnhanced
+        }) -Force
+        $cfg.Layouts.Split1x2 = @('antigravity', 'chatgpt', 'gemini', 'workbuddy', 'dsh')
+        return (Merge-WorkbenchConfig -Raw $cfg)
+    }
+
+    function New-TestWindowObj {
+        param(
+            [int64]$Hwnd,
+            [string]$ProcessName,
+            [string]$Title,
+            [string]$ClassName = 'Chrome_WidgetWin_1',
+            [string]$ExePath = '',
+            [int]$Width = 1200,
+            [int]$Height = 800,
+            [bool]$IsMinimized = $false
+        )
+        $rect = [PSCustomObject]@{ Left = 0; Top = 0; Right = $Width; Bottom = $Height }
+        return [PSCustomObject]@{
+            Hwnd         = [IntPtr]$Hwnd
+            ProcessName  = $ProcessName
+            Title        = $Title
+            ClassName    = $ClassName
+            ExePath      = $ExePath
+            WindowRect   = $rect
+            DwmFrameRect = $rect
+            IsMinimized  = $IsMinimized
+            IsVisible    = $true
+            CommandLine  = ''
+        }
+    }
+
+    It 'never reports enhanced success with a background process alone or an invalid probe' {
+        . (Join-Path $srcDir 'WindowController.ps1')
+        $cfg = New-CodexPlusTestConfig
+        $opts = @{
+            Config = $cfg; ToolId = 'chatgpt'; RunningProcessNames = @('ChatGPT','codex-plus-plus')
+            CustomWindows = @(); LauncherExistsResolver = { $true }; EnhancedProbe = { $true }
+            TargetBusyResolver = { $false }; LaunchAction = { throw 'unexpected launch' }
+        }
+        $res = Invoke-SmartSlotCall @opts
+        $res.StatusCode | Should Be 'WaitingTargetWindow'
+        $res.Launched | Should Be $false
+        $opts.CustomWindows = @(New-TestWindowObj -Hwnd 5080 -ProcessName 'ChatGPT' -Title 'Codex')
+        foreach ($bad in @({ [PSCustomObject]@{ Probed = $false; Connected = $true } },
+                           { [PSCustomObject]@{ Probed = $true; Connected = 'false' } },
+                           { throw 'probe timed out' })) {
+            $opts.ExternalLaunchStates = @{ chatgpt = New-ExternalLauncherTrackState -ToolId 'chatgpt' -EnhancedConnected $true }
+            $opts.EnhancedProbe = $bad
+            $res = Invoke-SmartSlotCall @opts
+            $res.StatusCode | Should Not Be 'EnhancedConnected'
+            $res.Launched | Should Be $false
+        }
+    }
+
+    It 'rechecks late and previously connected windows without relaunch or probing an explicitly kept native window' {
+        . (Join-Path $srcDir 'WindowController.ps1')
+        $now = [datetime]::UtcNow
+        $track = New-ExternalLauncherTrackState -ToolId 'chatgpt' -TimedOut $true
+        (Test-ExternalProbeDue -Track $track -NowUtc $now) | Should Be $true
+        $track.LastProbeUtc = $now
+        (Test-ExternalProbeDue -Track $track -NowUtc $now.AddSeconds(5)) | Should Be $false
+        (Test-ExternalProbeDue -Track $track -NowUtc $now.AddSeconds(21)) | Should Be $true
+        $track.TimedOut | Should Be $true
+        $track.EnhancedConnected = $true
+        (Test-ExternalProbeDue -Track $track -NowUtc $now.AddSeconds(25)) | Should Be $false
+        (Test-ExternalProbeDue -Track $track -NowUtc $now.AddSeconds(121)) | Should Be $true
+        $track.UserKeptNative = $true
+        (Test-ExternalProbeDue -Track $track -NowUtc $now.AddHours(1)) | Should Be $false
+    }
+    It 'reports failed manager activation honestly and keeps the manual route' {
+        . (Join-Path $srcDir 'WindowController.ps1')
+        $cfg = New-CodexPlusTestConfig
+        $res = Invoke-SmartSlotCall -Config $cfg -ToolId chatgpt -CustomWindows @() -RunningProcessNames @('codex-plus-plus') -LauncherExistsResolver { $true } -ActivateManagerAction { $false }
+        $res.Launched | Should Be $false
+        $res.NeedsManualStart | Should Be $true
+        $res.Detail | Should Match '无法唤起'
+        $res.Detail | Should Not Match '已唤起|请求已发送'
+    }
+
+    It '1. launches Codex++ in normal mode (no --autostart) when neither Codex++ nor Codex is running and claims ChatGPT main window' {
+        . (Join-Path $srcDir 'WindowController.ps1')
+        $cfg = New-CodexPlusTestConfig
+        $extStates = @{}
+        $launchedSteps = New-Object System.Collections.ArrayList
+        $res = Invoke-SmartSlotCall `
+            -Config $cfg `
+            -ToolId 'chatgpt' `
+            -ExternalLaunchStates $extStates `
+            -CustomWindows @() `
+            -RunningProcessNames @('explorer') `
+            -LauncherExistsResolver { param($p, $t) $true } `
+            -StartOnOpenResolver { param($t) $true } `
+            -LaunchAction { param($step) [void]$launchedSteps.Add($step) }.GetNewClosure()
+
+        ([bool]$res.Launched) | Should Be $true
+        ([string]$res.Action) | Should Be 'LaunchViaExternalLauncher'
+        ([string]$res.StatusCode) | Should Be 'LaunchingLauncher'
+        ([string]$res.StatusLabel) | Should Be '正在启动 Codex++'
+        $launchedSteps.Count | Should Be 1
+        ([string]$launchedSteps[0].FilePath) | Should Match 'codex-plus-plus\.exe$'
+        ([string]$launchedSteps[0].Arguments) | Should Not Match '--autostart'
+        ([bool]$extStates['chatgpt']['InFlight']) | Should Be $true
+
+        # 确认启动器管理器窗口被排除，只认领真正 ChatGPT.exe 主窗口（忽略小弹窗）
+        $mgrWin = New-TestWindowObj -Hwnd 4001 -ProcessName 'codex-plus-plus' -Title 'Codex++ 管理器' -Width 1400 -Height 900
+        $tinyPopup = New-TestWindowObj -Hwnd 4002 -ProcessName 'ChatGPT' -Title 'ChatGPT Helper' -Width 200 -Height 120
+        $gptWin = New-TestWindowObj -Hwnd 4003 -ProcessName 'ChatGPT' -Title '任意新会话标题' -ExePath 'C:\Program Files\WindowsApps\OpenAI.Codex_99.0.0\app\ChatGPT.exe' -Width 1280 -Height 860
+        $picked = Select-ToolWindow -ToolId 'chatgpt' -ToolConfig $cfg.Tools.chatgpt -Windows @($mgrWin, $tinyPopup, $gptWin)
+        ($null -ne $picked) | Should Be $true
+        ([IntPtr]$picked.Hwnd) | Should Be ([IntPtr]4003)
+
+        # Codex++ 增强连接成功后转入增强已连接并复用窗口
+        $res2 = Invoke-SmartSlotCall `
+            -Config $cfg `
+            -ToolId 'chatgpt' `
+            -ExternalLaunchStates $extStates `
+            -CustomWindows @($mgrWin, $gptWin) `
+            -RunningProcessNames @('codex-plus-plus', 'ChatGPT') `
+            -LauncherExistsResolver { param($p, $t) $true } `
+            -EnhancedProbe { param($p, $t) [PSCustomObject]@{ Probed = $true; Connected = $true; ExtensionCount = 6 } }
+        ([string]$res2.Action) | Should Be 'ReuseOnly'
+        ([string]$res2.StatusCode) | Should Be 'EnhancedConnected'
+        ([string]$res2.StatusLabel) | Should Be '增强已连接'
+        ([IntPtr]$res2.Hwnd) | Should Be ([IntPtr]4003)
+    }
+
+    It '2. activates existing Codex++ manager without spawning duplicate instances or downgrading to native when manager is running but Codex is not' {
+        . (Join-Path $srcDir 'WindowController.ps1')
+        $cfg = New-CodexPlusTestConfig
+        $extStates = @{}
+        $rec2 = @{ Spawned = 0; Activated = 0 }
+
+        $res = Invoke-SmartSlotCall `
+            -Config $cfg `
+            -ToolId 'chatgpt' `
+            -ExternalLaunchStates $extStates `
+            -CustomWindows @() `
+            -RunningProcessNames @('codex-plus-plus') `
+            -LauncherExistsResolver { param($p, $t) $true } `
+            -LaunchAction { param($step) $rec2.Spawned++ }.GetNewClosure() `
+            -ActivateManagerAction { param($step) $rec2.Activated++; return $true }.GetNewClosure()
+
+        $rec2.Spawned | Should Be 0
+        $rec2.Activated | Should Be 1
+        ([bool]$res.Launched) | Should Be $false
+        ([string]$res.Action) | Should Be 'ActivateExistingManager'
+        ([string]$res.StatusCode) | Should Be 'WaitingTargetWindow'
+        ([string]$res.StatusLabel) | Should Be '等待 Codex 主窗口'
+        ([bool]$res.NeedsManualStart) | Should Be $true
+        ([string]$res.Detail) | Should Match '2\.9\.12'
+
+        # 验证官方单实例唤醒文件写入机制（临时目录，不碰真实 %USERPROFILE%）
+        $tmpState = Join-Path $env:TEMP ('aw_codexpp_act_' + [Guid]::NewGuid().ToString('N'))
+        try {
+            $okAct = Invoke-ActivateExistingCodexPlusManager -StateDir $tmpState
+            ([bool]$okAct) | Should Be $true
+            $reqFile = Join-Path $tmpState 'window-activation-57574.request'
+            (Test-Path -LiteralPath $reqFile) | Should Be $true
+            ([string](Get-Content -LiteralPath $reqFile -Raw)).Trim() | Should Match '^\d+$'
+        } finally {
+            if (Test-Path -LiteralPath $tmpState) { Remove-Item -LiteralPath $tmpState -Recurse -Force -ErrorAction SilentlyContinue }
+        }
+    }
+
+    It '3. reuses existing enhanced ChatGPT window directly without relaunching or restarting' {
+        . (Join-Path $srcDir 'WindowController.ps1')
+        $cfg = New-CodexPlusTestConfig
+        $gptWin = New-TestWindowObj -Hwnd 5001 -ProcessName 'ChatGPT' -Title 'Codex Session'
+        $mgrWin = New-TestWindowObj -Hwnd 5002 -ProcessName 'codex-plus-plus' -Title 'Codex++'
+        $rec3 = @{ Launches = 0 }
+        $res = Invoke-SmartSlotCall `
+            -Config $cfg `
+            -ToolId 'chatgpt' `
+            -CustomWindows @($mgrWin, $gptWin) `
+            -RunningProcessNames @('codex-plus-plus', 'ChatGPT') `
+            -LauncherExistsResolver { param($p, $t) $true } `
+            -EnhancedProbe { param($p, $t) [PSCustomObject]@{ Probed = $true; Connected = $true; ExtensionCount = 5 } } `
+            -LaunchAction { param($s) $rec3.Launches++ }.GetNewClosure()
+
+        $rec3.Launches | Should Be 0
+        ([bool]$res.Launched) | Should Be $true
+        ([string]$res.Action) | Should Be 'ReuseOnly'
+        ([string]$res.StatusCode) | Should Be 'EnhancedConnected'
+        ([string]$res.StatusLabel) | Should Be '增强已连接'
+        ([IntPtr]$res.Hwnd) | Should Be ([IntPtr]5001)
+    }
+
+    It '4. detects native ChatGPT without Codex++ connection, checks busy state, never silently kills, and honors explicit user choice' {
+        . (Join-Path $srcDir 'WindowController.ps1')
+        $cfg = New-CodexPlusTestConfig
+        $extStates = @{}
+        $gptWin = New-TestWindowObj -Hwnd 6001 -ProcessName 'ChatGPT' -Title 'Codex Native'
+        $rec4 = @{ Launches = 0 }
+        # 真实原生判定需要「连续两次明确未连接」的证据；单次 false 只算未确认（见 16 号用例）
+        $extStates['chatgpt'] = New-ExternalLauncherTrackState -ToolId 'chatgpt' -FalseStreak 2
+
+        $resBusy = Invoke-SmartSlotCall `
+            -Config $cfg `
+            -ToolId 'chatgpt' `
+            -ExternalLaunchStates $extStates `
+            -CustomWindows @($gptWin) `
+            -RunningProcessNames @('ChatGPT') `
+            -LauncherExistsResolver { param($p, $t) $true } `
+            -EnhancedProbe { param($p, $t) [PSCustomObject]@{ Probed = $true; Connected = $false; ExtensionCount = 0 } } `
+            -TargetBusyResolver { param($t) [PSCustomObject]@{ IsBusy = $true; Reason = 'recent-codex-session-activity' } } `
+            -LaunchAction { param($s) $rec4.Launches++ }.GetNewClosure()
+
+        $rec4.Launches | Should Be 0
+        ([bool]$resBusy.Launched) | Should Be $false
+        ([string]$resBusy.Action) | Should Be 'NativeConflict'
+        ([string]$resBusy.StatusCode) | Should Be 'NativeMode'
+        ([string]$resBusy.StatusLabel) | Should Be '原生模式'
+        ([bool]$resBusy.NeedsUserChoice) | Should Be $true
+        ([bool]$resBusy.IsTargetBusy) | Should Be $true
+
+        # 用户显式选择「暂保留原生窗口」后直接复用不报错
+        $extStates['chatgpt']['UserKeptNative'] = $true
+        $resKeep = Invoke-SmartSlotCall `
+            -Config $cfg `
+            -ToolId 'chatgpt' `
+            -ExternalLaunchStates $extStates `
+            -CustomWindows @($gptWin) `
+            -RunningProcessNames @('ChatGPT') `
+            -LauncherExistsResolver { param($p, $t) $true } `
+            -EnhancedProbe { param($p, $t) [PSCustomObject]@{ Probed = $true; Connected = $false } }
+        ([string]$resKeep.Action) | Should Be 'ReuseOnly'
+        ([string]$resKeep.StatusCode) | Should Be 'NativeMode'
+        ([bool]$resKeep.NeedsUserChoice) | Should Be $false
+    }
+
+    It '5. suppresses duplicate launches and Wake/Relaunch while Codex++ startup is slowly progressing within timeout' {
+        . (Join-Path $srcDir 'WindowController.ps1')
+        $cfg = New-CodexPlusTestConfig -TimeoutMs 45000
+        $t0 = [DateTime]::UtcNow
+        $extStates = @{
+            chatgpt = New-ExternalLauncherTrackState -ToolId 'chatgpt' -LauncherPath 'C:\Codex++\codex-plus-plus.exe' -TimeoutMs 45000 -InFlight $true -StatusCode 'LaunchingLauncher' -NowUtc $t0
+        }
+        $rec5 = @{ Launches = 0 }
+        $res = Invoke-SmartSlotCall `
+            -Config $cfg `
+            -ToolId 'chatgpt' `
+            -ExternalLaunchStates $extStates `
+            -CustomWindows @() `
+            -RunningProcessNames @('codex-plus-plus') `
+            -LauncherExistsResolver { param($p, $t) $true } `
+            -LaunchAction { param($s) $rec5.Launches++ }.GetNewClosure()
+
+        $rec5.Launches | Should Be 0
+        ([string]$res.Action) | Should Be 'WaitInFlight'
+        ([string]$res.StatusCode) | Should Be 'WaitingTargetWindow'
+
+        $dec4s = Get-StartupRelaunchDecision -ToolId 'chatgpt' -SlotIndex 1 -SlotOffline $true -ProcessExists $false -BootAgeMs 4500 -Mode 'Split1x2' -LaunchMode 'ExternalLauncher' -ExternalLaunchInFlight $true
+        ([string]$dec4s.Action) | Should Be 'None'
+        ([string]$dec4s.Reason) | Should Be 'external-launcher-in-flight'
+        ([bool]$dec4s.KillFirst) | Should Be $false
+    }
+
+    It '6. reports explicit failure on missing/invalid Codex++ path and refuses automatic native fallback unless user explicitly approves' {
+        . (Join-Path $srcDir 'WindowController.ps1')
+        $cfg = New-CodexPlusTestConfig -LauncherPath 'Z:\NonExistent\Codex++\codex-plus-plus.exe'
+        $extStates = @{}
+        $launched = New-Object System.Collections.ArrayList
+
+        $resFail = Invoke-SmartSlotCall `
+            -Config $cfg `
+            -ToolId 'chatgpt' `
+            -ExternalLaunchStates $extStates `
+            -CustomWindows @() `
+            -RunningProcessNames @() `
+            -LauncherExistsResolver { param($p, $t) $false } `
+            -LaunchAction { param($s) [void]$launched.Add($s) }.GetNewClosure()
+
+        $launched.Count | Should Be 0
+        ([bool]$resFail.Launched) | Should Be $false
+        ([string]$resFail.Action) | Should Be 'ExternalLauncherFailed'
+        ([string]$resFail.StatusCode) | Should Be 'EnhancedFailed'
+        ([string]$resFail.StatusLabel) | Should Be '增强连接失败'
+        ([bool]$resFail.NeedsUserChoice) | Should Be $true
+        ([string]$resFail.Detail) | Should Match '未自动降级'
+
+        # 仅当用户主动授权临时原生启动时才使用保留的原 ExePath
+        $resFallback = Invoke-SmartSlotCall `
+            -Config $cfg `
+            -ToolId 'chatgpt' `
+            -ExternalLaunchStates @{} `
+            -AllowNativeFallback $true `
+            -CustomWindows @() `
+            -RunningProcessNames @() `
+            -LauncherExistsResolver { param($p, $t) $false } `
+            -LaunchAction { param($s) [void]$launched.Add($s) }.GetNewClosure()
+
+        $launched.Count | Should Be 1
+        ([string]$resFallback.Action) | Should Be 'LaunchNativeFallback'
+        ([string]$launched[0].FilePath) | Should Be 'C:\Apps\WindowsApps\chatgpt-desktop.exe'
+        ([string]$resFallback.StatusLabel) | Should Be '原生模式'
+    }
+
+    It '7. transitions to LaunchTimeout (no window) and EnhancedUnverified/EnhancedLost (window) after deadline and stops infinite auto-retries' {
+        . (Join-Path $srcDir 'WindowController.ps1')
+        $cfg = New-CodexPlusTestConfig -TimeoutMs 10000
+        $t0 = [DateTime]::UtcNow.AddSeconds(-20)
+        $extStates = @{
+            chatgpt = New-ExternalLauncherTrackState -ToolId 'chatgpt' -LauncherPath 'C:\Codex++\codex-plus-plus.exe' -TimeoutMs 10000 -InFlight $true -StatusCode 'WaitingTargetWindow' -NowUtc $t0
+        }
+
+        $planNoWin = @(Get-LaunchPlan -Config $cfg -Windows @() -RunningProcessNames @('codex-plus-plus') -ExternalLaunchStates $extStates -LauncherExistsResolver { param($p, $t) $true })
+        $stepNoWin = @($planNoWin | Where-Object { $_.ToolId -eq 'chatgpt' })[0]
+        ([string]$stepNoWin.Action) | Should Be 'LaunchTimedOut'
+        ([string]$stepNoWin.StatusCode) | Should Be 'LaunchTimeout'
+        ([string]$stepNoWin.StatusLabel) | Should Be '启动超时'
+
+        $gptWin = New-TestWindowObj -Hwnd 7001 -ProcessName 'ChatGPT' -Title 'Codex'
+        $planWithWin = @(Get-LaunchPlan -Config $cfg -Windows @($gptWin) -RunningProcessNames @('codex-plus-plus', 'ChatGPT') -ExternalLaunchStates $extStates -LauncherExistsResolver { param($p, $t) $true } -EnhancedProbe { param($p, $t) $false })
+        $stepWithWin = @($planWithWin | Where-Object { $_.ToolId -eq 'chatgpt' })[0]
+        # 有窗口但只有单次未连接：只能报「增强未确认」，既不是增强失败，也不是原生
+        ([string]$stepWithWin.Action) | Should Be 'AwaitUserChoice'
+        ([string]$stepWithWin.StatusCode) | Should Be 'EnhancedUnverified'
+        ([string]$stepWithWin.StatusLabel) | Should Be '增强未确认'
+        ([bool]$stepWithWin.NeedsUserChoice) | Should Be $true
+
+        $decAfterTimeout = Get-StartupRelaunchDecision -ToolId 'chatgpt' -SlotIndex 1 -SlotOffline $true -ProcessExists $false -BootAgeMs 50000 -Mode 'Split1x2' -LaunchMode 'ExternalLauncher' -ExternalLaunchTimedOut $true
+        ([string]$decAfterTimeout.Action) | Should Be 'None'
+        ([string]$decAfterTimeout.Reason) | Should Be 'external-launcher-timed-out'
+    }
+
+    It '8. survives workbench restart with config round-trip, window recovery, and SettingsWindow mode toggle UI' {
+        . (Join-Path $srcDir 'WindowController.ps1')
+        $tmpDir = Join-Path $env:TEMP ('aw_ext_rt_' + [Guid]::NewGuid().ToString('N'))
+        $tmpChild = Join-Path $env:TEMP ('aw_ext_ui_sta_' + [Guid]::NewGuid().ToString('N') + '.ps1')
+        New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
+        try {
+            $cfg = New-CodexPlusTestConfig
+            $cfgPath = Join-Path $tmpDir 'config.json'
+            [void](Save-WorkbenchConfig -Config $cfg -Path $cfgPath)
+            $reloaded = Read-WorkbenchConfig -Path $cfgPath
+
+            # 环境变量原样保留、原始 ExePath 与 ProcessName 不丢
+            ([string]$reloaded.Tools.chatgpt.LaunchMode) | Should Be 'ExternalLauncher'
+            ([string]$reloaded.Tools.chatgpt.LauncherPath) | Should Be '%LOCALAPPDATA%\Programs\Codex++\codex-plus-plus.exe'
+            ([string]$reloaded.Tools.chatgpt.TargetProcessName) | Should Be 'ChatGPT'
+            ([string]$reloaded.Tools.chatgpt.ProcessName) | Should Be 'ChatGPT'
+            ([string]$reloaded.Tools.chatgpt.ExePath) | Should Be 'C:\Apps\WindowsApps\chatgpt-desktop.exe'
+            ([int]$reloaded.Tools.chatgpt.LauncherTimeoutMs) | Should Be 45000
+            ([bool]$reloaded.Tools.chatgpt.RequireEnhancedMode) | Should Be $true
+
+            # 重启恢复：从窗口列表准确找回 ChatGPT 主窗并排除 Codex++ 管理器窗
+            $mgrWin = New-TestWindowObj -Hwnd 8001 -ProcessName 'codex-plus-plus' -Title 'Codex++ 管理器'
+            $gptWin = New-TestWindowObj -Hwnd 8002 -ProcessName 'ChatGPT' -Title 'Recovered Thread'
+            $rec = Select-ToolWindow -ToolId 'chatgpt' -ToolConfig $reloaded.Tools.chatgpt -Windows @($mgrWin, $gptWin)
+            ([IntPtr]$rec.Hwnd) | Should Be ([IntPtr]8002)
+
+            # STA 验证：MasterTopBarUI 右键菜单 + SettingsWindow 切换 ExternalLauncher <-> Native 往返不丢字段
+            $staScript = @'
+param([string]$RootDir, [string]$CfgPath)
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+. (Join-Path $RootDir 'src\WindowController.ps1')
+. (Join-Path $RootDir 'src\MasterTopBarUI.ps1')
+$ctx = Build-MasterTopBarContext -ConfigPath $CfgPath -SkipInitialAlign -SkipProxyCheck
+try {
+    if (-not ($ctx.State.ConfirmSlotAction -is [scriptblock])) { throw 'missing slot confirmation' }
+    $global:slotWarnings = @()
+    $ctx.State.ConfirmSlotAction = { param($msg) $global:slotWarnings += $msg; 'No' }
+    $ctx.State.SlotOffline[1] = $false
+    $ctx.State.ExternalLaunchStates['chatgpt'] = New-ExternalLauncherTrackState -ToolId 'chatgpt' -UserKeptNative $true
+    $ctx.State.SlotMenus[1].ExtRestart.RaiseEvent((New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.MenuItem]::ClickEvent)))
+    & $ctx.State.SlotActionInvoke 1 'stop'
+    if ($global:slotWarnings.Count -ne 2 -or $global:slotWarnings[0] -notmatch '重启' -or $global:slotWarnings[1] -notmatch '关闭') { throw 'unsafe command' }
+    if ($ctx.State.SlotActionBusy[1] -or $null -ne $ctx.State.SlotActionAsync -or -not $ctx.State.ExternalLaunchStates['chatgpt'].UserKeptNative) { throw 'cancel changed state' }
+    $ctx.State.SlotOffline[1] = $true
+    $ctx.State.ExternalLaunchStates['chatgpt'] = New-ExternalLauncherTrackState -ToolId 'chatgpt' -InFlight $true -NeedsManualStart $true -StatusCode 'WaitingTargetWindow'
+    & $ctx.RefreshBarUI
+    if ($ctx.State.Controls['BtnSlot1'].Content -notmatch '请在 Codex') { throw 'manual action not visible' }
+    $ctx.State.SlotOffline[1] = $false
+    $ctx.State.ExternalLaunchStates['chatgpt'] = New-ExternalLauncherTrackState -ToolId 'chatgpt' -StatusCode 'EnhancedConnected' -EnhancedConnected $true
+    & $ctx.RefreshBarUI
+    $menu1 = $ctx.State.SlotMenus[1]
+    Write-Output ('MENU_EXT_STATUS=' + [string]$menu1.ExtStatus.Header)
+    Write-Output ('MENU_EXT_VIS=' + [string]$menu1.ExtRestart.Visibility)
+
+    $sCtx = New-SettingsWindowContext -State $ctx.State -ConfigPath $CfgPath
+    try {
+        [void](& $sCtx.SelectEditSlot 'chatgpt')
+        Write-Output ('EDIT_MODE_1=' + (& $sCtx.GetSlotEditorLaunchMode))
+        Write-Output ('EDIT_LP=' + [string]$sCtx.SlotLauncherPathBox.Text)
+        Write-Output ('EDIT_EXE=' + [string]$sCtx.SlotExeBox.Text)
+        # 切换回原生启动并保存，校验 ExePath 与其它字段完整保留
+        foreach ($rb in @($sCtx.Segs['SlotLaunchMode'].Items)) { $rb.IsChecked = ([string]$rb.Tag -eq 'Native') }
+        & $sCtx.SetSlotEditorLaunchMode 'Native'
+        $savedOk = & $sCtx.SaveSlotEditor
+        Write-Output ('SAVED_NATIVE=' + $savedOk)
+        Write-Output ('AFTER_MODE=' + [string]$sCtx.Config.Tools.chatgpt.LaunchMode)
+        Write-Output ('AFTER_EXE=' + [string]$sCtx.Config.Tools.chatgpt.ExePath)
+        Write-Output ('AFTER_LP_KEPT=' + [string]$sCtx.Config.Tools.chatgpt.LauncherPath)
+    } finally {
+        try { Close-SettingsWindow -Context $sCtx } catch { }
+    }
+} finally {
+    try { $ctx.State.IsExiting = $true; $ctx.Window.Close() } catch { }
+}
+'@
+            [System.IO.File]::WriteAllText($tmpChild, $staScript, (New-Object System.Text.UTF8Encoding($true)))
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = 'powershell.exe'
+            $repoRoot8 = Split-Path -Parent $srcDir
+            $psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -STA -File `"$tmpChild`" -RootDir `"$repoRoot8`" -CfgPath `"$cfgPath`""
+            $psi.UseShellExecute = $false
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+            $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
+            $psi.CreateNoWindow = $true
+            $p = [System.Diagnostics.Process]::Start($psi)
+            $outT = $p.StandardOutput.ReadToEndAsync()
+            $errT = $p.StandardError.ReadToEndAsync()
+            if (-not $p.WaitForExit(15000)) { try { $p.Kill() } catch { }; throw 'STA Settings/TopBar external launcher test timed out' }
+            if ($p.ExitCode -ne 0) { throw "STA test failed ($($p.ExitCode)): $($errT.Result) $($outT.Result)" }
+            $outText = $outT.Result
+            $outText | Should Match 'MENU_EXT_STATUS=Codex\+\+ 状态：增强已连接'
+            $outText | Should Match 'MENU_EXT_VIS=Visible'
+            $outText | Should Match 'EDIT_MODE_1=ExternalLauncher'
+            $outText | Should Match 'EDIT_LP=%LOCALAPPDATA%\\Programs\\Codex\+\+\\codex-plus-plus\.exe'
+            $outText | Should Match 'SAVED_NATIVE=True'
+            $outText | Should Match 'AFTER_MODE=Native'
+            $outText | Should Match 'AFTER_EXE=C:\\Apps\\WindowsApps\\chatgpt-desktop\.exe'
+            $outText | Should Match 'AFTER_LP_KEPT=%LOCALAPPDATA%\\Programs\\Codex\+\+\\codex-plus-plus\.exe'
+        } finally {
+            if (Test-Path -LiteralPath $tmpChild) { Remove-Item -LiteralPath $tmpChild -Force -ErrorAction SilentlyContinue }
+            if (Test-Path -LiteralPath $tmpDir) { Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue }
+        }
+    }
+
+    It '9. restarts only the ChatGPT slot via ExternalLauncher strategy, guards busy tasks, and never kills Codex++' {
+        . (Join-Path $srcDir 'WindowController.ps1')
+        $cfg = New-CodexPlusTestConfig
+        $gptWin = New-TestWindowObj -Hwnd 9001 -ProcessName 'ChatGPT' -Title 'ChatGPT'
+        $mgrWin = New-TestWindowObj -Hwnd 9002 -ProcessName 'codex-plus-plus' -Title 'Codex++'
+        $procSnap = @(
+            [PSCustomObject]@{ Id = 1101; ProcessName = 'ChatGPT'; Path = 'C:\Apps\WindowsApps\chatgpt-desktop.exe' },
+            [PSCustomObject]@{ Id = 1102; ProcessName = 'codex-plus-plus'; Path = 'C:\Apps\Codex++\codex-plus-plus.exe' }
+        )
+
+        # 繁忙保护：有活跃任务时拒绝静默重启
+        $busyRes = Restart-SlotApp -Config $cfg -ToolId 'chatgpt' -CheckBusyBeforeRestart $true -ForceWhenBusy $false -BusyProbe { param($t) $true } -CustomWindows @($mgrWin, $gptWin) -ProcessTable $procSnap
+        ([bool]$busyRes.Ok) | Should Be $false
+        ([bool]$busyRes.IsBusy) | Should Be $true
+
+        # 确认重启：只关 ChatGPT，绝不杀 codex-plus-plus，随后走外部启动器策略（情况 A 或 B）
+        $closedHwnds = New-Object System.Collections.ArrayList
+        $killedProcs = New-Object System.Collections.ArrayList
+        $launched = New-Object System.Collections.ArrayList
+        $rec9 = @{ Activated = 0 }
+        $resOk = Restart-SlotApp `
+            -Config $cfg `
+            -ToolId 'chatgpt' `
+            -CheckBusyBeforeRestart $true `
+            -ForceWhenBusy $true `
+            -CustomWindows @($mgrWin, $gptWin) `
+            -ProcessTable $procSnap `
+            -PostStopRunningProcessNames @('codex-plus-plus') `
+            -CloseWindowAction { param($h, $t) [void]$closedHwnds.Add($h); return $true }.GetNewClosure() `
+            -KillAction { param($pidArg, $pn, $t) [void]$killedProcs.Add($pn); return $true }.GetNewClosure() `
+            -LauncherExistsResolver { param($p, $t) $true } `
+            -LaunchAction { param($s) [void]$launched.Add($s) }.GetNewClosure() `
+            -ActivateManagerAction { param($s) $rec9.Activated++; return $true }.GetNewClosure()
+
+        ([bool]$resOk.Ok) | Should Be $true
+        (@($closedHwnds) -contains ([IntPtr]9001)) | Should Be $true
+        (@($closedHwnds) -contains ([IntPtr]9002)) | Should Be $false
+        (@($killedProcs) -contains 'codex-plus-plus') | Should Be $false
+        $launched.Count | Should Be 0
+        $rec9.Activated | Should Be 1
+        ([string]$resOk.Launch.Action) | Should Be 'ActivateExistingManager'
+    }
+
+    It '10. launches multiple AI tools concurrently without cross-tool interference' {
+        . (Join-Path $srcDir 'WindowController.ps1')
+        $cfg = New-CodexPlusTestConfig
+        $cfg.Mode = 'Grid2x2'
+        $cfg.Tools.antigravity.UseProxyGate = $true
+        $plan = @(Get-LaunchPlan `
+            -Config $cfg `
+            -Windows @() `
+            -RunningProcessNames @('explorer') `
+            -LauncherExistsResolver { param($p, $t) $true } `
+            -StartOnOpenResolver { param($t) $true })
+
+        $byId = @{}
+        foreach ($st in $plan) { $byId[[string]$st.ToolId] = $st }
+        ([string]$byId['antigravity'].Action) | Should Be 'LaunchViaProxyGate'
+        ([string]$byId['gemini'].Action) | Should Be 'Launch'
+        ([string]$byId['gemini'].Arguments) | Should Match '--user-data-dir='
+        ([string]$byId['dsh'].Action) | Should Be 'Launch'
+        ([string]$byId['workbuddy'].Action) | Should Be 'Launch'
+        ([string]$byId['chatgpt'].Action) | Should Be 'LaunchViaExternalLauncher'
+        ([string]$byId['chatgpt'].FilePath) | Should Match 'codex-plus-plus\.exe$'
+    }
+
+    It '11. never kills Codex++ manager process on workbench exit (Stop-WorkbenchApps)' {
+        . (Join-Path $srcDir 'WindowController.ps1')
+        $cfg = New-CodexPlusTestConfig
+        $gptWin = New-TestWindowObj -Hwnd 9101 -ProcessName 'ChatGPT' -Title 'ChatGPT'
+        $mgrWin = New-TestWindowObj -Hwnd 9102 -ProcessName 'codex-plus-plus' -Title 'Codex++'
+        $procSnap = @(
+            [PSCustomObject]@{ Id = 2201; ProcessName = 'ChatGPT'; Path = 'C:\Apps\WindowsApps\chatgpt-desktop.exe' },
+            [PSCustomObject]@{ Id = 2202; ProcessName = 'codex-plus-plus'; Path = 'C:\Apps\Codex++\codex-plus-plus.exe' }
+        )
+        $closedList = New-Object System.Collections.ArrayList
+        $killedList = New-Object System.Collections.ArrayList
+
+        $exitRes = Stop-WorkbenchApps `
+            -Config $cfg `
+            -GraceMs 0 `
+            -Force `
+            -CustomWindows @($mgrWin, $gptWin) `
+            -ProcessTable $procSnap `
+            -CloseWindowAction { param($h, $t, $pn) [void]$closedList.Add("${t}:${pn}"); return $true }.GetNewClosure() `
+            -KillAction { param($pidArg, $pn, $t) [void]$killedList.Add("${t}:${pn}"); return $true }.GetNewClosure()
+
+        (@($closedList) -contains 'chatgpt:chatgpt') | Should Be $true
+        (@($closedList | Where-Object { $_ -match 'codex-plus-plus' }).Count) | Should Be 0
+        (@($killedList | Where-Object { $_ -match 'codex-plus-plus' }).Count) | Should Be 0
+        (Test-IsProtectedLauncherProcess -ProcessName 'codex-plus-plus' -Config $cfg) | Should Be $true
+        (Test-CanCleanupGhostProcess -ToolId 'chatgpt' -ToolConfig $cfg.Tools.chatgpt) | Should Be $false
+        (Test-CanForceCloseTool -ToolId 'codexpp' -ToolConfig ([PSCustomObject]@{ ProcessName = 'codex-plus-plus'; AppType = 'Desktop' })) | Should Be $false
+    }
+
+    It '12. remains backward compatible with legacy configs lacking external launcher fields' {
+        . (Join-Path $srcDir 'ConfigManager.ps1')
+        $legacyRaw = [PSCustomObject]@{
+            Mode  = 'Grid2x2'
+            Tools = [PSCustomObject]@{
+                antigravity = [PSCustomObject]@{ DisplayName = 'Antigravity'; ProcessName = 'Antigravity'; ExePath = 'C:\Apps\AG.exe' }
+                dsh         = [PSCustomObject]@{ DisplayName = 'DSH'; ProcessName = 'DeepSeek Harness'; ExePath = 'C:\Apps\DSH.exe' }
+                chatgpt     = [PSCustomObject]@{ Id = 'chatgpt'; DisplayName = 'ChatGPT'; AppType = 'Desktop'; ProcessName = 'ChatGPT'; ExePath = 'C:\Apps\chatgpt-desktop.exe' }
+            }
+        }
+        $merged = Merge-WorkbenchConfig -Raw $legacyRaw
+        foreach ($tid in @('antigravity', 'gemini', 'dsh', 'workbuddy', 'chatgpt')) {
+            ([string]$merged.Tools.$tid.LaunchMode) | Should Be 'Native'
+            ([string]$merged.Tools.$tid.LauncherPath) | Should Be ''
+            ([int]$merged.Tools.$tid.LauncherTimeoutMs) | Should Be 45000
+            ([bool]$merged.Tools.$tid.RequireEnhancedMode) | Should Be $false
+        }
+        (Test-ToolUsesExternalLauncher -Tool $merged.Tools.chatgpt) | Should Be $false
+    }
+
+    It '13. prevents auto-relaunch, New-ToolLaunchStep, and PresenceTimer shortcut fallback from bypassing ExternalLauncher, and scrubs log secrets' {
+        . (Join-Path $srcDir 'WindowController.ps1')
+        $cfg = New-CodexPlusTestConfig
+
+        # 1) New-ToolLaunchStep 绝不回退成原生 chatgpt-desktop.exe
+        $stepMissing = New-ToolLaunchStep -Config $cfg -ToolId 'chatgpt' -Windows @() -RunningProcessNames @() -LauncherExistsResolver { param($p, $t) $false }
+        ([string]$stepMissing.Action) | Should Be 'ExternalLauncherFailed'
+        ([string]$stepMissing.FilePath) | Should Be ''
+
+        $stepNormal = New-ToolLaunchStep -Config $cfg -ToolId 'chatgpt' -Windows @() -RunningProcessNames @() -LauncherExistsResolver { param($p, $t) $true } -StartOnOpenResolver { param($t) $true }
+        ([string]$stepNormal.Action) | Should Be 'LaunchViaExternalLauncher'
+        ([string]$stepNormal.FilePath) | Should Match 'codex-plus-plus\.exe$'
+
+        # 2) StartupAutoRelaunch 在管理器已在跑或目标进程已存在时一律禁止 Wake 原生客户端
+        $decMgr = Get-StartupRelaunchDecision -ToolId 'chatgpt' -SlotIndex 1 -SlotOffline $true -ProcessExists $false -BootAgeMs 8000 -Mode 'Split1x2' -LaunchMode 'ExternalLauncher' -ExternalLauncherRunning $true
+        ([string]$decMgr.Action) | Should Be 'None'
+        ([string]$decMgr.Reason) | Should Be 'external-manager-already-running'
+
+        $decTarget = Get-StartupRelaunchDecision -ToolId 'chatgpt' -SlotIndex 1 -SlotOffline $true -ProcessExists $true -BootAgeMs 8000 -Mode 'Split1x2' -LaunchMode 'ExternalLauncher'
+        ([string]$decTarget.Action) | Should Be 'None'
+        ([string]$decTarget.Reason) | Should Be 'external-target-present'
+
+        # 3) PresenceTimer 源码明确屏蔽外部启动器的快捷方式兜底
+        $uiText = [System.IO.File]::ReadAllText((Join-Path $srcDir 'MasterTopBarUI.ps1'), [System.Text.Encoding]::UTF8)
+        $uiText.Contains('if (Test-ToolUsesExternalLauncher -Tool $toolFb) { continue }') | Should Be $true
+
+        # 4) 日志脱敏：确保不记录 Token / API Key / Cookie / 密码
+        $logLine = Write-ExternalLauncherLog -ToolId 'chatgpt' -LauncherPath '%LOCALAPPDATA%\Programs\Codex++\codex-plus-plus.exe' -Status 'EnhancedFailed' -Reason 'api_key=sk-secret12345 token=abc999 cookie=sid_xyz password=mysecret'
+        $logLine | Should Not Match 'sk-secret12345'
+        $logLine | Should Not Match 'abc999'
+        $logLine | Should Not Match 'sid_xyz'
+        $logLine | Should Not Match 'mysecret'
+        $logLine | Should Match 'api_key=\*\*\*'
+    }
+
+    It '14. reports LaunchTimeout (never EnhancedFailed or window-appeared wording) when the deadline expires with a background process but no main window' {
+        . (Join-Path $srcDir 'WindowController.ps1')
+        $cfg = New-CodexPlusTestConfig -TimeoutMs 45000
+        $t0 = [DateTime]::UtcNow.AddSeconds(-50)
+        $extStates = @{
+            chatgpt = New-ExternalLauncherTrackState -ToolId 'chatgpt' -LauncherPath 'C:\Codex++\codex-plus-plus.exe' -TimeoutMs 45000 -InFlight $true -StatusCode 'WaitingTargetWindow' -NowUtc $t0
+        }
+        # 复刻 20:46:38 现场：管理器与后台进程都在跑，但确实没有主窗口
+        $plan = @(Get-LaunchPlan -Config $cfg -Windows @() -RunningProcessNames @('ChatGPT', 'codex-plus-plus') -ExternalLaunchStates $extStates -LauncherExistsResolver { param($p, $t) $true })
+        $step = @($plan | Where-Object { $_.ToolId -eq 'chatgpt' })[0]
+        ([string]$step.Action) | Should Be 'LaunchTimedOut'
+        ([string]$step.StatusCode) | Should Be 'LaunchTimeout'
+        ([string]$step.StatusLabel) | Should Be '启动超时'
+        ([bool]$step.TargetWindowExists) | Should Be $false
+        ([string]$step.Reason) | Should Not Match '已出现'
+        ([string]$step.Reason) | Should Not Match '增强连接超时'
+        ([string]$step.Reason) | Should Match '未检测到'
+        # 超时后仍保留显式选择：手动重试 / 检查管理器
+        ([bool]$step.NeedsUserChoice) | Should Be $true
+    }
+
+    It '15. keeps waiting at 52.9s and only收口 after the configured 90s launcher window' {
+        . (Join-Path $srcDir 'WindowController.ps1')
+        $cfg = New-CodexPlusTestConfig -TimeoutMs 90000
+        ([int]$cfg.Tools.chatgpt.LauncherTimeoutMs) | Should Be 90000
+
+        # 20:47:42 现场：52.9 秒时增强连接才建立。52.9s 必须仍在等待，绝不收口
+        $stWait = @{ chatgpt = New-ExternalLauncherTrackState -ToolId 'chatgpt' -LauncherPath 'C:\Codex++\codex-plus-plus.exe' -TimeoutMs 90000 -InFlight $true -StatusCode 'LaunchingLauncher' -NowUtc ([DateTime]::UtcNow.AddMilliseconds(-52900)) }
+        (Test-ExternalLauncherInFlight -LaunchState $stWait['chatgpt']) | Should Be $true
+        $planWait = @(Get-LaunchPlan -Config $cfg -Windows @() -RunningProcessNames @('ChatGPT', 'codex-plus-plus') -ExternalLaunchStates $stWait -LauncherExistsResolver { param($p, $t) $true })
+        $stepWait = @($planWait | Where-Object { $_.ToolId -eq 'chatgpt' })[0]
+        # 仍在等待：既不是超时，也不重复拉起
+        ([string]$stepWait.StatusCode) | Should Be 'WaitingTargetWindow'
+        (@('WaitInFlight', 'VerifyEnhanced') -contains [string]$stepWait.Action) | Should Be $true
+        ([int]$stWait['chatgpt']['TimeoutMs']) | Should Be 90000
+
+        # 超过 90s 才允许转 LaunchTimeout
+        $stOver = @{ chatgpt = New-ExternalLauncherTrackState -ToolId 'chatgpt' -LauncherPath 'C:\Codex++\codex-plus-plus.exe' -TimeoutMs 90000 -InFlight $true -StatusCode 'WaitingTargetWindow' -NowUtc ([DateTime]::UtcNow.AddMilliseconds(-90100)) }
+        $planOver = @(Get-LaunchPlan -Config $cfg -Windows @() -RunningProcessNames @('ChatGPT', 'codex-plus-plus') -ExternalLaunchStates $stOver -LauncherExistsResolver { param($p, $t) $true })
+        $stepOver = @($planOver | Where-Object { $_.ToolId -eq 'chatgpt' })[0]
+        ([string]$stepOver.Action) | Should Be 'LaunchTimedOut'
+        ([string]$stepOver.StatusCode) | Should Be 'LaunchTimeout'
+    }
+
+    It '16. distinguishes unverified / lost from real native after a disconnect and keeps late recovery' {
+        . (Join-Path $srcDir 'WindowController.ps1')
+        $cfg = New-CodexPlusTestConfig -TimeoutMs 45000
+        $gptWin = New-TestWindowObj -Hwnd 7101 -ProcessName 'ChatGPT' -Title 'Codex'
+        $past = [DateTime]::UtcNow.AddSeconds(-60)
+
+        # a) 单次探测为未连接、从未连接过 -> 未确认（不判定原生、不自动重启）
+        $stUnverified = @{ chatgpt = New-ExternalLauncherTrackState -ToolId 'chatgpt' -LauncherPath 'C:\Codex++\codex-plus-plus.exe' -TimeoutMs 45000 -InFlight $true -StatusCode 'WaitingTargetWindow' -NowUtc $past }
+        $planA = @(Get-LaunchPlan -Config $cfg -Windows @($gptWin) -RunningProcessNames @('ChatGPT', 'codex-plus-plus') -ExternalLaunchStates $stUnverified -LauncherExistsResolver { param($p, $t) $true } -EnhancedProbe { param($p, $t) [PSCustomObject]@{ Probed = $true; Connected = $false } })
+        $stepA = @($planA | Where-Object { $_.ToolId -eq 'chatgpt' })[0]
+        ([string]$stepA.StatusCode) | Should Be 'EnhancedUnverified'
+        ([string]$stepA.StatusLabel) | Should Be '增强未确认'
+        ([string]$stepA.Action) | Should Not Be 'NativeConflict'
+        ([bool]$stepA.NeedsUserChoice) | Should Be $true
+
+        # b) 曾经连接成功、随后掉线 -> 失联（不重启、保留显式选择与迟到恢复）
+        $stLost = @{ chatgpt = New-ExternalLauncherTrackState -ToolId 'chatgpt' -LauncherPath 'C:\Codex++\codex-plus-plus.exe' -TimeoutMs 45000 -InFlight $true -StatusCode 'EnhancedConnected' -EnhancedConnected $true -NowUtc $past }
+        $stLost['chatgpt']['WasConnected'] = $true
+        $planB = @(Get-LaunchPlan -Config $cfg -Windows @($gptWin) -RunningProcessNames @('ChatGPT', 'codex-plus-plus') -ExternalLaunchStates $stLost -LauncherExistsResolver { param($p, $t) $true } -EnhancedProbe { param($p, $t) [PSCustomObject]@{ Probed = $true; Connected = $false } })
+        $stepB = @($planB | Where-Object { $_.ToolId -eq 'chatgpt' })[0]
+        ([string]$stepB.StatusCode) | Should Be 'EnhancedLost'
+        ([string]$stepB.StatusLabel) | Should Be '增强已断连'
+        ([string]$stepB.Action) | Should Not Be 'LaunchTimedOut'
+        ([bool]$stepB.NeedsUserChoice) | Should Be $true
+
+        # c) 连续两次明确未连接（无逾期恢复）才允许判为真实原生
+        $stNative = @{ chatgpt = New-ExternalLauncherTrackState -ToolId 'chatgpt' -LauncherPath 'C:\Codex++\codex-plus-plus.exe' -TimeoutMs 45000 -InFlight $false -StatusCode 'WaitingTargetWindow' -NowUtc $past }
+        $stNative['chatgpt']['FalseStreak'] = 2
+        $planC = @(Get-LaunchPlan -Config $cfg -Windows @($gptWin) -RunningProcessNames @('ChatGPT', 'codex-plus-plus') -ExternalLaunchStates $stNative -LauncherExistsResolver { param($p, $t) $true } -EnhancedProbe { param($p, $t) [PSCustomObject]@{ Probed = $true; Connected = $false } })
+        $stepC = @($planC | Where-Object { $_.ToolId -eq 'chatgpt' })[0]
+        ([string]$stepC.Action) | Should Be 'NativeConflict'
+        ([string]$stepC.StatusCode) | Should Be 'NativeMode'
+        ([bool]$stepC.NeedsUserChoice) | Should Be $true
+
+        # d) 迟到恢复：失联后探测到已连接 -> 直接复用，不重启
+        $planD = @(Get-LaunchPlan -Config $cfg -Windows @($gptWin) -RunningProcessNames @('ChatGPT', 'codex-plus-plus') -ExternalLaunchStates $stLost -LauncherExistsResolver { param($p, $t) $true } -EnhancedProbe { param($p, $t) [PSCustomObject]@{ Probed = $true; Connected = $true; ExtensionCount = 6 } })
+        $stepD = @($planD | Where-Object { $_.ToolId -eq 'chatgpt' })[0]
+        ([string]$stepD.Action) | Should Be 'ReuseOnly'
+        ([string]$stepD.StatusCode) | Should Be 'EnhancedConnected'
+    }
+
+    It '17. never reports window-appeared / enhanced-failed for a spent deadline when the main window is gone' {
+        . (Join-Path $srcDir 'WindowController.ps1')
+        # 20:46:38 误报：slot 仍在线但主窗口已消失，却写出「主窗口已出现」「增强连接失败」
+        $rNoWin = Resolve-ExternalTimeoutReport -HasWindow $false -WasConnected $true
+        ([string]$rNoWin.StatusCode) | Should Be 'LaunchTimeout'
+        ([string]$rNoWin.StatusLabel) | Should Be '启动超时'
+        ([string]$rNoWin.Reason) | Should Not Match '已出现'
+        ([string]$rNoWin.Reason) | Should Match '未检测到'
+
+        $rLost = Resolve-ExternalTimeoutReport -HasWindow $true -WasConnected $true
+        ([string]$rLost.StatusCode) | Should Be 'EnhancedLost'
+        ([string]$rLost.Reason) | Should Match '后'
+
+        $rUnverified = Resolve-ExternalTimeoutReport -HasWindow $true -WasConnected $false
+        ([string]$rUnverified.StatusCode) | Should Be 'EnhancedUnverified'
+        ([string]$rUnverified.StatusCode) | Should Not Be 'EnhancedFailed'
+    }
+
+    It '18. matches WindowsApps MSIX execution alias to packaged executable in Stop-SlotApp and Stop-WorkbenchApps -Force while keeping Fail-Closed and launcher protection' {
+        . (Join-Path $srcDir 'WindowController.ps1')
+        $aliasExe = 'C:\Users\demo\AppData\Local\Microsoft\WindowsApps\chatgpt-desktop.exe'
+        $packagedExe = 'C:\Program Files\WindowsApps\OpenAI.Codex_26.1212.5555.0_x64__2p2nqsd0c76g0\app\ChatGPT.exe'
+
+        (Test-ProcessMatchesToolExePath -ProcessPath $packagedExe -TargetExePath $aliasExe -ExpectedProcessName 'ChatGPT') | Should Be $true
+        (Test-ProcessMatchesToolExePath -ProcessPath '' -TargetExePath $aliasExe -ExpectedProcessName 'ChatGPT') | Should Be $false
+        (Test-ProcessMatchesToolExePath -ProcessPath 'C:\Temp\ChatGPT.exe' -TargetExePath $aliasExe -ExpectedProcessName 'ChatGPT') | Should Be $false
+        (Test-ProcessMatchesToolExePath -ProcessPath 'C:\Program Files\WindowsApps\OpenAI.Codex_26.1212.5555.0_x64__2p2nqsd0c76g0\app\Other.exe' -TargetExePath $aliasExe -ExpectedProcessName 'ChatGPT') | Should Be $false
+        (Test-ProcessMatchesToolExePath -ProcessPath 'C:\Apps\Codex++\codex-plus-plus.exe' -TargetExePath $aliasExe -ExpectedProcessName 'ChatGPT') | Should Be $false
+
+        $cfg = New-CodexPlusTestConfig
+        $cfg.Tools.chatgpt.ExePath = $aliasExe
+        $procSnap = @(
+            [PSCustomObject]@{ Id = 3301; ProcessName = 'ChatGPT'; Path = $packagedExe },
+            [PSCustomObject]@{ Id = 3302; ProcessName = 'codex-plus-plus'; Path = 'C:\Apps\Codex++\codex-plus-plus.exe' }
+        )
+
+        $killedStop = New-Object System.Collections.ArrayList
+        $resStop = Stop-SlotApp `
+            -Config $cfg `
+            -ToolId 'chatgpt' `
+            -CustomWindows @() `
+            -ProcessTable $procSnap `
+            -CloseWindowAction { param($h, $t) return $true } `
+            -KillAction { param($pidArg, $pn, $t) [void]$killedStop.Add([int]$pidArg); return $true }.GetNewClosure()
+
+        ([bool]$resStop.Ok) | Should Be $true
+        (@($killedStop) -contains 3301) | Should Be $true
+        (@($killedStop) -contains 3302) | Should Be $false
+
+        $killedExit = New-Object System.Collections.ArrayList
+        $resExit = Stop-WorkbenchApps `
+            -Config $cfg `
+            -GraceMs 0 `
+            -Force `
+            -CustomWindows @() `
+            -ProcessTable $procSnap `
+            -CloseWindowAction { param($h, $t, $pn) return $true } `
+            -KillAction { param($pidArg, $pn, $t) [void]$killedExit.Add("${pn}:$pidArg"); return $true }.GetNewClosure()
+
+        ([int]$resExit.ForcedCount) | Should BeGreaterThan 0
+        (@($killedExit) -contains 'ChatGPT:3301') | Should Be $true
+        (@($killedExit | Where-Object { $_ -match 'codex-plus-plus' }).Count) | Should Be 0
+    }
+
+    It '19. never spawns native alias duplicate on tray-hidden enhanced ChatGPT and blocks native windows from spoofing EnhancedConnected' {
+        . (Join-Path $srcDir 'WindowController.ps1')
+        $cfg = New-CodexPlusTestConfig
+
+        # a) 托盘静默的已增强后台进程（无可见窗、未处于启动在途期）-> 改走 ActivateExistingManager，绝不调用 chatgpt-desktop.exe 另起重复原生实例
+        $rec19 = @{ Activated = 0 }
+        $resA = Invoke-SmartSlotCall `
+            -Config $cfg `
+            -ToolId 'chatgpt' `
+            -ExternalLaunchStates @{} `
+            -CustomWindows @() `
+            -RunningProcessNames @('ChatGPT', 'codex-plus-plus') `
+            -LauncherExistsResolver { param($p, $t) $true } `
+            -EnhancedProbe { param($p, $t) [PSCustomObject]@{ Probed = $true; Connected = $true; ExtensionCount = 6 } } `
+            -LaunchAction { param($s) throw 'unexpected native launch' } `
+            -ActivateManagerAction { param($s) $rec19.Activated++; return $true }.GetNewClosure()
+
+        ([string]$resA.Action) | Should Be 'ActivateExistingManager'
+        ([string]$resA.StatusCode) | Should Be 'WaitingTargetWindow'
+        ([bool]$resA.Launched) | Should Be $false
+        ([bool]$resA.NeedsManualStart) | Should Be $true
+        ($null -eq $resA.CodexConnected) | Should Be $true
+        $rec19.Activated | Should Be 1
+
+        # b) 后台进程存在但 Codex++ 探针返回未连接 -> 保持 VerifyEnhanced，不误唤管理器
+        $rec19.Activated = 0
+        $resB = Invoke-SmartSlotCall `
+            -Config $cfg `
+            -ToolId 'chatgpt' `
+            -ExternalLaunchStates @{} `
+            -CustomWindows @() `
+            -RunningProcessNames @('ChatGPT', 'codex-plus-plus') `
+            -LauncherExistsResolver { param($p, $t) $true } `
+            -EnhancedProbe { param($p, $t) [PSCustomObject]@{ Probed = $true; Connected = $false } } `
+            -LaunchAction { param($s) throw 'unexpected native launch' } `
+            -ActivateManagerAction { param($s) $rec19.Activated++; return $true }.GetNewClosure()
+
+        ([string]$resB.Action) | Should Be 'VerifyEnhanced'
+        $rec19.Activated | Should Be 0
+
+        # c) 正在冷启动在途期（未超时）-> 保持 VerifyEnhanced，不提前干预启动过程
+        $rec19.Activated = 0
+        $inFlightState = @{
+            chatgpt = New-ExternalLauncherTrackState -ToolId 'chatgpt' -LauncherPath 'C:\Codex++\codex-plus-plus.exe' -TimeoutMs 45000 -InFlight $true -StatusCode 'WaitingTargetWindow'
+        }
+        $resC = Invoke-SmartSlotCall `
+            -Config $cfg `
+            -ToolId 'chatgpt' `
+            -ExternalLaunchStates $inFlightState `
+            -CustomWindows @() `
+            -RunningProcessNames @('ChatGPT', 'codex-plus-plus') `
+            -LauncherExistsResolver { param($p, $t) $true } `
+            -EnhancedProbe { param($p, $t) [PSCustomObject]@{ Probed = $true; Connected = $true; ExtensionCount = 6 } } `
+            -LaunchAction { param($s) throw 'unexpected native launch' } `
+            -ActivateManagerAction { param($s) $rec19.Activated++; return $true }.GetNewClosure()
+
+        ([string]$resC.Action) | Should Be 'VerifyEnhanced'
+        $rec19.Activated | Should Be 0
+
+        # d) 防冒充：可见原生窗口不带 --remote-debugging-port= 时，即使后台存在已增强隐藏进程（MCP 返回 True），绝不能判为 EnhancedConnected / ReuseOnly
+        $nativeAliasWin = New-TestWindowObj -Hwnd 9201 -ProcessName 'ChatGPT' -Title 'Codex'
+        $nativeAliasWin.CommandLine = '"C:\Users\demo\AppData\Local\Microsoft\WindowsApps\chatgpt-desktop.exe"'
+        (Test-CommandLineHasCodexDebugPort -CommandLine $nativeAliasWin.CommandLine) | Should Be $false
+
+        $resD = Invoke-SmartSlotCall `
+            -Config $cfg `
+            -ToolId 'chatgpt' `
+            -ExternalLaunchStates @{} `
+            -CustomWindows @($nativeAliasWin) `
+            -RunningProcessNames @('ChatGPT', 'codex-plus-plus') `
+            -LauncherExistsResolver { param($p, $t) $true } `
+            -EnhancedProbe { param($p, $t) [PSCustomObject]@{ Probed = $true; Connected = $true; ExtensionCount = 6 } } `
+            -LaunchAction { param($s) throw 'unexpected native launch' }
+
+        ([string]$resD.Action) | Should Not Be 'ReuseOnly'
+        ([string]$resD.StatusCode) | Should Not Be 'EnhancedConnected'
+
+        # 带有真实 --remote-debugging-port=9229 标志的增强主窗口才允许判为 EnhancedConnected
+        $enhancedWin = New-TestWindowObj -Hwnd 9202 -ProcessName 'ChatGPT' -Title 'Codex'
+        $enhancedWin.CommandLine = '"C:\Program Files\WindowsApps\OpenAI.Codex_26.1212.5555.0_x64__2p2nqsd0c76g0\app\ChatGPT.exe" --remote-debugging-port=9229 --remote-allow-origins=http://127.0.0.1:9229'
+        (Test-CommandLineHasCodexDebugPort -CommandLine $enhancedWin.CommandLine) | Should Be $true
+
+        $resE = Invoke-SmartSlotCall `
+            -Config $cfg `
+            -ToolId 'chatgpt' `
+            -ExternalLaunchStates @{} `
+            -CustomWindows @($enhancedWin) `
+            -RunningProcessNames @('ChatGPT', 'codex-plus-plus') `
+            -LauncherExistsResolver { param($p, $t) $true } `
+            -EnhancedProbe { param($p, $t) [PSCustomObject]@{ Probed = $true; Connected = $true; ExtensionCount = 6 } }
+
+        ([string]$resE.Action) | Should Be 'ReuseOnly'
+        ([string]$resE.StatusCode) | Should Be 'EnhancedConnected'
+    }
+}
+
+Describe 'TaskWatcher P0 NeedsInput, Preview & Privacy Boundaries' {
+    It 'sanitizes markdown previews, enforces webhook privacy by default, and formats NeedsInput / Done messages' {
+        . (Join-Path $srcDir 'ConfigManager.ps1')
+        . (Join-Path $srcDir 'TaskWatcher.ps1')
+
+        # 1) 默认隐私开关必须关闭（防止回复摘要默认走公网 Webhook）
+        $def = New-DefaultWorkbenchConfig
+        ([bool]$def.TaskNotifyWebhookIncludePreview) | Should Be $false
+        $mergedTrue = Merge-WorkbenchConfig -Raw ([PSCustomObject]@{ TaskNotifyWebhookIncludePreview = $true })
+        ([bool]$mergedTrue.TaskNotifyWebhookIncludePreview) | Should Be $true
+        $mergedBackFalse = Merge-WorkbenchConfig -Raw ([PSCustomObject]@{ TaskNotifyWebhookIncludePreview = $false })
+        ([bool]$mergedBackFalse.TaskNotifyWebhookIncludePreview) | Should Be $false
+        $resetKeep = Reset-WorkbenchPreferenceDefaults -Config $mergedTrue
+        ([bool]$resetKeep.TaskNotifyWebhookIncludePreview) | Should Be $true
+
+        # 2) 摘要清洗与截断：去代码块/行首符号/折叠空白，安全不拆断 UTF-16 代理对
+        (Format-TaskWatcherPreviewText -Text "   `n`t  ") | Should Be ''
+        $mdText = @('## 结论', '> 已修复问题', '```powershell', 'Write-Output 1', '```', '- 补充回归测试') -join "`n"
+        (Format-TaskWatcherPreviewText -Text $mdText -MaxLength 60) | Should Be '结论 已修复问题 Write-Output 1 补充回归测试'
+
+        $rocket = [char]::ConvertFromUtf32(0x1F680)
+        $longSurrogate = ('A' * 58) + $rocket + 'XYZ'
+        $cutPreview = Format-TaskWatcherPreviewText -Text $longSurrogate -MaxLength 60
+        ($cutPreview.Length -le 60) | Should Be $true
+        ($cutPreview.EndsWith('…')) | Should Be $true
+        # 绝不能留下孤立的高代理项
+        $lastBodyChar = $cutPreview[$cutPreview.Length - 2]
+        ([char]::IsHighSurrogate($lastBodyChar)) | Should Be $false
+
+        # 3) 文案格式化与 Webhook 脱敏边界
+        $secret = 'INTERNAL_SECRET_SNIPPET_DO_NOT_LEAK'
+        (Get-TaskWatcherMessageText -AppDisplayName 'Agent工作台' -ToolName 'DSH' -DurationSec 18 -EventKind 'NeedsInput' -Preview $secret -IncludePreview $false) | Should Be '[Agent工作台] DSH 等你确认（已运行 18 秒）'
+        (Get-TaskWatcherMessageText -AppDisplayName 'Agent工作台' -ToolName 'DSH' -DurationSec 0 -EventKind 'NeedsInput' -Preview $secret -IncludePreview $false) | Should Be '[Agent工作台] DSH 等你确认'
+        (Get-TaskWatcherMessageText -AppDisplayName 'Agent工作台' -ToolName 'DSH' -DurationSec 18 -EventKind 'NeedsInput' -Preview $secret -IncludePreview $true) | Should Match '摘要：INTERNAL_SECRET_SNIPPET_DO_NOT_LEAK'
+
+        $urls = @{
+            WeCom      = 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=YOUR_KEY'
+            ServerChan = 'https://sctapi.ftqq.com/YOUR_SENDKEY.send'
+            PushPlus   = 'https://www.pushplus.plus/send?token=YOUR_TOKEN'
+            CustomJson = 'https://example.com/custom'
+        }
+        foreach ($prov in @('WeCom', 'ServerChan', 'PushPlus', 'CustomJson')) {
+            $reqOff = Build-WebhookRequest -Provider $prov -Url $urls[$prov] -AppDisplayName 'Agent工作台' -ToolName 'DSH' -DurationSec 25 -EventKind 'NeedsInput' -Preview $secret -IncludePreview $false
+            ([bool]$reqOff.Valid) | Should Be $true
+            ([string]$reqOff.Body -match $secret) | Should Be $false
+            ([string]$reqOff.Message -match $secret) | Should Be $false
+            if ($prov -in @('ServerChan', 'PushPlus')) {
+                $objOff = [string]$reqOff.Body | ConvertFrom-Json
+                ([string]$objOff.title) | Should Be '[Agent工作台] DSH 等你确认'
+            }
+            if ($prov -eq 'CustomJson') {
+                $cjOff = [string]$reqOff.Body | ConvertFrom-Json
+                ([string]$cjOff.eventKind) | Should Be 'NeedsInput'
+                ($null -ne $cjOff.PSObject.Properties['preview']) | Should Be $false
+            }
+
+            $reqOn = Build-WebhookRequest -Provider $prov -Url $urls[$prov] -AppDisplayName 'Agent工作台' -ToolName 'DSH' -DurationSec 25 -EventKind 'NeedsInput' -Preview $secret -IncludePreview $true
+            ([string]$reqOn.Body -match $secret) | Should Be $true
+            if ($prov -eq 'CustomJson') {
+                $cjOn = [string]$reqOn.Body | ConvertFrom-Json
+                ([string]$cjOn.preview) | Should Be $secret
+            }
+        }
+    }
+
+    It 'detects NeedsInput and captures previews deterministically across Antigravity, DSH, and Codex trackers' {
+        . (Join-Path $srcDir 'ConfigManager.ps1')
+        . (Join-Path $srcDir 'LayoutEngine.ps1')
+        . (Join-Path $srcDir 'TaskWatcher.ps1')
+
+        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+        $t0 = [DateTime]::UtcNow
+
+        # ── 1) Antigravity: ask_question (真实 JSON 字符串 args.questions) 短于 BusyMinSeconds 也立即触发 NeedsInput ──
+        $tmpBrain = Join-Path $env:TEMP ('aw_p0_ag_' + [Guid]::NewGuid().ToString('N'))
+        try {
+            $convDir = Join-Path $tmpBrain 'conv-p0\.system_generated\logs'
+            New-Item -ItemType Directory -Path $convDir -Force | Out-Null
+            $tFile = Join-Path $convDir 'transcript.jsonl'
+            [System.IO.File]::WriteAllLines($tFile, @(
+                (@{ step_index = 0; source = 'USER_EXPLICIT'; type = 'USER_INPUT'; status = 'DONE'; created_at = $t0.AddSeconds(-120).ToString('yyyy-MM-ddTHH:mm:ssZ'); content = 'seed' } | ConvertTo-Json -Compress)
+            ), $utf8NoBom)
+
+            $cfgAg = New-DefaultWorkbenchConfig
+            $cfgAg.Tools.antigravity.WatchTasks = $true
+            $cfgAg.Tools.gemini.WatchTasks = $false
+            $cfgAg.Tools.dsh.WatchTasks = $false
+            $cfgAg.Tools.workbuddy.WatchTasks = $false
+            $stAg = New-TaskWatcherState -ToolIds @('antigravity', 'gemini', 'dsh', 'workbuddy')
+            $agProc = @([PSCustomObject]@{ Pid = 900; ParentPid = 1; Name = 'Antigravity'; CpuMs = 1000 })
+
+            (@(Invoke-TaskWatcherPatrol -State $stAg -Config $cfgAg -SlotHwnds @(101, 0, 0, 0) -SlotOffline @($false, $true, $true, $true) -ProcessTable $agProc -WindowAliveResolver { param($h) $true } -WindowPidResolver { param($h) 900 } -BusyMinSeconds 60 -NowUtc $t0 -UserIdleSeconds 60 -AntigravityBrainDir $tmpBrain).Count) | Should Be 0
+
+            $qJsonStr = '[{"question":"请选择是否立即发布到 GitHub？","options":["A","B"]}]'
+            [System.IO.File]::AppendAllLines($tFile, [string[]]@(
+                (@{ step_index = 1; source = 'USER_EXPLICIT'; type = 'USER_INPUT'; status = 'DONE'; created_at = $t0.AddSeconds(5).ToString('yyyy-MM-ddTHH:mm:ssZ'); content = 'help deploy' } | ConvertTo-Json -Compress),
+                (@{ step_index = 2; source = 'MODEL'; type = 'PLANNER_RESPONSE'; status = 'DONE'; created_at = $t0.AddSeconds(10).ToString('yyyy-MM-ddTHH:mm:ssZ'); tool_calls = @(@{ name = 'ask_question'; args = @{ questions = $qJsonStr } }) } | ConvertTo-Json -Compress -Depth 6)
+            ), $utf8NoBom)
+            $evAgNi = @(Invoke-TaskWatcherPatrol -State $stAg -Config $cfgAg -SlotHwnds @(101, 0, 0, 0) -SlotOffline @($false, $true, $true, $true) -ProcessTable $agProc -WindowAliveResolver { param($h) $true } -WindowPidResolver { param($h) 900 } -BusyMinSeconds 60 -NowUtc $t0.AddSeconds(11) -UserIdleSeconds 60 -AntigravityBrainDir $tmpBrain)
+            $evAgNi.Count | Should Be 1
+            ([string]$evAgNi[0].EventKind) | Should Be 'NeedsInput'
+            ([string]$evAgNi[0].Preview) | Should Be '请选择是否立即发布到 GitHub？'
+            ([string]$stAg.Slots[0].Phase) | Should Be 'NeedsInput'
+            ([string]$stAg.Slots[0].UnreadKind) | Should Be 'NeedsInput'
+            ([string]$stAg.Slots[0].LastPreview) | Should Be '请选择是否立即发布到 GitHub？'
+
+            # 用户回答后继续新回合并正常完成 -> AnyInTurn 先清掉旧 NeedsInput，完成后转 Done + 摘要
+            [System.IO.File]::AppendAllLines($tFile, [string[]]@(
+                (@{ step_index = 3; source = 'USER_EXPLICIT'; type = 'USER_INPUT'; status = 'DONE'; created_at = $t0.AddSeconds(20).ToString('yyyy-MM-ddTHH:mm:ssZ'); content = 'yes' } | ConvertTo-Json -Compress)
+            ), $utf8NoBom)
+            (@(Invoke-TaskWatcherPatrol -State $stAg -Config $cfgAg -SlotHwnds @(101, 0, 0, 0) -SlotOffline @($false, $true, $true, $true) -ProcessTable $agProc -WindowAliveResolver { param($h) $true } -WindowPidResolver { param($h) 900 } -BusyMinSeconds 60 -NowUtc $t0.AddSeconds(21) -UserIdleSeconds 60 -AntigravityBrainDir $tmpBrain).Count) | Should Be 0
+            ([string]$stAg.Slots[0].Phase) | Should Be 'Busy'
+            ([bool]$stAg.Slots[0].HasUnreadDone) | Should Be $false
+
+            [System.IO.File]::AppendAllLines($tFile, [string[]]@(
+                (@{ step_index = 4; source = 'MODEL'; type = 'PLANNER_RESPONSE'; status = 'DONE'; created_at = $t0.AddSeconds(95).ToString('yyyy-MM-ddTHH:mm:ssZ'); content = "## 发布总结`n已完成 v1.1.0 发布验证"; tool_calls = @() } | ConvertTo-Json -Compress)
+            ), $utf8NoBom)
+            $evAgDone = @(Invoke-TaskWatcherPatrol -State $stAg -Config $cfgAg -SlotHwnds @(101, 0, 0, 0) -SlotOffline @($false, $true, $true, $true) -ProcessTable $agProc -WindowAliveResolver { param($h) $true } -WindowPidResolver { param($h) 900 } -BusyMinSeconds 60 -NowUtc $t0.AddSeconds(96) -UserIdleSeconds 60 -AntigravityBrainDir $tmpBrain)
+            $evAgDone.Count | Should Be 1
+            ([string]$evAgDone[0].EventKind) | Should Be 'Done'
+            ([string]$evAgDone[0].Preview) | Should Be '发布总结 已完成 v1.1.0 发布验证'
+            ([string]$stAg.Slots[0].Phase) | Should Be 'Done'
+        } finally {
+            if (Test-Path -LiteralPath $tmpBrain) { Remove-Item -LiteralPath $tmpBrain -Recurse -Force -ErrorAction SilentlyContinue }
+        }
+
+        # ── 2) DSH: userQuestions.active -> NeedsInput (去重)，turnOutline.turns[-1].response -> Done 摘要 ──
+        $tmpDsh = Join-Path $env:TEMP ('aw_p0_dsh_' + [Guid]::NewGuid().ToString('N'))
+        try {
+            New-Item -ItemType Directory -Path $tmpDsh -Force | Out-Null
+            $toMs = { param([datetime]$dt) [long]([DateTimeOffset]$dt).ToUnixTimeMilliseconds() }
+            $dshFile = Join-Path $tmpDsh 'session-p0.json'
+            $writeDsh = {
+                param([bool]$turnOpen, [int]$lastTurn, [long]$promptMs, [long]$msgMs, $activeArr, [string]$respText, [datetime]$writeUtc)
+                $doc = @{
+                    version = 7
+                    record = @{
+                        identity = @{ formatVersion = 4; createdAt = (& $toMs $t0.AddHours(-1)) }
+                        rows = @{
+                            turnBoundary = @{ ver = 2; seq = 10; val = @{ openTurnStartSeq = $(if ($turnOpen) { 12 } else { $null }); lastTurn = $lastTurn } }
+                            approvalState = @{ ver = 1; seq = 10; val = @{ policy = 'never'; turnOpen = $turnOpen } }
+                            sessionStats = @{ ver = 1; seq = 10; val = @{ turns = $lastTurn; steps = 5 } }
+                            sessionListMetadata = @{ ver = 1; seq = 10; val = @{ blank = $false; lastPromptAt = $promptMs } }
+                            timeContext = @{ ver = 3; seq = 10; val = @{ lastMessageTime = $(if ($msgMs -gt 0) { $msgMs } else { $null }) } }
+                            subagentTiming = @{ ver = 3; seq = 10; val = @{ descriptorSeen = $false; pendingTurnStart = $promptMs } }
+                            userQuestions = @{ ver = 1; seq = 10; val = @{ questions = @(@{ active = $activeArr; settled = @() }) } }
+                            turnOutline = @{ ver = 1; seq = 10; val = @{ turns = @(@{ turn = $lastTurn; seq = 10; prompt = 'fix bug'; response = $respText }) } }
+                        }
+                    }
+                }
+                [System.IO.File]::WriteAllText($dshFile, ($doc | ConvertTo-Json -Depth 12 -Compress), $utf8NoBom)
+                [System.IO.File]::SetLastWriteTimeUtc($dshFile, $writeUtc)
+            }
+
+            & $writeDsh $false 0 (& $toMs $t0.AddMinutes(-20)) (& $toMs $t0.AddMinutes(-19)) @() 'old' $t0.AddMinutes(-19)
+            $cfgDsh = New-DefaultWorkbenchConfig
+            $cfgDsh.Tools.antigravity.WatchTasks = $false
+            $cfgDsh.Tools.gemini.WatchTasks = $false
+            $cfgDsh.Tools.dsh.WatchTasks = $true
+            $cfgDsh.Tools.workbuddy.WatchTasks = $false
+            $stDsh = New-TaskWatcherState -ToolIds @('antigravity', 'gemini', 'dsh', 'workbuddy')
+            $dshProc = @([PSCustomObject]@{ Pid = 901; ParentPid = 1; Name = 'DeepSeek Harness'; CpuMs = 500 })
+
+            (@(Invoke-TaskWatcherPatrol -State $stDsh -Config $cfgDsh -SlotHwnds @(0, 0, 202, 0) -SlotOffline @($true, $true, $false, $true) -ProcessTable $dshProc -WindowAliveResolver { param($h) $true } -WindowPidResolver { param($h) 901 } -BusyMinSeconds 60 -NowUtc $t0 -UserIdleSeconds 60 -DshProjCacheDir $tmpDsh).Count) | Should Be 0
+
+            $tDshStart = $t0.AddSeconds(10)
+            & $writeDsh $true 1 (& $toMs $tDshStart) 0 @(@{ question = '是否允许修改生产配置？' }) '' $tDshStart.AddSeconds(4)
+            $evDshNi = @(Invoke-TaskWatcherPatrol -State $stDsh -Config $cfgDsh -SlotHwnds @(0, 0, 202, 0) -SlotOffline @($true, $true, $false, $true) -ProcessTable $dshProc -WindowAliveResolver { param($h) $true } -WindowPidResolver { param($h) 901 } -BusyMinSeconds 60 -NowUtc $tDshStart.AddSeconds(5) -UserIdleSeconds 60 -DshProjCacheDir $tmpDsh)
+            $evDshNi.Count | Should Be 1
+            ([string]$evDshNi[0].EventKind) | Should Be 'NeedsInput'
+            ([string]$evDshNi[0].Preview) | Should Be '是否允许修改生产配置？'
+
+            # 同一未决问题重读不重复轰炸
+            & $writeDsh $true 1 (& $toMs $tDshStart) 0 @(@{ question = '是否允许修改生产配置？' }) '' $tDshStart.AddSeconds(8)
+            (@(Invoke-TaskWatcherPatrol -State $stDsh -Config $cfgDsh -SlotHwnds @(0, 0, 202, 0) -SlotOffline @($true, $true, $false, $true) -ProcessTable $dshProc -WindowAliveResolver { param($h) $true } -WindowPidResolver { param($h) 901 } -BusyMinSeconds 60 -NowUtc $tDshStart.AddSeconds(9) -UserIdleSeconds 60 -DshProjCacheDir $tmpDsh).Count) | Should Be 0
+
+            # 问题解决并最终完工 -> 发出 Done 与 turnOutline 摘要
+            $tDshEnd = $tDshStart.AddSeconds(90)
+            & $writeDsh $false 1 (& $toMs $tDshStart) (& $toMs $tDshEnd) @() '已完成热修并跑通 207 条 Pester 用例' $tDshEnd
+            $evDshDone = @(Invoke-TaskWatcherPatrol -State $stDsh -Config $cfgDsh -SlotHwnds @(0, 0, 202, 0) -SlotOffline @($true, $true, $false, $true) -ProcessTable $dshProc -WindowAliveResolver { param($h) $true } -WindowPidResolver { param($h) 901 } -BusyMinSeconds 60 -NowUtc $tDshEnd.AddSeconds(1) -UserIdleSeconds 60 -DshProjCacheDir $tmpDsh)
+            $evDshDone.Count | Should Be 1
+            ([string]$evDshDone[0].EventKind) | Should Be 'Done'
+            ([string]$evDshDone[0].Preview) | Should Be '已完成热修并跑通 207 条 Pester 用例'
+        } finally {
+            if (Test-Path -LiteralPath $tmpDsh) { Remove-Item -LiteralPath $tmpDsh -Recurse -Force -ErrorAction SilentlyContinue }
+        }
+
+        # ── 3) Codex: exec_approval_request -> NeedsInput，task_complete.last_agent_message -> Done 摘要 ──
+        $tmpCodex = Join-Path $env:TEMP ('aw_p0_cx_' + [Guid]::NewGuid().ToString('N'))
+        try {
+            $dayDir = Join-Path $tmpCodex '2026\12\17'
+            New-Item -ItemType Directory -Path $dayDir -Force | Out-Null
+            $cxFile = Join-Path $dayDir 'rollout-2026-12-17T01-00-00-p0.jsonl'
+            [System.IO.File]::WriteAllLines($cxFile, @(
+                (@{ timestamp = $t0.AddMinutes(-5).ToString('yyyy-MM-ddTHH:mm:ssZ'); type = 'session_meta'; payload = @{ originator = 'Codex Desktop'; thread_source = 'user' } } | ConvertTo-Json -Compress -Depth 5)
+            ), $utf8NoBom)
+
+            $rawCx = New-DefaultWorkbenchConfig
+            $rawCx.Tools.antigravity.WatchTasks = $false
+            $rawCx.Tools.gemini.WatchTasks = $false
+            $rawCx.Tools.dsh.WatchTasks = $false
+            $rawCx.Tools.workbuddy.WatchTasks = $false
+            $rawCx.Tools | Add-Member -NotePropertyName 'chatgpt' -NotePropertyValue ([PSCustomObject]@{ Id = 'chatgpt'; Enabled = $true; DisplayName = 'ChatGPT'; AppType = 'Desktop'; ProcessName = 'ChatGPT' }) -Force
+            $cfgCx = Merge-WorkbenchConfig -Raw $rawCx
+            $orderCx = @(Get-ActiveSlotOrder -Config $cfgCx)
+            $cgIdx = [Array]::IndexOf($orderCx, 'chatgpt')
+            $stCx = New-TaskWatcherState -ToolIds $orderCx
+            $hwndCx = @(0, 0, 0, 0, 0); $offCx = @($true, $true, $true, $true, $true)
+            $hwndCx[$cgIdx] = 505; $offCx[$cgIdx] = $false
+            $cxProc = @([PSCustomObject]@{ Pid = 902; ParentPid = 1; Name = 'ChatGPT'; CpuMs = 500 })
+
+            (@(Invoke-TaskWatcherPatrol -State $stCx -Config $cfgCx -SlotHwnds $hwndCx -SlotOffline $offCx -ProcessTable $cxProc -WindowAliveResolver { param($h) $true } -WindowPidResolver { param($h) 902 } -BusyMinSeconds 60 -NowUtc $t0 -UserIdleSeconds 60 -CodexSessionsDir $tmpCodex).Count) | Should Be 0
+
+            [System.IO.File]::AppendAllLines($cxFile, [string[]]@(
+                (@{ timestamp = $t0.AddSeconds(10).ToString('yyyy-MM-ddTHH:mm:ssZ'); type = 'event_msg'; payload = @{ type = 'task_started'; turn_id = 'cx-1'; root_turn_id = 'cx-1' } } | ConvertTo-Json -Compress -Depth 5),
+                (@{ timestamp = $t0.AddSeconds(14).ToString('yyyy-MM-ddTHH:mm:ssZ'); type = 'event_msg'; payload = @{ type = 'exec_approval_request'; turn_id = 'cx-1'; root_turn_id = 'cx-1'; command = @('git', 'push', 'origin', 'main') } } | ConvertTo-Json -Compress -Depth 5)
+            ), $utf8NoBom)
+            $evCxNi = @(Invoke-TaskWatcherPatrol -State $stCx -Config $cfgCx -SlotHwnds $hwndCx -SlotOffline $offCx -ProcessTable $cxProc -WindowAliveResolver { param($h) $true } -WindowPidResolver { param($h) 902 } -BusyMinSeconds 60 -NowUtc $t0.AddSeconds(15) -UserIdleSeconds 60 -CodexSessionsDir $tmpCodex)
+            $evCxNi.Count | Should Be 1
+            ([string]$evCxNi[0].EventKind) | Should Be 'NeedsInput'
+            ([string]$evCxNi[0].Preview) | Should Be 'git push origin main'
+
+            [System.IO.File]::AppendAllLines($cxFile, [string[]]@(
+                (@{ timestamp = $t0.AddSeconds(90).ToString('yyyy-MM-ddTHH:mm:ssZ'); type = 'event_msg'; payload = @{ type = 'task_complete'; turn_id = 'cx-1'; root_turn_id = 'cx-1'; duration_ms = 80000; last_agent_message = '已推送并生成 Release v1.1.0' } } | ConvertTo-Json -Compress -Depth 5)
+            ), $utf8NoBom)
+            $evCxDone = @(Invoke-TaskWatcherPatrol -State $stCx -Config $cfgCx -SlotHwnds $hwndCx -SlotOffline $offCx -ProcessTable $cxProc -WindowAliveResolver { param($h) $true } -WindowPidResolver { param($h) 902 } -BusyMinSeconds 60 -NowUtc $t0.AddSeconds(91) -UserIdleSeconds 60 -CodexSessionsDir $tmpCodex)
+            $evCxDone.Count | Should Be 1
+            ([string]$evCxDone[0].EventKind) | Should Be 'Done'
+            ([string]$evCxDone[0].Preview) | Should Be '已推送并生成 Release v1.1.0'
+        } finally {
+            if (Test-Path -LiteralPath $tmpCodex) { Remove-Item -LiteralPath $tmpCodex -Recurse -Force -ErrorAction SilentlyContinue }
+        }
+    }
+}
+
+Describe 'TaskWatcher P1 Activity Inbox, Manual Unread & Slot Mute' {
+    It 'manages inbox items (cap 20, unread count, filter, toggle read, mark all, clear) and keeps slot unread state synchronized' {
+        . (Join-Path $srcDir 'ConfigManager.ps1')
+        . (Join-Path $srcDir 'TaskWatcher.ps1')
+
+        $st = New-TaskWatcherState -ToolIds @('antigravity', 'gemini', 'dsh', 'workbuddy')
+        $t0 = [DateTime]::UtcNow
+
+        # 写入 25 条记录：上限严格保持 20 条且最新优先
+        for ($k = 1; $k -le 25; $k++) {
+            [void](Add-TaskWatcherInboxItem -State $st -SlotIndex 0 -ToolId 'antigravity' -ToolName 'Antigravity' -EventKind 'Done' -DurationSec $k -Preview "任务 $k" -EventUtc $t0.AddSeconds($k))
+        }
+        $all20 = @(Get-TaskWatcherInboxItems -State $st)
+        $all20.Count | Should Be 20
+        ([int]$all20[0].DurationSec) | Should Be 25
+        ([int]$all20[19].DurationSec) | Should Be 6
+        (Get-TaskWatcherUnreadInboxCount -State $st) | Should Be 20
+
+        # Clear -OnlyRead 未标已读前不删东西
+        (Clear-TaskWatcherInbox -State $st -OnlyRead) | Should Be 0
+
+        # 全部已读 -> 未读归 0；Clear -OnlyRead 移除全部已读
+        [void](Mark-AllTaskWatcherInboxRead -State $st)
+        (Get-TaskWatcherUnreadInboxCount -State $st) | Should Be 0
+        (Clear-TaskWatcherInbox -State $st -OnlyRead) | Should Be 20
+        (@(Get-TaskWatcherInboxItems -State $st).Count) | Should Be 0
+
+        # 同工具存在 Done + NeedsInput 双未读条目：标已读 NeedsInput 后槽位仍保持 Done 未读；全标已读后才回 Idle
+        $itDone = Add-TaskWatcherInboxItem -State $st -SlotIndex 2 -ToolId 'dsh' -ToolName 'DSH' -EventKind 'Done' -DurationSec 30 -Preview '完成 A' -EventUtc $t0
+        $itNi = Add-TaskWatcherInboxItem -State $st -SlotIndex 2 -ToolId 'dsh' -ToolName 'DSH' -EventKind 'NeedsInput' -DurationSec 5 -Preview '请确认 B' -EventUtc $t0.AddSeconds(1)
+        [void](Set-TaskWatcherInboxItemRead -State $st -Id ([int]$itNi.Id) -IsUnread $true)
+        ([bool]$st.Slots[2].HasUnreadDone) | Should Be $true
+        ([string]$st.Slots[2].UnreadKind) | Should Be 'NeedsInput'
+
+        # Clear-TaskWatcherInbox (不带 -OnlyRead) 保留未读 NeedsInput，清掉 Done
+        $itRead = Add-TaskWatcherInboxItem -State $st -SlotIndex 0 -ToolId 'antigravity' -ToolName 'Antigravity' -EventKind 'Done' -DurationSec 10 -Preview '已读项' -IsUnread $false
+        $removedCnt = Clear-TaskWatcherInbox -State $st
+        ($removedCnt -ge 2) | Should Be $true
+        $rem = @(Get-TaskWatcherInboxItems -State $st)
+        ($rem.Count) | Should Be 1
+        ([int]$rem[0].Id) | Should Be ([int]$itNi.Id)
+
+        # Toggle 单条已读 -> 槽位回 Idle；再标回未读 -> 槽位恢复 NeedsInput
+        (Set-TaskWatcherInboxItemRead -State $st -Id ([int]$itNi.Id) -IsUnread $false) | Should Be $true
+        ([bool]$st.Slots[2].HasUnreadDone) | Should Be $false
+        ([string]$st.Slots[2].Phase) | Should Be 'Idle'
+        (Set-TaskWatcherInboxItemRead -State $st -Id ([int]$itNi.Id) -IsUnread $true) | Should Be $true
+        ([bool]$st.Slots[2].HasUnreadDone) | Should Be $true
+        ([string]$st.Slots[2].UnreadKind) | Should Be 'NeedsInput'
+    }
+
+    It 'handles per-slot mute and manual unread with focus-pinning protection' {
+        . (Join-Path $srcDir 'ConfigManager.ps1')
+        . (Join-Path $srcDir 'TaskWatcher.ps1')
+
+        $st = New-TaskWatcherState -ToolIds @('antigravity', 'gemini', 'dsh', 'workbuddy')
+        (Test-TaskWatcherSlotMuted -State $st -ToolId 'dsh') | Should Be $false
+        (Set-TaskWatcherSlotMuted -State $st -ToolId 'DSH' -Muted $true) | Should Be $true
+        (Test-TaskWatcherSlotMuted -State $st -ToolId 'dsh') | Should Be $true
+        (Set-TaskWatcherSlotMuted -State $st -ToolId 'dsh' -Muted $false) | Should Be $false
+        (Test-TaskWatcherSlotMuted -State $st -ToolId 'dsh') | Should Be $false
+
+        # 在窗口正被聚焦时右键「标为未读」：ManualUnreadPinnedFocus=$true，且补齐收件箱条目
+        $st.Slots[1].LastPreview = '上一轮回答摘要'
+        $st.Slots[1].LastEventKind = 'Done'
+        $st.Slots[1].BusyDurationSec = 42
+        (Set-TaskWatcherSlotManualUnread -State $st -SlotIndex 1 -ToolName 'Gemini 网页版' -IsCurrentlyFocused $true) | Should Be $true
+        ([bool]$st.Slots[1].HasUnreadDone) | Should Be $true
+        ([bool]$st.Slots[1].ManualUnread) | Should Be $true
+        ([bool]$st.Slots[1].ManualUnreadPinnedFocus) | Should Be $true
+        (Get-TaskWatcherUnreadInboxCount -State $st) | Should Be 1
+
+        # 清除未读同步清掉 ManualUnread / PinnedFocus 及收件箱未读
+        (Clear-TaskWatcherUnread -State $st -SlotIndex 1) | Should Be $true
+        ([bool]$st.Slots[1].HasUnreadDone) | Should Be $false
+        ([bool]$st.Slots[1].ManualUnread) | Should Be $false
+        ([bool]$st.Slots[1].ManualUnreadPinnedFocus) | Should Be $false
+        (Get-TaskWatcherUnreadInboxCount -State $st) | Should Be 0
+    }
+}
+
+Describe 'TaskWatcher P0/P1 UI & Settings Integration (STA)' {
+    It 'renders NeedsInput amber badge, preview ToolTips, mute suffix, BtnInbox/InboxPopup flows, right-click menu actions, and settings webhook preview toggle in real WPF STA' {
+        $body = @'
+param([string]$RootDir)
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Windows.Forms
+. (Join-Path $RootDir 'src\WindowController.ps1')
+. (Join-Path $RootDir 'src\MasterTopBarUI.ps1')
+Initialize-Win32Native
+
+function Pump([int]$ms) {
+    $frame = New-Object System.Windows.Threading.DispatcherFrame
+    $t = New-Object System.Windows.Threading.DispatcherTimer
+    $t.Interval = [TimeSpan]::FromMilliseconds($ms)
+    $t.Add_Tick({ param($s, $e) $s.Stop(); $frame.Continue = $false })
+    $t.Start()
+    [System.Windows.Threading.Dispatcher]::PushFrame($frame)
+}
+
+$tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("wb_p0p1_ui_" + [Guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
+$ctx = $null
+try {
+    $cfgPath = Join-Path $tmpDir 'config.json'
+    $cfg = New-DefaultWorkbenchConfig
+    $cfg.AutoLaunchOnStart = $false
+    $cfg.BackdropEnabled = $false
+    [void](Save-WorkbenchConfig -Config $cfg -Path $cfgPath)
+    $ctx = Build-MasterTopBarContext -ConfigPath $cfgPath -SkipInitialAlign -SkipProxyCheck
+    $ctx.State.StartPresenceWatch = $null
+    Pump 160
+
+    $btnInbox = $ctx.State.Controls['BtnInbox']
+    if ($null -eq $btnInbox) { throw 'BtnInbox missing' }
+    if ([string]$btnInbox.Content -ne '通知') { throw "initial BtnInbox wrong: $($btnInbox.Content)" }
+
+    # 1) 写入 1 条 Done (slot 0) + 1 条 NeedsInput (slot 2) -> 绿/橙双色、摘要 ToolTip 与 BtnInbox 角标
+    $ctx.State.SlotOffline = @($false, $false, $false, $false)
+    $tw = New-TaskWatcherState -ToolIds @(Get-ActiveSlotOrder -Config $ctx.State.Config)
+    $tw.Slots[0].HasUnreadDone = $true; $tw.Slots[0].UnreadKind = 'Done'; $tw.Slots[0].Phase = 'Done'; $tw.Slots[0].LastPreview = 'Antigravity 完成摘要'
+    $tw.Slots[2].HasUnreadDone = $true; $tw.Slots[2].UnreadKind = 'NeedsInput'; $tw.Slots[2].Phase = 'NeedsInput'; $tw.Slots[2].LastPreview = 'DSH 等你拍板问题'
+    $ctx.State.TaskWatcherState = $tw
+    [void](Add-TaskWatcherInboxItem -State $tw -SlotIndex 0 -ToolId 'antigravity' -ToolName 'Antigravity' -EventKind 'Done' -DurationSec 22 -Preview 'Antigravity 完成摘要')
+    [void](Add-TaskWatcherInboxItem -State $tw -SlotIndex 2 -ToolId 'dsh' -ToolName 'DSH' -EventKind 'NeedsInput' -DurationSec 8 -Preview 'DSH 等你拍板问题')
+    & $ctx.State.SyncUnreadFromWatcher
+    & $ctx.RefreshBarUI
+    Pump 100
+
+    $b0 = $ctx.State.SlotButtons[0]
+    $b2 = $ctx.State.SlotButtons[2]
+    if (-not ([string]$b0.Content).StartsWith('● ')) { throw "slot 0 Done prefix wrong: $($b0.Content)" }
+    if ([string]$b0.BorderBrush.Color -ne '#FF22C55E') { throw "slot 0 border wrong: $($b0.BorderBrush.Color)" }
+    if ([string]$b0.ToolTip -notmatch 'Antigravity 完成摘要') { throw 'slot 0 tooltip missing preview' }
+
+    if (-not ([string]$b2.Content).StartsWith('? ')) { throw "slot 2 NeedsInput prefix wrong: $($b2.Content)" }
+    if ([string]$b2.BorderBrush.Color -ne '#FFF59E0B') { throw "slot 2 border wrong: $($b2.BorderBrush.Color)" }
+    if ([string]$b2.ToolTip -notmatch '等你确认' -or [string]$b2.ToolTip -notmatch 'DSH 等你拍板问题') { throw "slot 2 tooltip wrong: $($b2.ToolTip)" }
+
+    if ([string]$btnInbox.Content -ne '? 通知 2') { throw "BtnInbox NeedsInput badge wrong: $($btnInbox.Content)" }
+    if ([string]$btnInbox.BorderBrush.Color -ne '#FFF59E0B') { throw "BtnInbox border wrong: $($btnInbox.BorderBrush.Color)" }
+
+    # 2) 点击 BtnInbox 打开动态收件箱 Popover，测试「仅未读」过滤、单条「标已读」、行点击关闭、「全部已读」「清空已读」
+    $btnInbox.RaiseEvent((New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.Button]::ClickEvent)))
+    Pump 120
+    if (-not [bool]$ctx.State.InboxPopup.IsOpen) { throw 'InboxPopup did not open' }
+    if ($ctx.State.InboxControls['ListPanel'].Children.Count -ne 2) { throw "Inbox list count = $($ctx.State.InboxControls['ListPanel'].Children.Count)" }
+
+    # 先把第一行（slot 2 NeedsInput）点「标已读」，再开「仅未读」过滤 -> 列表只剩 1 条
+    $firstRowBorder = $ctx.State.InboxControls['ListPanel'].Children[0]
+    $firstTopGrid = $firstRowBorder.Child.Children[0]
+    $btnRowToggle = $firstTopGrid.Children[1]
+    $btnRowToggle.RaiseEvent((New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.Button]::ClickEvent)))
+    Pump 80
+    if ((Get-TaskWatcherUnreadInboxCount -State $tw) -ne 1) { throw "expected unread=1 after row toggle, got $(Get-TaskWatcherUnreadInboxCount -State $tw)" }
+    $ctx.State.InboxControls['BtnUnreadOnly'].RaiseEvent((New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.Button]::ClickEvent)))
+    Pump 80
+    if ($ctx.State.InboxControls['ListPanel'].Children.Count -ne 1) { throw "UnreadOnly filter count = $($ctx.State.InboxControls['ListPanel'].Children.Count)" }
+    $ctx.State.InboxControls['BtnUnreadOnly'].RaiseEvent((New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.Button]::ClickEvent)))
+    Pump 80
+
+    $ctx.State.InboxControls['BtnMarkAll'].RaiseEvent((New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.Button]::ClickEvent)))
+    Pump 100
+    if ((Get-TaskWatcherUnreadInboxCount -State $tw) -ne 0) { throw 'MarkAll failed' }
+    if ([string]$btnInbox.Content -ne '通知') { throw "BtnInbox did not reset: $($btnInbox.Content)" }
+
+    $ctx.State.InboxControls['BtnClearRead'].RaiseEvent((New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.Button]::ClickEvent)))
+    Pump 100
+    if (@(Get-TaskWatcherInboxItems -State $tw).Count -ne 0) { throw 'ClearRead failed' }
+    # 清空后列表显示 1 个空状态 TextBlock
+    if ($ctx.State.InboxControls['ListPanel'].Children.Count -ne 1 -or $ctx.State.InboxControls['ListPanel'].Children[0].GetType().Name -ne 'TextBlock') { throw 'EmptyText not shown after ClearRead' }
+
+    # 3) 右键菜单校验：新菜单项遵循 Border 模板 / FontSize=12.5 / 单分割线约定，且交互可用
+    for ($si = 0; $si -lt 4; $si++) {
+        $cm = $ctx.State.SlotMenus[$si].Menu
+        $seps = @($cm.Items | Where-Object { $_.GetType().Name -eq 'Separator' })
+        if ($seps.Count -ne 1) { throw "slot $si sep count = $($seps.Count)" }
+        $headers = @($cm.Items | Where-Object { $_.GetType().Name -eq 'MenuItem' } | ForEach-Object { [string]$_.Header })
+        if ($headers -notcontains '标为未读（稍后处理）') { throw "slot $si missing mark-unread menu item" }
+        if ($headers -notcontains '临时静音此槽位') { throw "slot $si missing mute menu item" }
+        foreach ($it in @($cm.Items | Where-Object { $_.GetType().Name -eq 'MenuItem' })) {
+            if ($it.Template.LoadContent().GetType().Name -ne 'Border') { throw "MenuItem [$($it.Header)] must use Border template" }
+            if ([double]$it.FontSize -ne 12.5) { throw "MenuItem [$($it.Header)] FontSize = $($it.FontSize)" }
+        }
+    }
+
+    # 点击 slot 2 静音菜单 -> 切为已静音（胶囊带 ·静、菜单变成「取消槽位静音」），再点恢复
+    $ctx.State.SlotMenus[2].MuteSlot.RaiseEvent((New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.MenuItem]::ClickEvent)))
+    Pump 100
+    if (-not (Test-TaskWatcherSlotMuted -State $tw -ToolId 'dsh')) { throw 'MuteSlot click did not mute dsh' }
+    if ([string]$ctx.State.SlotMenus[2].MuteSlot.Header -ne '取消槽位静音') { throw "MuteSlot header did not toggle: $($ctx.State.SlotMenus[2].MuteSlot.Header)" }
+    if ([string]$b2.Content -notmatch '·静') { throw "muted suffix missing on capsule: $($b2.Content)" }
+    $ctx.State.SlotMenus[2].MuteSlot.RaiseEvent((New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.MenuItem]::ClickEvent)))
+    Pump 80
+    if (Test-TaskWatcherSlotMuted -State $tw -ToolId 'dsh') { throw 'MuteSlot second click did not unmute dsh' }
+
+    # 点击 slot 0 标为未读 -> 槽位重新标绿、收件箱 +1
+    $ctx.State.SlotMenus[0].MarkUnread.RaiseEvent((New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.MenuItem]::ClickEvent)))
+    Pump 100
+    if (-not [bool]$tw.Slots[0].HasUnreadDone) { throw 'MarkUnread click did not mark slot 0 unread' }
+    if ((Get-TaskWatcherUnreadInboxCount -State $tw) -ne 1) { throw 'MarkUnread did not populate inbox' }
+    if ([string]$btnInbox.Content -ne '● 通知 1') { throw "BtnInbox Done badge wrong: $($btnInbox.Content)" }
+
+    # 4) 设置中心 TaskWebhookPreview 开关持久化与搜索关键词联动
+    & $ctx.State.OpenSettings
+    Pump 260
+    $sctx = $ctx.State.SettingsCtx
+    if ($null -eq $sctx) { throw 'SettingsCtx null' }
+    & $sctx.SelectPage 4
+    Pump 120
+    if (-not $sctx.Segs.ContainsKey('TaskWebhookPreview')) { throw 'TaskWebhookPreview segment missing' }
+    $onBtn = @($sctx.Segs['TaskWebhookPreview'].Items | Where-Object { [string]$_.Tag -eq 'on' })[0]
+    $onBtn.IsChecked = $true
+    Pump 350
+    if (-not [bool]$ctx.State.Config.TaskNotifyWebhookIncludePreview) { throw 'TaskNotifyWebhookIncludePreview not updated in runtime' }
+    if (-not [bool](Read-WorkbenchConfig -Path $cfgPath).TaskNotifyWebhookIncludePreview) { throw 'TaskNotifyWebhookIncludePreview not persisted' }
+    Write-Output 'P0_P1_STA_OK=True'
+} finally {
+    if ($null -ne $ctx -and $null -ne $ctx.State -and $null -ne $ctx.State.SettingsCtx) {
+        try { Close-SettingsWindow -Context $ctx.State.SettingsCtx } catch { }
+    }
+    if ($null -ne $ctx -and $null -ne $ctx.Window) { try { $ctx.State.IsExiting = $true; $ctx.Window.Close() } catch { } }
+    Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+'@
+        $tmpChild = Join-Path ([System.IO.Path]::GetTempPath()) ("wb_pester_p0p1_" + [Guid]::NewGuid().ToString('N') + '.ps1')
+        try {
+            [System.IO.File]::WriteAllText($tmpChild, $body, (New-Object System.Text.UTF8Encoding($true)))
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = 'powershell.exe'
+            $psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -STA -File `"$tmpChild`" -RootDir `"$root`""
+            $psi.UseShellExecute = $false
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            $psi.CreateNoWindow = $true
+            $p = [System.Diagnostics.Process]::Start($psi)
+            $outTask = $p.StandardOutput.ReadToEndAsync()
+            $errTask = $p.StandardError.ReadToEndAsync()
+            if (-not $p.WaitForExit(45000)) { try { $p.Kill() } catch { }; throw 'STA P0/P1 UI test timed out' }
+            $joined = $outTask.Result
+            if ($p.ExitCode -ne 0) { throw "STA P0/P1 UI test failed ($($p.ExitCode)): $($errTask.Result) $joined" }
+            $joined | Should Match 'P0_P1_STA_OK=True'
+        } finally {
+            Remove-Item -LiteralPath $tmpChild -Force -ErrorAction SilentlyContinue
+        }
     }
 }

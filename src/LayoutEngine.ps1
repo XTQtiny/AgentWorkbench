@@ -139,22 +139,29 @@ function Get-ModeDisplayLabel {
     }
 }
 function Get-ModeHiddenSlotIndexes {
-    <# 当前布局模式下「应当收起来」的槽位索引（容量推导）：1×2 -> 2,3；1+2 / 1×3 / 1大2 -> 3；2×2 -> 无。 #>
-    param([AllowNull()][string]$Mode = 'Grid2x2')
+    <# 当前布局模式下「应当收起来」的槽位索引（容量推导）：1×2 -> 2..N-1；1+2 / 1×3 / 1大2 -> 3..N-1；2×2 -> 4..N-1。 #>
+    param(
+        [AllowNull()][string]$Mode = 'Grid2x2',
+        [int]$TotalSlots = 4
+    )
     $cap = Get-ModeCapacity -Mode $Mode
+    $limit = [Math]::Max(4, $TotalSlots)
     $hidden = @()
-    for ($i = $cap; $i -lt 4; $i++) { $hidden += $i }
+    for ($i = $cap; $i -lt $limit; $i++) { $hidden += $i }
     return @($hidden)
 }
 
 function Test-SlotModeHidden {
-    <# 该槽位在当前布局下是否属于「收起/隐藏」位（含 Triple1Plus2 / Triple1x3 的第 4 槽）。 #>
+    <# 该槽位在当前布局下是否属于「收起/隐藏」位（含 Triple1Plus2 / Triple1x3 的第 4 槽及任意第 5+ 替补槽）。 #>
     param(
         [AllowNull()][string]$Mode = 'Grid2x2',
-        [int]$SlotIndex = -1
+        [int]$SlotIndex = -1,
+        [int]$TotalSlots = 0
     )
-    if ($SlotIndex -lt 0 -or $SlotIndex -gt 3) { return $false }
-    return (@(Get-ModeHiddenSlotIndexes -Mode $Mode) -contains $SlotIndex)
+    if ($SlotIndex -lt 0) { return $false }
+    if ($TotalSlots -gt 0 -and $SlotIndex -ge $TotalSlots) { return $false }
+    $cap = Get-ModeCapacity -Mode $Mode
+    return ($SlotIndex -ge $cap)
 }
 function Get-ModeCapacity {
     <# 当前布局能显示几个槽位：1×2=2，1+2=3，1×3=3，2×2=4；Focus1Plus2=3，Focus1Plus3=4。 #>
@@ -178,7 +185,8 @@ function Get-WorkbenchLayoutRects {
         [double]$GridSplitY = 0.50,
         [int]$TopBarHeight = 0,
         [int]$PaneGapPx = 0,
-        [int]$StagePaddingPx = 0
+        [int]$StagePaddingPx = 0,
+        [int]$TotalSlots = 4
     )
 
     $pad = [Math]::Max(0, $StagePaddingPx)
@@ -194,20 +202,19 @@ function Get-WorkbenchLayoutRects {
         throw "Invalid WorkArea dimensions after TopBarHeight=$($TopBarHeight): $($totalW)x$($totalH)"
     }
 
+    $rects = $null
     if ($Mode -eq 'Split1x2') {
         $availW = [Math]::Max(2, $totalW - $gap)
         $leftW = [int][Math]::Floor($availW / 2.0)
         $splitL = $left + $leftW
         $splitR = $splitL + $gap
-        return @(
+        $rects = @(
             (New-LayoutRect -SlotIndex 0 -SlotLabel '左窗'  -Left $left   -Top $top -Right $splitL -Bottom $bottom -IsHidden $false),
             (New-LayoutRect -SlotIndex 1 -SlotLabel '右窗'  -Left $splitR -Top $top -Right $right  -Bottom $bottom -IsHidden $false),
             (New-LayoutRect -SlotIndex 2 -SlotLabel '隐藏1' -Left $left   -Top $top -Right $left   -Bottom $top    -IsHidden $true),
             (New-LayoutRect -SlotIndex 3 -SlotLabel '隐藏2' -Left $left   -Top $top -Right $left   -Bottom $top    -IsHidden $true)
         )
-    }
-
-    if ($Mode -eq 'Triple1Plus2') {
+    } elseif ($Mode -eq 'Triple1Plus2') {
         # 1+2 三格：左半屏全高主窗 + 右半屏上下两个副窗（沿用同一套边距/间隙/顶栏避让）
         $availW = [Math]::Max(2, $totalW - $gap)
         $availH = [Math]::Max(2, $totalH - $gap)
@@ -217,15 +224,13 @@ function Get-WorkbenchLayoutRects {
         $xR = $xL + $gap
         $yT = $top + $topH
         $yB = $yT + $gap
-        return @(
+        $rects = @(
             (New-LayoutRect -SlotIndex 0 -SlotLabel '主窗'   -Left $left -Top $top -Right $xL     -Bottom $bottom),
             (New-LayoutRect -SlotIndex 1 -SlotLabel '右上'   -Left $xR   -Top $top -Right $right  -Bottom $yT),
             (New-LayoutRect -SlotIndex 2 -SlotLabel '右下'   -Left $xR   -Top $yB  -Right $right  -Bottom $bottom),
             (New-LayoutRect -SlotIndex 3 -SlotLabel '隐藏'   -Left $left -Top $top -Right $left   -Bottom $top -IsHidden $true)
         )
-    }
-
-    if ($Mode -eq 'Triple1x3') {
+    } elseif ($Mode -eq 'Triple1x3') {
         # 1×3 三竖列：横向三等分，两处间隙（偶数像素余数并入末列，保证右边界贴齐工作区）
         $availW = [Math]::Max(3, $totalW - 2 * $gap)
         $colW = [int][Math]::Floor($availW / 3.0)
@@ -233,15 +238,13 @@ function Get-WorkbenchLayoutRects {
         $x2 = $x1 + $gap
         $x3 = $x2 + $colW
         $x4 = $x3 + $gap
-        return @(
+        $rects = @(
             (New-LayoutRect -SlotIndex 0 -SlotLabel '左列' -Left $left -Top $top -Right $x1 -Bottom $bottom),
             (New-LayoutRect -SlotIndex 1 -SlotLabel '中列' -Left $x2   -Top $top -Right $x3 -Bottom $bottom),
             (New-LayoutRect -SlotIndex 2 -SlotLabel '右列' -Left $x4   -Top $top -Right $right -Bottom $bottom),
             (New-LayoutRect -SlotIndex 3 -SlotLabel '隐藏' -Left $left -Top $top -Right $left -Bottom $top -IsHidden $true)
         )
-    }
-
-    if ($Mode -eq 'Grid2x2' -or $Mode -eq 'Quad2x2') {
+    } elseif ($Mode -eq 'Grid2x2' -or $Mode -eq 'Quad2x2') {
         $sx = if ([double]::IsNaN($GridSplitX) -or [double]::IsInfinity($GridSplitX)) { 0.50 } else { [Math]::Max(0.30, [Math]::Min(0.70, $GridSplitX)) }
         $sy = if ([double]::IsNaN($GridSplitY) -or [double]::IsInfinity($GridSplitY)) { 0.50 } else { [Math]::Max(0.30, [Math]::Min(0.70, $GridSplitY)) }
         $availW = [Math]::Max(2, $totalW - $gap)
@@ -252,34 +255,43 @@ function Get-WorkbenchLayoutRects {
         $xR = $xL + $gap
         $yT = $top + $topH
         $yB = $yT + $gap
-        return @(
+        $rects = @(
             (New-LayoutRect -SlotIndex 0 -SlotLabel '左上' -Left $left -Top $top -Right $xL    -Bottom $yT),
             (New-LayoutRect -SlotIndex 1 -SlotLabel '右上' -Left $xR   -Top $top -Right $right -Bottom $yT),
             (New-LayoutRect -SlotIndex 2 -SlotLabel '左下' -Left $left -Top $yB  -Right $xL    -Bottom $bottom),
             (New-LayoutRect -SlotIndex 3 -SlotLabel '右下' -Left $xR   -Top $yB  -Right $right -Bottom $bottom)
         )
+    } else {
+        $clamped = $PrimaryRatio
+        if ([double]::IsNaN($clamped) -or [double]::IsInfinity($clamped)) { $clamped = 0.58 }
+        if ($clamped -lt 0.50) { $clamped = 0.50 }
+        if ($clamped -gt 0.65) { $clamped = 0.65 }
+
+        $availW12 = [Math]::Max(2, $totalW - $gap)
+        $availRightH = [Math]::Max(2, $totalH - $gap)
+        $leftW12 = [int][Math]::Round($availW12 * $clamped)
+        $x1L = $left + $leftW12
+        $x1R = $x1L + $gap
+        $h0 = [int][Math]::Floor($availRightH / 2.0)
+        $y1T = $top + $h0
+        $y1B = $y1T + $gap
+
+        $rects = @(
+            (New-LayoutRect -SlotIndex 0 -SlotLabel '主格' -Left $left -Top $top  -Right $x1L   -Bottom $bottom -IsHidden $false),
+            (New-LayoutRect -SlotIndex 1 -SlotLabel '右上' -Left $x1R  -Top $top  -Right $right -Bottom $y1T    -IsHidden $false),
+            (New-LayoutRect -SlotIndex 2 -SlotLabel '右下' -Left $x1R  -Top $y1B  -Right $right -Bottom $bottom -IsHidden $false),
+            (New-LayoutRect -SlotIndex 3 -SlotLabel '替补' -Left $left -Top $top  -Right $left  -Bottom $top    -IsHidden $true)
+        )
     }
 
-    $clamped = $PrimaryRatio
-    if ([double]::IsNaN($clamped) -or [double]::IsInfinity($clamped)) { $clamped = 0.58 }
-    if ($clamped -lt 0.50) { $clamped = 0.50 }
-    if ($clamped -gt 0.65) { $clamped = 0.65 }
-
-    $availW12 = [Math]::Max(2, $totalW - $gap)
-    $availRightH = [Math]::Max(2, $totalH - $gap)
-    $leftW12 = [int][Math]::Round($availW12 * $clamped)
-    $x1L = $left + $leftW12
-    $x1R = $x1L + $gap
-    $h0 = [int][Math]::Floor($availRightH / 2.0)
-    $y1T = $top + $h0
-    $y1B = $y1T + $gap
-
-    return @(
-        (New-LayoutRect -SlotIndex 0 -SlotLabel '主格' -Left $left -Top $top  -Right $x1L   -Bottom $bottom -IsHidden $false),
-        (New-LayoutRect -SlotIndex 1 -SlotLabel '右上' -Left $x1R  -Top $top  -Right $right -Bottom $y1T    -IsHidden $false),
-        (New-LayoutRect -SlotIndex 2 -SlotLabel '右下' -Left $x1R  -Top $y1B  -Right $right -Bottom $bottom -IsHidden $false),
-        (New-LayoutRect -SlotIndex 3 -SlotLabel '替补' -Left $left -Top $top  -Right $left  -Bottom $top    -IsHidden $true)
-    )
+    $targetTotal = [Math]::Max(4, $TotalSlots)
+    if ($targetTotal -gt $rects.Count) {
+        $capExtra = Get-ModeCapacity -Mode $Mode
+        for ($ei = $rects.Count; $ei -lt $targetTotal; $ei++) {
+            $rects += (New-LayoutRect -SlotIndex $ei -SlotLabel ('替补' + ($ei - $capExtra + 1)) -Left $left -Top $top -Right $left -Bottom $top -IsHidden $true)
+        }
+    }
+    return $rects
 }
 
 function Resolve-ZeroOverlapLayoutRects {

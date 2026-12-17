@@ -40,6 +40,7 @@
     "TaskNotifySound":  false,
     "TaskNotifyToast":  false,
     "TaskNotifyWebhook":  false,
+    "TaskNotifyWebhookIncludePreview":  false,
     "WebhookProvider":  "WeCom",
     "WebhookUrl":  "",
     "TaskNotifyFocusPolicy":  "SmartAfk",
@@ -118,7 +119,13 @@
                                       "WindowClass":  "",
                                       "TitleKeywords":  "",
                                       "CloseOnExit":  true,
-                                      "WatchTasks":  true
+                                      "WatchTasks":  true,
+                                      "LaunchMode":  "Native",
+                                      "LauncherPath":  "",
+                                      "LauncherArguments":  "",
+                                      "TargetProcessName":  "",
+                                      "LauncherTimeoutMs":  45000,
+                                      "RequireEnhancedMode":  false
                                   },
                   "gemini":  {
                                  "Id":  "gemini",
@@ -138,7 +145,13 @@
                                  "CloseOnExit":  true,
                                  "WatchTasks":  false,
                                  "WindowClass":  "",
-                                 "TitleKeywords":  ""
+                                 "TitleKeywords":  "",
+                                 "LaunchMode":  "Native",
+                                 "LauncherPath":  "",
+                                 "LauncherArguments":  "",
+                                 "TargetProcessName":  "",
+                                 "LauncherTimeoutMs":  45000,
+                                 "RequireEnhancedMode":  false
                              },
                   "dsh":  {
                               "Id":  "dsh",
@@ -158,7 +171,13 @@
                               "WindowClass":  "",
                               "TitleKeywords":  "",
                               "CloseOnExit":  true,
-                              "WatchTasks":  true
+                              "WatchTasks":  true,
+                              "LaunchMode":  "Native",
+                              "LauncherPath":  "",
+                              "LauncherArguments":  "",
+                              "TargetProcessName":  "",
+                              "LauncherTimeoutMs":  45000,
+                              "RequireEnhancedMode":  false
                           },
                   "workbuddy":  {
                                     "Id":  "workbuddy",
@@ -178,7 +197,39 @@
                                     "CloseOnExit":  true,
                                     "WatchTasks":  false,
                                     "LaunchViaShortcut":  false,
-                                    "AllowGhostProcessCleanup":  false
-                                }
+                                    "AllowGhostProcessCleanup":  false,
+                                    "LaunchMode":  "Native",
+                                    "LauncherPath":  "",
+                                    "LauncherArguments":  "",
+                                    "TargetProcessName":  "",
+                                    "LauncherTimeoutMs":  45000,
+                                    "RequireEnhancedMode":  false
+                                },
+                  "chatgpt":  {
+                                  "Id":  "chatgpt",
+                                  "Enabled":  false,
+                                  "DisplayName":  "ChatGPT",
+                                  "AccentColor":  "#10A37F",
+                                  "ProcessName":  "ChatGPT",
+                                  "ExePath":  "%LOCALAPPDATA%\\Microsoft\\WindowsApps\\chatgpt-desktop.exe",
+                                  "WorkingDirectory":  "",
+                                  "Arguments":  "",
+                                  "UseProxyGate":  false,
+                                  "AppType":  "Desktop",
+                                  "IsolatedProfileDir":  "",
+                                  "Url":  "",
+                                  "WindowClass":  "",
+                                  "TitleKeywords":  "",
+                                  "CloseOnExit":  true,
+                                  "WatchTasks":  false,
+                                  "LaunchViaShortcut":  false,
+                                  "AllowGhostProcessCleanup":  false,
+                                  "LaunchMode":  "ExternalLauncher",
+                                  "LauncherPath":  "%LOCALAPPDATA%\\Programs\\Codex++\\codex-plus-plus.exe",
+                                  "LauncherArguments":  "",
+                                  "TargetProcessName":  "ChatGPT",
+                                  "LauncherTimeoutMs":  45000,
+                                  "RequireEnhancedMode":  true
+                              }
               }
 }
